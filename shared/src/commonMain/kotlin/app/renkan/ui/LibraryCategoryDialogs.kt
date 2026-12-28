@@ -41,7 +41,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
@@ -92,21 +91,28 @@ internal fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: 
         text = {
             // The list keeps the layout it had before the name dialog opened until it is placed again.
             var placed by remember { mutableStateOf(false) }
-            if (renameTarget != null && placed) LaunchedEffect(renameTarget, list) {
+            var scrolled by remember(renameTarget) { mutableStateOf(false) }
+            if (renameTarget != null && placed && !scrolled) LaunchedEffect(renameTarget, list) {
                 val info = list.layoutInfo
                 val shown = info.visibleItemsInfo.any {
                     it.key == renameTarget.categoryId.value && it.offset >= info.viewportStartOffset && it.offset + it.size <= info.viewportEndOffset
                 }
                 val index = categories.indexOfFirst { it.id == renameTarget.categoryId }
                 if (!shown && index >= 0) list.scrollToItem(index)
+                scrolled = true
             }
             LazyColumn(state = list, modifier = Modifier.onPlaced { placed = true }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories, key = { it.id.value }) { category ->
                     CategoryRow(
                         category, library, onDialog,
-                        returnFocus = focusTarget == Naming.Rename(category.id),
-                        onFocused = { returnTo = null },
-                        onRename = { naming = Naming.Rename(category.id) },
+                        // Focus goes back once; another action in the dialog abandons it.
+                        returnFocus = scrolled && focusTarget == Naming.Rename(category.id),
+                        onFocusReturned = { returnTo = null },
+                        onAction = { returnTo = null },
+                        onRename = {
+                            returnTo = null
+                            naming = Naming.Rename(category.id)
+                        },
                     )
                 }
                 item {
@@ -123,9 +129,16 @@ internal fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: 
         dismissButton = {
             val focus = remember { FocusRequester() }
             if (focusTarget == Naming.Add) LaunchedEffect(focus) {
-                if (focus.requestFocus(FocusDirection.Enter)) returnTo = null
+                focus.requestFocus()
+                returnTo = null
             }
-            TextButton(modifier = LibraryActionSize.focusRequester(focus), onClick = { naming = Naming.Add }) { Text("Add category") }
+            TextButton(
+                modifier = LibraryActionSize.focusRequester(focus),
+                onClick = {
+                    returnTo = null
+                    naming = Naming.Add
+                },
+            ) { Text("Add category") }
         },
     )
 }
@@ -144,13 +157,15 @@ private fun CategoryRow(
     library: LocalLibrary,
     onDialog: (LibraryDialog?) -> Unit,
     returnFocus: Boolean,
-    onFocused: () -> Unit,
+    onFocusReturned: () -> Unit,
+    onAction: () -> Unit,
     onRename: () -> Unit,
 ) {
     val visibility = if (category.hidden) "Unhide" else "Hide"
     val renameFocus = remember { FocusRequester() }
     if (returnFocus) LaunchedEffect(renameFocus) {
-        if (renameFocus.requestFocus(FocusDirection.Enter)) onFocused()
+        renameFocus.requestFocus()
+        onFocusReturned()
     }
     ElevatedCard(Modifier.fillMaxWidth()) {
         Text(
@@ -167,13 +182,17 @@ private fun CategoryRow(
             ) { Text("Rename") }
             TextButton(
                 onClick = {
+                    onAction()
                     if (category.hidden) onDialog(LibraryDialog.ChangeCategory(category.id, delete = false))
                     else library.hideCategory(category.id)
                 },
                 modifier = LibraryActionSize.semantics { contentDescription = "$visibility ${category.name}" },
             ) { Text(visibility) }
             TextButton(
-                onClick = { onDialog(LibraryDialog.ChangeCategory(category.id, delete = true)) },
+                onClick = {
+                    onAction()
+                    onDialog(LibraryDialog.ChangeCategory(category.id, delete = true))
+                },
                 modifier = LibraryActionSize.semantics { contentDescription = "Delete ${category.name}" },
             ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
         }
@@ -188,9 +207,14 @@ internal fun CategoryNameDialog(category: LibraryCategory?, categories: List<Lib
     val action = if (category == null) "Add" else "Rename"
     val focus = remember { FocusRequester() }
     val save = {
-        if (valid && (library as? DialogActions)?.current() != false) {
-            if (category == null) library.createCategory(name) else library.renameCategory(category.id, name)
-            onDone()
+        if (valid) {
+            val saved = if (library is DialogActions) {
+                library.saveCategory(category?.id, name)
+            } else {
+                if (category == null) library.createCategory(name) else library.renameCategory(category.id, name)
+                true
+            }
+            if (saved) onDone()
         }
     }
     AlertDialog(

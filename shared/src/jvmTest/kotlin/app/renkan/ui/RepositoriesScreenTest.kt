@@ -309,6 +309,7 @@ class RepositoriesScreenTest {
         clock.time += 10.seconds
         repository = repository.copy(failure = RepositoryFailure(RefreshProblem.Unreachable, clock.time))
         onNodeWithText("Failed: Just now").assertIsDisplayed()
+        clock.time += 10.seconds
         repository = repository.copy(refreshedAt = clock.time)
         onNodeWithText("Last good list: Just now", substring = true).assertIsDisplayed()
         repository = repository.copy(failure = RepositoryFailure(RefreshProblem.Unreachable, clock.time + 1.days))

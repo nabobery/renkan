@@ -1066,7 +1066,17 @@ internal fun dialogActions(library: LocalLibrary, version: Long): DialogActions 
 
 internal class DialogActions(private val library: LocalLibrary, private val version: Long) : LocalLibrary by library {
     var closed = false
-    fun current() = !closed && state.value.listingVersion == version && !state.value.updatingPrivacy
+    fun current(): Boolean {
+        val snapshot = state.value
+        return !closed && snapshot.listingVersion == version && !snapshot.updatingPrivacy
+    }
+
+    /** Adds a category, or renames the one [categoryId] names, when [current] admits it; says whether it did. */
+    fun saveCategory(categoryId: CategoryId?, name: String): Boolean {
+        if (!current()) return false
+        if (categoryId == null) library.createCategory(name) else library.renameCategory(categoryId, name)
+        return true
+    }
 
     override fun clearImportedReading(chapter: LibraryChapter) {
         if (current()) library.clearImportedReading(chapter)

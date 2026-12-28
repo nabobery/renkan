@@ -117,6 +117,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -915,15 +919,85 @@ class LibraryScreenTest {
     }
 
     /** Keeps the typed name when the listing changes between composing the dialog and pressing [button]. */
-    private fun ComposeUiTest.saveIsRejectedWhileTheListingIsStale(library: FakeLibrary, draft: String, button: String) {
+    private fun ComposeUiTest.saveIsRejectedWhileTheListingIsStale(library: FakeLibrary, draft: String, button: String) =
+        saveIsRejectedAfter(library, draft, button) { it.copy(listingVersion = it.listingVersion + 1) }
+
+    /** Keeps the dialog and the typed name when [change] lands just before [button] is pressed. */
+    private fun ComposeUiTest.saveIsRejectedAfter(library: FakeLibrary, draft: String, button: String, change: (LibraryState) -> LibraryState) {
         onNode(hasSetTextAction()).performTextReplacement(draft)
         val save = onNodeWithText(button).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
         runOnIdle {
-            library.state.value = library.state.value.copy(listingVersion = library.state.value.listingVersion + 1)
+            library.state.value = change(library.state.value)
             save()
         }
         assertEquals(emptyList(), library.calls)
         onNode(hasSetTextAction()).assert(hasText(draft))
+    }
+
+    @Test
+    fun addingWhilePrivacyIsUpdatingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithText("Add category").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedAfter(library, "Comics", "Add") { it.copy(updatingPrivacy = true) }
+        onNodeWithText("Add").performClick()
+        assertEquals(emptyList(), library.calls)
+        library.state.value = library.state.value.copy(updatingPrivacy = false)
+        onNodeWithText("Add").performClick()
+        assertEquals(listOf("create Comics"), library.calls)
+    }
+
+    @Test
+    fun renamingWhilePrivacyIsUpdatingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithContentDescription("Rename Fixture Travel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedAfter(library, "Trips", "Rename") { it.copy(updatingPrivacy = true) }
+        onNodeWithText("Rename").performClick()
+        assertEquals(emptyList(), library.calls)
+        library.state.value = library.state.value.copy(updatingPrivacy = false)
+        onNodeWithText("Rename").performClick()
+        assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    /** Shows [before] to the first read once [armed], and [after] to every later read. */
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    private class ChangingAfterFirstRead(private val before: LibraryState, private val after: LibraryState) : StateFlow<LibraryState> {
+        var armed = false
+        private var reads = 0
+        override val value: LibraryState get() = if (!armed || reads++ == 0) before else after
+        override val replayCache: List<LibraryState> get() = listOf(value)
+        override suspend fun collect(collector: FlowCollector<LibraryState>): Nothing {
+            collector.emit(value)
+            awaitCancellation()
+        }
+    }
+
+    @Test
+    fun aCategoryNameIsSavedExactlyWhenTheOneAdmissionCheckAcceptsIt() {
+        val accepted = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(reading))
+        val changes = listOf(
+            accepted to accepted.copy(listingVersion = 2),
+            accepted to accepted.copy(updatingPrivacy = true),
+            accepted.copy(listingVersion = 2) to accepted,
+            accepted.copy(updatingPrivacy = true) to accepted,
+        )
+        for ((before, after) in changes) {
+            val fake = FakeLibrary(accepted)
+            val state = ChangingAfterFirstRead(before, after)
+            val actions = DialogActions(object : LocalLibrary by fake {
+                override val state: StateFlow<LibraryState> = state
+            }, version = 1)
+            var closed = false
+            runComposeUiTest {
+                setContent { CategoryNameDialog(null, listOf(reading), actions) { closed = true } }
+                onNode(hasSetTextAction()).performTextInput("Comics")
+                val save = onNodeWithText("Add").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+                runOnIdle {
+                    state.armed = true
+                    save()
+                }
+            }
+            val admitted = before == accepted
+            assertEquals(if (admitted) listOf("create Comics") else emptyList(), fake.calls, "$before then $after")
+            assertEquals(admitted, closed, "$before then $after")
+        }
     }
 
     @Test
