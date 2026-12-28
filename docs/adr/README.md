@@ -43,6 +43,7 @@ Architecture decision records capture durable technical choices and their conseq
 | [0037](./0037-first-run-introduction.md) | A skippable welcome on this device, with separate notification request history and priority for shares and work in progress |
 | [0039](./0039-signed-desktop-extension-packages.md) | Signed desktop extension packages, verified XML metadata and immutable class and resource bytes |
 | [0040](./0040-one-desktop-process-owns-the-library.md) | One desktop process owns the library folder from startup until the offline store closes |
+| [0042](./0042-desktop-source-secrets.md) | Source secrets on the desktop, in one AES-GCM file per source under a key the system key store protects, with a locked store kept apart from a lost key (proposed) |
 | [0044](./0044-per-edition-reading-layout.md) | An optional reading layout per edition, kept on this device only and chosen before the layout a chapter carries or stored |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
