@@ -8,6 +8,7 @@ import app.renkan.catalog.CatalogResponse
 import app.renkan.catalog.CatalogSource
 import app.renkan.catalog.CatalogTransport
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.catalog.SourceCatalog
@@ -129,7 +130,7 @@ class RuntimeRecoveryDeviceTest {
                 version == 1L -> FixtureRuntime::class.java
                 else -> NewerFixtureRuntime::class.java
             }
-            InspectedPackage(name, version, "1.6", setOf(key), digest, ContentWarning.Safe, listOf(entry.name), usesRuntime = name == extension || name == updated && version == 2L)
+            InspectedPackage(name, version, "1.6", setOf(key), digest, ContentWarning.Safe, listOf(entry.name), usesRuntime = name == extension || name == updated && version == 2L, format = PackageFormat.Apk)
         }
     }
 
@@ -157,7 +158,7 @@ class RuntimeRecoveryDeviceTest {
 
     /** Runs [body] as one run of the app would, over the same database and files as the one before. */
     private fun app(body: suspend App.() -> Unit) = runBlocking {
-        val db = LibraryDatabase.open(File(root, "library.db").path)
+        val db = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val transport = object : CatalogTransport {
             override suspend fun get(address: CatalogAddress, maxBytes: Int, publicOnly: Boolean): CatalogResponse =
@@ -178,13 +179,13 @@ class RuntimeRecoveryDeviceTest {
         }
     }
 
-    private fun files() = PackageFiles(packages.toPath(), contents.values.maxOf { it.size })
+    private fun files() = PackageFiles.android(packages.toPath(), contents.values.maxOf { it.size })
 
-    private fun version(repository: RepositoryId, name: String, code: Long) = PackageApproval(repository, name, key, code, digests.getValue(name to code))
+    private fun version(repository: RepositoryId, name: String, code: Long) = PackageApproval(repository, name, key, code, digests.getValue(name to code), PackageFormat.Apk)
 
     /** Stores the fixture extension and the Runtime in [versions], the last of which is active, and sets up a source of the extension. */
     private fun stored(vararg versions: Long): Pair<RepositoryId, SourceInstanceId> = runBlocking {
-        val db = LibraryDatabase.open(File(root, "library.db").path)
+        val db = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk)
         try {
             contents.values.forEach { bytes -> files().add { bytes.inputStream() } }
             db.write { writer ->
@@ -317,7 +318,7 @@ class RuntimeRecoveryDeviceTest {
         val gateway = SourceGateway({ db }, sessions, { extensions }, secrets)
         val reading = PageReading(ReaderResources(ReaderLimits.Android, ArchiveStaging(File(root, "pages").toPath(), 1)), AndroidPageImaging())
         // Opens chapters and refreshes editions, which nothing here does, so it has a database of its own.
-        val library = LibraryController(File(root, "unused.db").path, NoDocuments, NoDocuments, NoDocuments, scope)
+        val library = LibraryController(File(root, "unused.db").path, PackageFormat.Apk, NoDocuments, NoDocuments, NoDocuments, scope)
         val sources = SourceController({ db }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), extensions.state, scope)
         try {
             Shown(sources, starts).body()
@@ -395,7 +396,7 @@ class RuntimeRecoveryDeviceTest {
     private fun storedTicket(source: SourceInstanceId) = runBlocking { withDatabase { db -> db.read { it.remote.sourceTicket(source) } } }
 
     private suspend fun <T> withDatabase(body: suspend (LibraryDatabase) -> T): T {
-        val db = LibraryDatabase.open(File(root, "library.db").path)
+        val db = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk)
         return try {
             body(db)
         } finally {

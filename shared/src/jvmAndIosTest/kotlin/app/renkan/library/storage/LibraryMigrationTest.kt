@@ -3,6 +3,7 @@ package app.renkan.library.storage
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.execSQL
 import app.renkan.catalog.ContentChoices
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.ChapterImportOutcome.Revised
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -388,7 +389,7 @@ class LibraryMigrationTest {
         rawExecute(path, "CREATE TABLE catalog_choice (kept TEXT)", "INSERT INTO catalog_choice VALUES ('kept')")
         val before = version7Columns(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version7Columns(path))
         withRawConnection(path) { connection ->
@@ -529,7 +530,7 @@ class LibraryMigrationTest {
         rawExecute(path, "CREATE TABLE extension_probe (kept TEXT)", "INSERT INTO extension_probe VALUES ('kept')")
         val before = version8Columns(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version8Columns(path))
         withRawConnection(path) { connection ->
@@ -602,7 +603,7 @@ class LibraryMigrationTest {
         rawExecute(path, "CREATE INDEX remote_chapter_order ON chapter (number)")
         val before = version9Columns(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version9Columns(path))
         withRawConnection(path) { connection ->
@@ -705,7 +706,7 @@ class LibraryMigrationTest {
         rawExecute(path, "CREATE TABLE saved_search_filter_step (other TEXT) STRICT")
         val before = version10Columns(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version10Columns(path))
         withRawConnection(path) { connection ->
@@ -798,7 +799,7 @@ class LibraryMigrationTest {
         rawExecute(path, "CREATE TABLE source_origin (other TEXT) STRICT")
         val before = version11Columns(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version11Columns(path))
         withRawConnection(path) { connection -> assertEquals(11, connection.long("PRAGMA user_version")) }
@@ -999,7 +1000,7 @@ class LibraryMigrationTest {
         rawExecute(path, *(version13 + version13Rows).toTypedArray())
         rawExecute(path, "CREATE TABLE imported_saved_search (other TEXT) STRICT")
         val before = version13Columns(path)
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
         assertEquals(before, version13Columns(path))
         withRawConnection(path) { assertEquals(13, it.long("PRAGMA user_version")) }
     }
@@ -1331,7 +1332,7 @@ class LibraryMigrationTest {
         val before = version15Rows(path)
         val schema = schemaOf(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { db ->
             assertEquals(17, db.long("PRAGMA user_version"))
@@ -1407,7 +1408,7 @@ class LibraryMigrationTest {
         val before = version15Rows(path)
         val schema = schemaOf(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { db ->
             assertEquals(18, db.long("PRAGMA user_version"))
@@ -1490,7 +1491,7 @@ class LibraryMigrationTest {
         val before = version15Rows(path)
         val schema = schemaOf(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { db ->
             assertEquals(19, db.long("PRAGMA user_version"))
@@ -1565,7 +1566,7 @@ class LibraryMigrationTest {
         val before = version15Rows(path)
         val schema = schemaOf(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { db ->
             assertEquals(20, db.long("PRAGMA user_version"))
@@ -1655,7 +1656,7 @@ class LibraryMigrationTest {
         val before = version15Rows(path)
         val schema = schemaOf(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { db ->
             assertEquals(21, db.long("PRAGMA user_version"))
@@ -1703,7 +1704,7 @@ class LibraryMigrationTest {
         rawExecute(path, *version22.toTypedArray(), "INSERT INTO chapter_bookmark VALUES ('missing-chapter')")
         val before = version15Rows(path)
         val schema = schemaOf(path)
-        assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
+        assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
         withRawConnection(path) { assertEquals(22, it.long("PRAGMA user_version")) }
         assertEquals(schema, schemaOf(path))
         assertEquals(before, version15Rows(path))
@@ -1732,7 +1733,7 @@ class LibraryMigrationTest {
         rawExecute(path, *version16.toTypedArray(), "CREATE INDEX reconnected_origin ON edition (series_id)")
         val before = version15Rows(path)
         val schema = schemaOf(path)
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
         withRawConnection(path) { assertEquals(16, it.long("PRAGMA user_version")) }
         assertEquals(schema, schemaOf(path))
         assertEquals(before, version15Rows(path))
@@ -1775,7 +1776,7 @@ class LibraryMigrationTest {
         val before = version15Rows(path)
         val schema = schemaOf(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { assertEquals(15, it.long("PRAGMA user_version")) }
         assertEquals(schema, schemaOf(path))
@@ -1841,7 +1842,7 @@ class LibraryMigrationTest {
         val tables = listOf("import_receipt", "import_receipt_count", "imported_source")
         val statements = tables.map { statementOf(path, it) }
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version14Columns(path))
         assertEquals(statements, tables.map { statementOf(path, it) })
@@ -1874,7 +1875,7 @@ class LibraryMigrationTest {
         rawExecute(path, "CREATE TABLE import_receipt_count (other TEXT) STRICT")
         val before = version12Columns(path)
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals(before, version12Columns(path))
         withRawConnection(path) { connection ->
@@ -1998,7 +1999,7 @@ class LibraryMigrationTest {
         // An index name the upgrade creates, so the upgrade fails after altering tables.
         rawExecute(path, "CREATE INDEX page_source_ordinal ON page (entry_name)")
 
-        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { connection ->
             assertEquals(1, connection.long("PRAGMA user_version"))

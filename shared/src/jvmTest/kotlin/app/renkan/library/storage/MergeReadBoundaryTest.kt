@@ -36,6 +36,7 @@ import app.renkan.backup.separately
 import app.renkan.backup.series
 import app.renkan.backup.someCollection
 import app.renkan.backup.source
+import app.renkan.catalog.PackageFormat
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -134,7 +135,7 @@ class MergeReadBoundaryTest {
 
     private suspend fun counted(path: String, body: suspend (CountingDriver, LibraryDatabase) -> Unit) {
         val driver = CountingDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             assertEquals(0, driver.open)
             driver.forget()
             body(driver, db)

@@ -14,6 +14,7 @@ import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogRepository
 import app.renkan.catalog.CatalogSource
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceId
 import app.renkan.library.SettingsController
@@ -141,7 +142,7 @@ class RefreshJobDeviceTest {
                 SourceCatalog(CatalogRepository("Fixture", "", key.hex, "", null, null), listOf(listed), null),
                 Instant.fromEpochSeconds(1),
             )
-            val version = PackageApproval(repository, extension, key, 1, Sha256("1".padStart(64, '0')))
+            val version = PackageApproval(repository, extension, key, 1, Sha256("1".padStart(64, '0')), PackageFormat.Apk)
             writer.activation.startProbe(version, checkNotNull(writer.catalog.repository(repository)).snapshot)
             writer.activation.activate(version)
             writer.remote.addSource(SourceConfiguration(extension, SourceId(FixtureSource.ID)), SourceOrigin(repository, key), SourceLabels("Fixture", "en"))
@@ -150,7 +151,7 @@ class RefreshJobDeviceTest {
 
     @Test
     fun changingTheScheduleInSettingsSchedulesAndCancelsThePeriodicJob() = runBlocking {
-        val db = LibraryDatabase.open(File(root, "library.db").path)
+        val db = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk)
         val runner = object : RefreshRunner {
             override suspend fun refresh(trigger: RefreshTrigger) = error("Unexpected refresh")
             override suspend fun resume() = error("Unexpected resume")
@@ -181,7 +182,7 @@ class RefreshJobDeviceTest {
 
     @Test
     fun aJobTheSystemStartsFinishesARunAndMarksItNotified() {
-        val db = runBlocking { LibraryDatabase.open(File(root, "library.db").path) }
+        val db = runBlocking { LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk) }
         try {
             val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
             val code = ActiveCode(PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), usesRuntime = false)

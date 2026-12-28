@@ -2,9 +2,13 @@ package app.renkan.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
@@ -17,8 +21,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.ApprovalReason
+import app.renkan.activation.CandidateProblem
 import app.renkan.activation.ExtensionProblem
 import app.renkan.activation.ExtensionQuestion
 import app.renkan.activation.ExtensionStatus
@@ -44,6 +50,8 @@ import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.OpenedCatalog
 import app.renkan.catalog.OriginUse
+import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageHost
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryQuestion
 import app.renkan.catalog.SourceCatalog
@@ -67,7 +75,7 @@ class ExtensionControlsTest {
         listOf(CatalogSource(SourceId(code), name, "en", "", emptyList(), null)),
     )
 
-    private inner class Repositories(vararg packages: CatalogPackage) : SourceRepositories {
+    private inner class Repositories(vararg packages: CatalogPackage, override val host: PackageHost = PackageHost.Android) : SourceRepositories {
         private val one = SourceRepository(id, "https://one.example/index.pb", "https://one.example", true, 1, published, null, Clock.System.now(), 1, 1, null)
         private val catalog = SourceCatalog(published, packages.toList(), null)
         override val state = MutableStateFlow(RepositoriesState(loaded = true, repositories = listOf(one)))
@@ -117,7 +125,7 @@ class ExtensionControlsTest {
 
     private val extensions = FakeExtensions()
 
-    private fun version(code: Long) = PackageApproval(id, "app.Alpha", Sha256("ab".repeat(32)), code, Sha256("cd".repeat(32)))
+    private fun version(code: Long) = PackageApproval(id, "app.Alpha", Sha256("ab".repeat(32)), code, Sha256("cd".repeat(32)), PackageFormat.Apk)
 
     private fun catalogOf(vararg packages: CatalogPackage, body: ComposeUiTest.() -> Unit) = catalogOf(Repositories(*packages), body)
 
@@ -138,6 +146,51 @@ class ExtensionControlsTest {
     private fun ComposeUiTest.assertShown(text: String) = onNodeWithText(text, substring = true).performScrollTo().assertIsDisplayed()
 
     private fun ComposeUiTest.assertAbsent(text: String) = assertEquals(0, onAllNodesWithText(text).fetchSemanticsNodes().size, text)
+
+    @Test
+    fun androidOffersOnlySupportedApks() {
+        val apk = listed("Alpha")
+        catalogOf(apk) { click("Install") }
+        catalogOf(apk.copy(apkUrl = "", jarUrl = "https://one.example/a.jar")) {
+            assertShown("Not supported: no Android package")
+            assertAbsent("Install")
+        }
+        catalogOf(apk.copy(extensionLibrary = "1.7")) {
+            assertShown("Not supported: extension library 1.7")
+            assertAbsent("Install")
+        }
+        assertEquals(listOf("install r1 app.Alpha"), extensions.calls)
+    }
+
+    @Test
+    fun desktopExplainsJarOffersWithoutActivation() {
+        val apk = listed("Alpha")
+        val jar = apk.copy(apkUrl = "", jarUrl = "https://one.example/a.jar")
+        catalogOf(Repositories(jar, host = PackageHost.Desktop)) {
+            assertShown("Format: JAR")
+            assertShown("Signer stated by repository: key-1")
+            assertAbsent("Install")
+            assertAbsent("Approve and try")
+            assertAbsent("Check now")
+        }
+        catalogOf(Repositories(apk, host = PackageHost.Desktop)) {
+            assertShown("Not supported: no desktop package")
+            assertAbsent("Install")
+        }
+        catalogOf(Repositories(jar.copy(extensionLibrary = "1.7"), host = PackageHost.Desktop)) {
+            assertShown("Not supported: extension library 1.7")
+            assertAbsent("Install")
+        }
+        assertEquals(emptyList(), extensions.calls)
+    }
+
+    @Test
+    fun otherHostsOfferNeitherArtifact() = catalogOf(
+        Repositories(listed("Alpha").copy(jarUrl = "https://one.example/a.jar"), host = PackageHost.Other),
+    ) {
+        assertShown("Not supported: extensions are unavailable on this device")
+        assertAbsent("Install")
+    }
 
     @Test
     fun onlyWhatCanBeInstalledOrUpdatedOffersIt() {
@@ -189,29 +242,154 @@ class ExtensionControlsTest {
 
     @Test
     fun approvalNamesTheVersionItsSignerAndWhyItIsAsked() = catalogOf(listed("Alpha")) {
-        val question = ExtensionQuestion.Approve(id, "One", listed("Alpha"), version(21), listOf(ApprovalReason.NotYetApproved, ApprovalReason.SameVersionRebuilt(21)))
+        val question = ExtensionQuestion.Approve(
+            id, "One", listed("Alpha"), version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null,
+        )
         extensions.show(ExtensionStatus("app.Alpha", active = version(20), question = question))
-        assertShown("Approve Alpha 1.6.21 from One?")
-        assertShown("You haven't approved this extension from this repository yet.\nIts file differs from the one you have")
+        assertShown("Review Alpha")
+        assertShown("Repository: One")
+        assertShown("Version: 1.6.21 (code 21)")
+        assertShown("Package format: APK")
+        assertShown("You haven't approved this extension from this repository yet.")
         assertShown("can't reach your library, files or network")
         assertShown("Signing key: ${"ab".repeat(32)}")
         assertAbsent("Update")
-        click("Don't allow")
+        click("Cancel")
         click("Approve and try")
-        extensions.show(ExtensionStatus("app.Alpha", question = ExtensionQuestion.ContactOrigin(id, "One", OriginUse.Package, "https://files.example")))
+        extensions.show(ExtensionStatus("app.Alpha", question = ExtensionQuestion.ContactOrigin(id, "One", OriginUse.Package, "https://files.example", snapshot = 1)))
         assertShown("One keeps its extensions on another server, https://files.example.")
         click("Allow server")
         assertEquals(listOf("answer app.Alpha false", "answer app.Alpha true", "answer app.Alpha true"), extensions.calls)
     }
 
     @Test
+    fun signerAndContentChangesCompareTheApprovedVersionWithTheNewOne() = catalogOf(listed("Alpha")) {
+        val old = version(20).copy(signer = Sha256("12".repeat(32)))
+        val question = ExtensionQuestion.Approve(
+            id, "One", listed("Alpha"), version(21),
+            listOf(ApprovalReason.SignerChanged(old.signer), ApprovalReason.ContentUnderstated(ContentWarning.Safe, ContentWarning.Nsfw)),
+            1, ContentWarning.Nsfw, ContentWarning.Safe,
+        )
+        val sources = listOf(ProvidedSource(SourceId(20), "Old", "en"))
+        extensions.show(ExtensionStatus("app.Alpha", active = old, question = question, sources = sources))
+        assertShown("Previous signing key: ${old.signer}")
+        assertShown("Signing key: ${question.request.signer}")
+        assertShown("Previous content: Declared safe")
+        assertShown("Package content: Adult content")
+        assertShown("Listed content: Declared safe")
+        assertShown("Added: Alpha (en, ID 21)")
+        assertShown("Removed: Old (en, ID 20)")
+        click("Cancel")
+        assertEquals(listOf("answer app.Alpha false"), extensions.calls)
+    }
+
+    @Test
+    fun aRebuildNamesTheChangedFileAndSourceLanguage() = catalogOf(listed("Alpha")) {
+        val old = version(21).copy(digest = Sha256("23".repeat(32)))
+        val question = ExtensionQuestion.Approve(id, "One", listed("Alpha"), version(21), listOf(ApprovalReason.SameVersionRebuilt(21)), 1, ContentWarning.Safe, null)
+        val sources = listOf(ProvidedSource(SourceId(21), "Alpha", "ja"))
+        extensions.show(ExtensionStatus("app.Alpha", active = old, question = question, sources = sources))
+        assertShown("Its file differs from the one you have with the same version number.")
+        assertShown("File SHA-256: ${version(21).digest}")
+        assertShown("Language changed: Alpha (ID 21) from ja to en")
+        click("Approve and try")
+        assertEquals(listOf("answer app.Alpha true"), extensions.calls)
+    }
+
+    @Test
+    fun anOlderApprovalNamesTheApprovedCodeButAnActiveDowngradeIsRejected() = catalogOf(listed("Alpha")) {
+        val question = ExtensionQuestion.Approve(id, "One", listed("Alpha"), version(21), listOf(ApprovalReason.OlderThanApproved(22)), 1, ContentWarning.Safe, null)
+        extensions.show(ExtensionStatus("app.Alpha", question = question))
+        assertShown("older than the version you approved (code 22)")
+        click("Cancel")
+        val problem = ExtensionProblem.Rejected(listOf(CandidateProblem.OlderThanActive(22, 21)))
+        extensions.show(ExtensionStatus("app.Alpha", active = version(22), problem = problem))
+        assertShown("older than the installed version code 22")
+        assertAbsent("Approve and try")
+        assertAbsent("Update")
+    }
+
+    @Test
+    fun anUnreadableVersionHasAnUnknownContentWarningDuringUpdateReview() = catalogOf(listed("Alpha")) {
+        val installed = ExtensionStatus("app.Alpha", active = version(20), standing = Standing.Unreadable)
+        extensions.show(installed)
+        assertShown("couldn't read its file when it started")
+        click("Install again")
+        val question = ExtensionQuestion.Approve(
+            id, "One", listed("Alpha"), version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null,
+        )
+        extensions.show(installed.copy(question = question))
+        assertShown("Package content: Declared safe")
+        val unknown = "The previous version's content warning is unknown."
+        assertShown(unknown)
+        extensions.show(ExtensionStatus("app.Alpha", question = question))
+        assertShown("Review Alpha")
+        assertAbsent(unknown)
+    }
+
+    @Test
+    fun reviewPagingAndRemovalKeepTheirMinimumHeightAtNormalAndLargeTextSizes() {
+        val next = listed("Alpha").copy(sources = (1L..6).map { CatalogSource(SourceId(it), "Name $it", "en", "", emptyList(), null) })
+        val question = ExtensionQuestion.Approve(id, "One", next, version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null)
+        val status = ExtensionStatus(next.packageName, active = version(20), question = question)
+        for (scale in listOf(1f, 2f)) runComposeUiTest {
+            val repositories = Repositories(next)
+            repositories.open(id)
+            extensions.show(status)
+            setContent {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(LocalDensity.current.density, scale),
+                    LocalMinimumInteractiveComponentSize provides 0.dp,
+                ) {
+                    RenkanTheme(darkTheme = false) {
+                        RepositoryCatalogScreen(id, repositories, onBack = {}, modifier = Modifier.size(360.dp, 640.dp), extensions = extensions)
+                    }
+                }
+            }
+            for (label in listOf("Next sources", "Previous sources", "Remove extension")) {
+                onNode(hasScrollToNodeAction()).performScrollToNode(hasText(label))
+                onNodeWithText(label).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            }
+        }
+    }
+
+    @Test
+    fun aReviewWithNoPreviousRunNamesEveryListedSourceWithoutInventingChanges() {
+        val next = listed("Alpha").copy(sources = (1L..7).map { CatalogSource(SourceId(it), "Name $it", "en", "", emptyList(), null) })
+        val question = ExtensionQuestion.Approve(id, "One", next, version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null)
+        extensions.show(ExtensionStatus("app.Alpha", active = version(20), question = question))
+        catalogOf(next) {
+            fun assertNoChangeRows() = listOf("Added:", "Removed:").forEach {
+                assertEquals(0, onAllNodesWithText(it, substring = true).fetchSemanticsNodes().size, it)
+            }
+            assertShown("The previous source list is unavailable.")
+            assertShown("Name 1 (en, ID 1)")
+            assertNoChangeRows()
+            click("Next sources")
+            assertShown("Name 7 (en, ID 7)")
+            assertNoChangeRows()
+            click("Previous sources")
+            assertShown("Name 1 (en, ID 1)")
+            assertEquals(emptyList(), extensions.calls)
+        }
+    }
+
+    @Test
     fun aTrialCanBeStoppedAndItsFailureSaysTheInstalledVersionStays() = catalogOf(listed("Alpha")) {
         extensions.show(ExtensionStatus("app.Alpha", active = version(20), step = ExtensionStep.Trying))
         assertShown("Trying the extension…")
+        assertShown("Version code 20 remains in use")
         click("Cancel installation")
+        extensions.show(ExtensionStatus("app.Alpha", active = version(20)))
+        assertShown("Installed: version code 20")
+        assertAbsent("Trying the extension…")
         extensions.show(ExtensionStatus("app.Alpha", active = version(20), problem = ExtensionProblem.TrialFailed(21, TrialOutcome.Incompatible("some.Library"))))
         assertShown("Version code 21 wasn't installed. It isn't compatible with this version of Renkan, which doesn't provide everything it needs: some.Library")
         assertShown("Installed: version code 20")
+        assertShown("Version code 20 remains in use")
+        extensions.show(ExtensionStatus("app.Alpha", active = version(20), problem = ExtensionProblem.Interrupted(21)))
+        assertShown("Renkan stopped while it tried version code 21")
+        assertShown("Version code 20 remains in use")
         click("Dismiss")
         assertEquals(listOf("cancel app.Alpha", "cancel app.Alpha"), extensions.calls)
     }
@@ -227,6 +405,7 @@ class ExtensionControlsTest {
         val differences = listOf(SourceDifference.NotProvided(SourceId(1)), SourceDifference.NotListed(SourceId(2)), SourceDifference.NotListed(SourceId(3)))
         extensions.show(ExtensionStatus("app.Alpha", active = version(21), problem = ExtensionProblem.SourcesDiffer(21, differences)))
         assertShown("Version code 21 stays installed, but failed the check. Its sources aren't the ones the repository lists: 1 source missing, 2 sources not listed.")
+        assertShown("Version code 21 remains in use")
         extensions.show(ExtensionStatus("app.Alpha", active = version(20), problem = ExtensionProblem.TrialFailed(21, TrialOutcome.RuntimeFailed(TrialOutcome.TimedOut))))
         assertShown("Version code 21 wasn't installed. The Keiyoushi Runtime it uses failed first. It didn't respond in time.")
         for (standing in listOf(Standing.Damaged, Standing.Revoked)) {

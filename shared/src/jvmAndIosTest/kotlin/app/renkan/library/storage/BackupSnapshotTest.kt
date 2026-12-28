@@ -11,6 +11,7 @@ import app.renkan.backup.RenkanFormat
 import app.renkan.backup.TestDecisionHash
 import app.renkan.backup.bytesOf
 import app.renkan.backup.manual
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
@@ -240,7 +241,7 @@ class BackupSnapshotTest {
                 }
             }
         }
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             val chapter = db.write { it.importEdition(singleChapterEdition("Title", "book")) }.chapters.single()
             rawExecute(path, "INSERT INTO reading_progress (chapter_id, generation) VALUES ('${chapter.chapterId.value}', 0)")
             val before = db.backupSnapshot(limits)

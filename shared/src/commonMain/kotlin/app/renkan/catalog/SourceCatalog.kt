@@ -81,8 +81,6 @@ data class CatalogPackage(
         PackageHost.Other -> null
     }?.takeIf { it.url.isNotBlank() }
 
-    val support: PackageSupport get() = support(PackageHost.Android)
-
     fun support(host: PackageHost): PackageSupport {
         val missing = offer(host) == null
         val reasons = buildList {

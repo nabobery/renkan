@@ -3,6 +3,7 @@ package app.renkan.activation
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.HttpCatalogTransport
 import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.library.storage.LibraryDatabase
@@ -86,14 +87,14 @@ class ExtensionController internal constructor(
 ) : Extensions, ActivePackages {
 
     /**
-     * Keeps the package files in [directory], which must be private to the app. [allowLoopbackHttp]
-     * accepts plain HTTP to this device, only for builds that replay fixtures.
+     * [files] must hold Android packages in private storage. [allowLoopbackHttp] accepts plain HTTP
+     * to this device, only for builds that replay fixtures.
      */
     constructor(
         database: suspend () -> LibraryDatabase,
         repositories: Flow<RepositoriesState>,
         scope: CoroutineScope,
-        directory: Path,
+        files: PackageFiles,
         inspector: PackageInspector,
         trial: PackageTrial,
         allowLoopbackHttp: Boolean = false,
@@ -101,7 +102,7 @@ class ExtensionController internal constructor(
         database,
         repositories,
         scope,
-        PackageFiles(directory, PackageFiles.MAX_PACKAGE_BYTES),
+        files,
         RepositoryFetcher(HttpCatalogTransport(), allowLoopbackHttp = allowLoopbackHttp),
         inspector,
         trial,
@@ -130,7 +131,7 @@ class ExtensionController internal constructor(
     private val asked = HashMap<String, Asked>()
     private val problems = HashMap<String, ExtensionProblem>()
     private var runtimeOffers = emptyList<RuntimeOffer>()
-    private val usingRuntime = HashSet<Sha256>()
+    private val declarations = HashMap<Sha256, Declarations>()
 
     /** What the last run of the stored versions showed, by the digest of their file. */
     private val runs = HashMap<Sha256, Run>()
@@ -151,6 +152,11 @@ class ExtensionController internal constructor(
 
     private class UnreadablePackageException(val packageName: String, cause: IOException) : Exception(cause)
 
+    private class Declarations(inspected: InspectedPackage) {
+        val usesRuntime = inspected.usesRuntime
+        val warning = inspected.contentWarning
+    }
+
     private class Run(val report: TrialReport, val runtime: Sha256?)
 
     /** The active Runtime, its code and the number of the catalog its repository had published then. */
@@ -159,8 +165,7 @@ class ExtensionController internal constructor(
     /** What was read of the library at one moment. */
     private class Stored(val records: Map<String, ActivationRecord>, val repositories: List<RepositoryRecord>, val runtimeOffers: List<RuntimeOffer>)
 
-    /** [question] is about the catalog published as [snapshot]. [checked] is what an approval would try. */
-    private class Asked(val question: ExtensionQuestion, val snapshot: Long, val checked: CandidateLoad.Checked? = null)
+    private class Asked(val question: ExtensionQuestion, val checked: CandidateLoad.Checked? = null)
 
     /** What there was when a read began. Code ran for [trials] already. */
     private class Before(val tasks: List<Task>, val trials: List<Task>, val asked: Set<Asked>)
@@ -189,7 +194,7 @@ class ExtensionController internal constructor(
             is ExtensionQuestion.ContactOrigin -> begin(packageName, question.repositoryId, ExtensionStep.Downloading) { task ->
                 database().write {
                     val repository = it.catalog.repository(question.repositoryId)
-                    if (repository?.enabled != true || repository.snapshot != answered.snapshot) throw LibraryStaleStateException("The repository changed meanwhile.")
+                    if (repository?.enabled != true || repository.snapshot != question.snapshot) throw LibraryStaleStateException("The repository changed meanwhile.")
                     it.catalog.approveOrigin(question.repositoryId, question.origin)
                 }
                 load(task, question.repositoryId)
@@ -277,12 +282,12 @@ class ExtensionController internal constructor(
                 // What could not be deleted only takes up space. The next start tries again.
             }
             val active = found.values.mapNotNull { it.record.active }.filter { it.packageName != RuntimePackage.NAME && it.digest !in broken && it.digest !in unread }
-            val uses = active.associate { it.digest to usesRuntime(it.digest) }
+            val inspected = active.associate { it.digest to inspectActive(it.digest) }
             synchronized(lock) {
                 damaged = broken
                 // What one of these needs is unknown, so nothing may say that it can be used.
-                unreadable = unread + uses.filterValues { it == null }.keys
-                usingRuntime += uses.filterValues { it == true }.keys
+                unreadable = unread + inspected.filterValues { it == null }.keys
+                inspected.forEach { (digest, facts) -> if (facts != null) declarations[digest] = facts }
                 for ((packageName, recovery) in found) {
                     val outcome = recovery.outcome
                     if (outcome is RecoveryOutcome.Restored) {
@@ -353,11 +358,16 @@ class ExtensionController internal constructor(
                 is CandidateVerdict.Eligible -> attempt(task, loaded, verdict.approval)
                 is CandidateVerdict.NeedsApproval -> {
                     val candidate = loaded.candidate
-                    ask(task, Asked(ExtensionQuestion.Approve(repositoryId, candidate.repository.name, candidate.listed, verdict.request, verdict.reasons), loaded.snapshot, loaded))
+                    val previous = synchronized(lock) { records[task.packageName]?.active?.let { declarations[it.digest]?.warning } }
+                    val question = ExtensionQuestion.Approve(
+                        repositoryId, candidate.repository.name, candidate.listed, verdict.request, verdict.reasons,
+                        loaded.snapshot, candidate.inspected.contentWarning, previous,
+                    )
+                    ask(task, Asked(question, loaded))
                 }
                 is CandidateVerdict.Rejected -> report(task, ExtensionProblem.Rejected(verdict.problems))
             }
-            is CandidateLoad.NeedsApproval -> ask(task, Asked(ExtensionQuestion.ContactOrigin(repositoryId, loaded.repositoryName, loaded.use, loaded.origin), loaded.snapshot))
+            is CandidateLoad.NeedsApproval -> ask(task, Asked(ExtensionQuestion.ContactOrigin(repositoryId, loaded.repositoryName, loaded.use, loaded.origin, loaded.snapshot)))
             is CandidateLoad.NotDownloaded -> report(task, ExtensionProblem.NotDownloaded(loaded.problem))
             is CandidateLoad.Unsupported -> report(task, ExtensionProblem.Unsupported(loaded.reasons))
             CandidateLoad.NotAnExtension -> report(task, ExtensionProblem.NotAnExtension)
@@ -415,7 +425,7 @@ class ExtensionController internal constructor(
         snapshot: Long,
         accept: (LibraryWriter) -> Unit,
     ) {
-        if (inspected.usesRuntime) synchronized(lock) { usingRuntime += version.digest }
+        synchronized(lock) { declarations[version.digest] = Declarations(inspected) }
         val runtime = if (inspected.usesRuntime) usableRuntime() else null
         val running = listOfNotNull(version, runtime?.version)
         val db = database()
@@ -484,9 +494,8 @@ class ExtensionController internal constructor(
         return UsableRuntime(active, PackageCode(file, inspected.entryClasses), enabled.getValue(checkNotNull(active.repositoryId)).snapshot)
     }
 
-    /** Whether the stored version uses the Runtime, or null when its file could not be inspected. */
-    private suspend fun usesRuntime(digest: Sha256): Boolean? = try {
-        inspect(digest)?.usesRuntime
+    private suspend fun inspectActive(digest: Sha256): Declarations? = try {
+        inspect(digest)?.let(::Declarations)
     } catch (failure: CancellationException) {
         throw failure
     } catch (_: Exception) {
@@ -543,7 +552,7 @@ class ExtensionController internal constructor(
                 before.trials.filter { task -> task.probing.any { stored.records[it.packageName]?.probing != it } }.forEach { it.job.cancel() }
                 val current = stored.repositories.filter { it.enabled }.associateBy { it.id }
                 before.tasks.filter { it.repositoryId != null && it.repositoryId !in current }.forEach { it.job.cancel() }
-                asked.values.removeAll { it in before.asked && it.snapshot != current[it.question.repositoryId]?.snapshot }
+                asked.values.removeAll { it in before.asked && it.question.snapshot != current[it.question.repositoryId]?.snapshot }
                 show(stored)
             }
         }
@@ -552,7 +561,10 @@ class ExtensionController internal constructor(
     private fun LibraryReader.stored() = Stored(
         activation.records(),
         catalog.repositories(),
-        catalog.repositoriesListing(RuntimePackage.NAME).map { RuntimeOffer(it.id, it.published?.name.orEmpty()) },
+        catalog.repositoriesListing(RuntimePackage.NAME).mapNotNull { repository ->
+            val runtime = catalog.catalog(repository.id)?.packages?.firstOrNull { it.packageName == RuntimePackage.NAME }
+            if (runtime?.support(files.format.host) == PackageSupport.Supported) RuntimeOffer(repository.id, repository.published?.name.orEmpty()) else null
+        },
     )
 
     /** Takes over what was read. Called under [lock]. */
@@ -582,10 +594,10 @@ class ExtensionController internal constructor(
                     problem = problems[name],
                     sources = (run?.report?.outcome as? TrialOutcome.Started)?.sources,
                     modules = if (name == RuntimePackage.NAME) run?.report?.modules.orEmpty() else emptyList(),
-                    runtime = (failed[name] ?: active?.digest)?.takeIf { it in usingRuntime && name != RuntimePackage.NAME }?.let(::runtimeFor)
+                    runtime = (failed[name] ?: active?.digest)?.takeIf { declarations[it]?.usesRuntime == true && name != RuntimePackage.NAME }?.let(::runtimeFor)
                         // Only the active version can be checked again.
                         ?.takeUnless { it == RuntimeStatus.NotTried && failed[name] != null && failed[name] != active?.digest },
-                    activeUsesRuntime = active != null && active.digest in usingRuntime && name != RuntimePackage.NAME,
+                    activeUsesRuntime = active != null && declarations[active.digest]?.usesRuntime == true && name != RuntimePackage.NAME,
                 )
             },
         )

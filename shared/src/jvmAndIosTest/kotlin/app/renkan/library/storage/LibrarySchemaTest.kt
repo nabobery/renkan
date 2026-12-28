@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.execSQL
+import app.renkan.catalog.PackageFormat
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -718,7 +719,7 @@ class LibrarySchemaTest {
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
         rawExecute(path, "PRAGMA user_version = 24")
 
-        val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
+        val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals("The library uses schema version 24. This build supports version 23.", failure.message)
         withRawConnection(path) { connection ->
@@ -733,7 +734,7 @@ class LibrarySchemaTest {
     fun databaseFromAnotherApplicationIsRefusedWithoutChangingIt() = libraryTest { path ->
         rawExecute(path, "CREATE TABLE notes (body TEXT)", "INSERT INTO notes VALUES ('kept')")
 
-        assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
+        assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { connection ->
             assertEquals(listOf("notes"), connection.texts("SELECT name FROM sqlite_schema"))
@@ -780,7 +781,7 @@ class LibrarySchemaTest {
     fun emptyFileOwnedByAnotherApplicationIsRefused() = libraryTest { path ->
         rawExecute(path, "PRAGMA application_id = 42")
 
-        assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
+        assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         withRawConnection(path) { connection ->
             assertEquals(emptyList(), connection.texts("SELECT name FROM sqlite_schema"))
@@ -1121,7 +1122,7 @@ class LibrarySchemaTest {
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
         rawExecute(path, "INSERT INTO chapter (id, edition_id) VALUES ('orphan', 'missing-edition')")
 
-        val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
+        val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
         assertEquals("The library has 1 broken reference.", failure.message)
         withRawConnection(path) { connection ->

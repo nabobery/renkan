@@ -2,6 +2,7 @@ package app.renkan.library
 
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -44,7 +45,7 @@ class LibraryCategorySignalTest {
             val path = root.resolve("library.db").toString()
             runBlocking {
                 withTimeout(30_000) {
-                    LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
+                    LibraryController(path, PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
                         assertTrue(controller.state.first { it.loaded }.categoriesCurrent)
                         test(path, controller)
                     }
@@ -101,7 +102,7 @@ class LibraryCategorySignalTest {
         change(path, "ALTER TABLE reading_history RENAME TO reading_history_away")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
+            LibraryController(path, PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
                 val failed = controller.state.first { it.loaded && it.writable }
                 assertEquals(emptyList(), failed.categories)
                 assertNull(failed.currentCategories, "an unread list is not an empty one")
@@ -122,7 +123,7 @@ class LibraryCategorySignalTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(Path.of("$path.pages"), maxBytes = 1)), DesktopPageImaging())
-            LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope, reading = reading).use { controller ->
+            LibraryController(path, PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, reading = reading).use { controller ->
                 assertEquals(1, controller.state.first { it.loaded }.currentCategories?.size)
                 change(path, "ALTER TABLE remote_chapter RENAME TO remote_chapter_away")
                 controller.openWhileWanted(ChapterId("unlisted"))
@@ -140,7 +141,7 @@ class LibraryCategorySignalTest {
         Files.write(Path.of(broken), "not a database, only text".repeat(100).encodeToByteArray())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            LibraryController(broken, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
+            LibraryController(broken, PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
                 assertNull(controller.state.first { it.loaded }.currentCategories)
             }
         } finally {

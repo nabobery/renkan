@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.catalog.PackageFormat
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -18,7 +19,7 @@ class LibraryDatabaseCloseTest {
 
     @Test
     fun closeWaitsForTheRunningTransactionToCommit() = libraryTest { path ->
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
 

@@ -1,5 +1,6 @@
 package app.renkan.library
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -74,7 +75,7 @@ class LinkedReadingTest {
         // Built on first use, so a title can be imported before the library opens its file.
         val library: LibraryController by lazy {
             LibraryController(
-                databasePath, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
+                databasePath, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
             )
         }
 

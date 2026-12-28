@@ -83,13 +83,13 @@ internal fun extensionManifest(bytes: ByteArray, signer: Sha256, digest: Sha256,
         val manifest = PackageManifest(
             requireNotNull(packageName), requireNotNull(versionCode), requireNotNull(versionName), setOf(FEATURE), metadata,
         )
-        val facts = requireNotNull(manifest.describe(setOf(signer), digest))
+        val facts = requireNotNull(manifest.describe(setOf(signer), digest, PackageFormat.Jar))
         require(facts.entryClasses.distinct().size == facts.entryClasses.size)
         for (entry in facts.entryClasses) {
             require(entry.split('.').all(identifier::matches))
             requireJar(entry.replace('.', '/') + ".class" in paths, JarRefusal.EntryClass)
         }
-        return facts.copy(format = PackageFormat.Jar, versionName = versionName, containsAndroidCode = JarPreflight.ANDROID_ASSET in paths)
+        return facts.copy(versionName = versionName, containsAndroidCode = JarPreflight.ANDROID_ASSET in paths)
     } finally {
         xml.close()
     }

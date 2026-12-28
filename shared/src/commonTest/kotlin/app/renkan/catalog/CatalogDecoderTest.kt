@@ -59,7 +59,7 @@ class CatalogDecoderTest {
         val catalog = decoded(sample)
         assertEquals(expectedSample, catalog)
         assertEquals(listOf(11L, 12L, -21L), catalog.sources.map { it.id.value })
-        assertEquals(listOf(PackageSupport.Supported, PackageSupport.Supported), catalog.packages.map { it.support })
+        assertEquals(listOf(PackageSupport.Supported, PackageSupport.Supported), catalog.packages.map { it.support(PackageHost.Android) })
     }
 
     @Test
@@ -194,7 +194,7 @@ class CatalogDecoderTest {
                 ),
                 PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage, UnsupportedReason.ReservedSourceId(SourceId(0)))),
             ),
-            catalog.packages.map { it.support },
+            catalog.packages.map { it.support(PackageHost.Android) },
         )
         assertEquals(ContentWarning.Unspecified, catalog.packages[4].contentWarning)
         assertEquals(ContentWarning.Unrecognized(9), catalog.packages[5].contentWarning)
@@ -321,17 +321,17 @@ class CatalogDecoderTest {
 
         val noApk = decoded(oneResources(omit = 1)).packages.single()
         assertEquals("", noApk.apkUrl)
-        assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), noApk.support)
+        assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), noApk.support(PackageHost.Android))
         for (blank in listOf("", " ", "\t\n")) {
             val unusable = decoded(oneResources(apkUrl = blank)).packages.single()
             assertEquals(blank, unusable.apkUrl)
-            assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), unusable.support, "'$blank'")
+            assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), unusable.support(PackageHost.Android), "'$blank'")
         }
 
         listOf(oneSource(Tweak(omit = setOf(1)), id = 0), oneSource(Tweak(), id = 0)).forEach { index ->
             val pkg = decoded(index).packages.single()
             assertEquals(SourceId(0), pkg.sources.single().id)
-            assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.ReservedSourceId(SourceId(0)))), pkg.support)
+            assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.ReservedSourceId(SourceId(0)))), pkg.support(PackageHost.Android))
         }
 
         val minimal = decoded(store(emptyList(), contact = { }, tweak = Tweak(omit = setOf(1, 2)))).repository
@@ -365,7 +365,7 @@ class CatalogDecoderTest {
         assertEquals(SourceCatalog(repository, listOf(bare), null), defaults)
         assertEquals(
             PackageSupport.Unsupported(listOf(UnsupportedReason.ExtensionLibrary(""), UnsupportedReason.NoAndroidPackage, UnsupportedReason.ReservedSourceId(SourceId(0)))),
-            defaults.packages.single().support,
+            defaults.packages.single().support(PackageHost.Android),
         )
 
         assertEquals(SourceCatalog(repository, emptyList(), null), decoded(hex("1a016b2200aa0600")))
@@ -395,7 +395,7 @@ class CatalogDecoderTest {
             ),
             ordinary,
         )
-        assertEquals(PackageSupport.Supported, ordinary.packages.single().support)
+        assertEquals(PackageSupport.Supported, ordinary.packages.single().support(PackageHost.Android))
     }
 
     @Test

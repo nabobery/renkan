@@ -4,6 +4,7 @@ import android.app.Application
 import app.renkan.activation.AndroidPackageInspector
 import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
+import app.renkan.activation.PackageFiles
 import app.renkan.activation.isIsolatedProcess
 import app.renkan.backup.BackupController
 import app.renkan.backup.BackupWindows
@@ -120,8 +121,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             onBackgroundRequested = { unmeteredOnly -> check(downloadScheduler.backgroundStarted(execution, unmeteredOnly)) },
             onPersonRequested = { unmeteredOnly -> downloadScheduler.personStarted(execution, unmeteredOnly) },
         )
+        val packages = PackageFiles.android(File(data, "extensions").toPath())
         library = LibraryController(
             databasePath = File(data, "library.db").path,
+            packageFormat = packages.format,
             documents = documents,
             picker = picker,
             grants = AndroidGrants(contentResolver),
@@ -141,12 +144,12 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         // Each activity chooses with its own picker, so there is none for the whole app.
         backups = BackupController({ null }, File(data, "backups").toPath(), library.state, available, scope)
         backupWindows = BackupWindows(backups)
-        repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
+        repositories = RepositoryController(library::openDatabase, scope, library.packageFormat.host, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
             database = library::openDatabase,
             repositories = repositories.state,
             scope = scope,
-            directory = File(data, "extensions").toPath(),
+            files = packages,
             inspector = AndroidPackageInspector(packageManager),
             trial = sessions.apart(IsolatedTrial(this)),
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,

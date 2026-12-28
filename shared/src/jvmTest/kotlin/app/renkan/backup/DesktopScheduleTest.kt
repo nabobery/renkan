@@ -5,6 +5,7 @@ import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.LibraryDatabase
@@ -362,7 +363,7 @@ class DesktopScheduleTest {
         })
         schedule.confirm(DailyOptions(2), day, true)
         var snapshots = 0
-        val database = LibraryDatabase.open(path, Hooked("FROM series r") { snapshots++ })
+        val database = LibraryDatabase.open(path, Hooked("FROM series r") { snapshots++ }, PackageFormat.Apk)
         try {
             assertEquals(CopyResult.Full, schedule.onForeground(database))
             assertEquals(0, snapshots)
@@ -709,7 +710,7 @@ class DesktopScheduleTest {
         assertEquals(0L, files(staging))
         assertEquals(0L, files(folder))
         val run = Job()
-        val database = LibraryDatabase.open(path, Hooked("FROM manifest_revision r") { run.cancel() })
+        val database = LibraryDatabase.open(path, Hooked("FROM manifest_revision r") { run.cancel() }, PackageFormat.Apk)
         try {
             val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L })
             val tick = CoroutineScope(run).async { schedule.onForeground(database) }
@@ -754,7 +755,7 @@ class DesktopScheduleTest {
         assertEquals(0L, files(staging))
         rawExecute(target, "DROP TRIGGER stop")
         val run = Job()
-        val cancelling = LibraryDatabase.open(target, Hooked("INSERT INTO recovery_receipt") { run.cancel() })
+        val cancelling = LibraryDatabase.open(target, Hooked("INSERT INTO recovery_receipt") { run.cancel() }, PackageFormat.Apk)
         try {
             val recovery = CoroutineScope(run).async { schedule.recover(cancelling, Path.of(target), copy, "two") }
             assertFailsWith<CancellationException> { recovery.await() }

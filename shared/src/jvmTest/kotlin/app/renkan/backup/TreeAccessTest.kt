@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.PathDocuments
@@ -125,7 +126,7 @@ class TreeAccessTest {
             override suspend fun pickFolder() = null
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val controller = LibraryController(path, PathDocuments(), picker, grants, scope)
+        val controller = LibraryController(path, PackageFormat.Apk, PathDocuments(), picker, grants, scope)
         try {
             withTimeout(10_000) { controller.state.first { it.loaded } }
             assertEquals(setOf("schedule"), grants.reads)

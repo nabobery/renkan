@@ -28,10 +28,11 @@ import kotlinx.coroutines.withContext
  * afterwards, so adding one cannot disturb another that is in use. A file has at most [maxBytes].
  */
 class PackageFiles private constructor(private val directory: Path, val maxBytes: Int, val format: PackageFormat) {
-    constructor(directory: Path, maxBytes: Int) : this(directory, maxBytes, PackageFormat.Apk)
-
     companion object {
         internal const val MAX_PACKAGE_BYTES = 4 * 1024 * 1024
+
+        fun android(directory: Path, maxBytes: Int = MAX_PACKAGE_BYTES): PackageFiles =
+            PackageFiles(directory, maxBytes, PackageFormat.Apk)
 
         fun desktop(privateDirectory: Path): PackageFiles =
             PackageFiles(privateDirectory.resolve("desktop-jars"), MAX_PACKAGE_BYTES, PackageFormat.Jar)

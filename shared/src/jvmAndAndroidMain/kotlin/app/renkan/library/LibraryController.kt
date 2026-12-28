@@ -1,5 +1,6 @@
 package app.renkan.library
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterAvailability.Changed
 import app.renkan.library.ChapterAvailability.Ready
 import app.renkan.library.ChapterAvailability.Unavailable
@@ -162,6 +163,7 @@ import kotlin.time.Clock
  */
 class LibraryController internal constructor(
     internal val databasePath: String,
+    val packageFormat: PackageFormat,
     private val documents: LocalDocuments,
     private val picker: ChapterPicker,
     private val grants: GrantStore,
@@ -176,11 +178,12 @@ class LibraryController internal constructor(
     private val offline: OfflineChapters? = null,
     private val downloads: Downloads? = null,
     offlineStore: (suspend () -> OfflineStore?)? = null,
-    open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
+    open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it, packageFormat) },
 ) : LocalLibrary {
 
     constructor(
         databasePath: String,
+        packageFormat: PackageFormat,
         documents: LocalDocuments,
         picker: ChapterPicker,
         grants: GrantStore,
@@ -194,7 +197,7 @@ class LibraryController internal constructor(
         downloads: Downloads? = null,
         offlineStore: (suspend () -> OfflineStore?)? = null,
     ) : this(
-        databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading,
+        databasePath, packageFormat, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading,
         onEditionRemoved = onEditionRemoved, offline = offline, downloads = downloads, offlineStore = offlineStore,
     )
 

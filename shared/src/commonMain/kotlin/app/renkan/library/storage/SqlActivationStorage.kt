@@ -13,7 +13,7 @@ import app.renkan.catalog.PackageFormat
 /** Reads extension versions within a transaction. [requireActive] throws once the transaction has ended. */
 internal open class SqlActivationReader(
     private val connection: SQLiteConnection,
-    protected val format: PackageFormat = PackageFormat.Apk,
+    protected val format: PackageFormat,
     private val requireActive: () -> Unit,
 ) : ActivationReader {
 

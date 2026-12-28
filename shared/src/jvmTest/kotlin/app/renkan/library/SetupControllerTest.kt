@@ -4,6 +4,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.libraryTest
@@ -251,7 +252,7 @@ class SetupControllerTest {
     @Test
     fun cancellationDuringCommitReadsBackTheAttemptWithoutLaunching() = libraryTest { path ->
         val driver = CommitDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             withTimeout(10_000) {
                 val owner = Job()
                 val setup = SetupController({ db }, CoroutineScope(coroutineContext + owner))
@@ -279,7 +280,7 @@ class SetupControllerTest {
 
     private fun uncertainAttempt(committed: Boolean) = libraryTest { path ->
         val driver = CommitDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             coroutineScope {
                 val setup = SetupController({ db }, this)
                 setup.load().join()
@@ -314,7 +315,7 @@ class SetupControllerTest {
 
     private fun dismissWithFailure(committed: Boolean) = libraryTest { path ->
         val driver = CommitDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             coroutineScope {
                 val setup = SetupController({ db }, this)
                 setup.load().join()

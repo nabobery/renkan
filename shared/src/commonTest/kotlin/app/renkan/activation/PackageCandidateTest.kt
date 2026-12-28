@@ -36,7 +36,7 @@ class PackageCandidateTest {
         signers: Set<Sha256> = setOf(repositoryKey),
         digest: Sha256 = bytes,
         contentWarning: ContentWarning = ContentWarning.Safe,
-    ) = InspectedPackage(packageName, versionCode, library, signers, digest, contentWarning, listOf("$packageName.Main"))
+    ) = InspectedPackage(packageName, versionCode, library, signers, digest, contentWarning, listOf("$packageName.Main"), format = PackageFormat.Apk)
 
     private fun catalog(library: String = "1.6", versionCode: Long = 20, signingKey: String = repositoryKey.hex, contentWarning: Long = 1): SourceCatalog {
         val index = CatalogFixtures.store(
@@ -57,7 +57,7 @@ class PackageCandidateTest {
         inspected: InspectedPackage = inspected(packageName, 20, "1.6", setOf(repositoryKey), bytes),
     ) = PackageCandidate(repositoryId, catalog.repository, catalog.packages.single { it.packageName == packageName }, stagedDigest, inspected)
 
-    private val approval = PackageApproval(repository, one, repositoryKey, 20, bytes)
+    private val approval = PackageApproval(repository, one, repositoryKey, 20, bytes, PackageFormat.Apk)
     private val olderApproval = approval.copy(versionCode = 19, digest = otherBytes)
 
     private fun PackageCandidate.problems(held: HeldVersions = HeldVersions(), approval: PackageApproval? = this@PackageCandidateTest.approval) =

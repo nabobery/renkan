@@ -4,6 +4,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
@@ -73,10 +74,10 @@ class CollectionDirectoryTest {
     )
 
     private fun directoryTest(vararg rows: String, body: suspend (path: String, db: LibraryDatabase, driver: PagingDriver) -> Unit) = libraryTest { path ->
-        LibraryDatabase.open(path).close()
+        LibraryDatabase.open(path, PackageFormat.Apk).close()
         rawExecute(path, *rows)
         val driver = PagingDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             driver.forget()
             withTimeout(20_000) { body(path, db, driver) }
         }
@@ -216,7 +217,7 @@ class CollectionDirectoryTest {
     fun titlesAreCountedInOneTransactionEachAndWithinALimit() = libraryTest { path ->
         seed(path) { category("Secret", 1) { varint(900, 1) }; series(7, "a"); series(7, "b"); series(7, "c") { varint(17, 1) } }
         val driver = PagingDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             driver.forget()
             assertEquals(2, CollectionDirectory(db, countedRows = 3).shownTitles(someCollection))
             assertEquals(1, driver.transactions.size)

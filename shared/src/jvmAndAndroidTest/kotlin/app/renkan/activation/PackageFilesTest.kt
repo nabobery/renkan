@@ -26,7 +26,7 @@ class PackageFilesTest {
 
     private val root: Path = Files.createTempDirectory("renkan-packages")
     private val directory = root.resolve("packages")
-    private val files = PackageFiles(directory, maxBytes = 8)
+    private val files = PackageFiles.android(directory, maxBytes = 8)
     private val first = byteArrayOf(1, 2, 3)
     private val second = byteArrayOf(4, 5, 6, 7)
 

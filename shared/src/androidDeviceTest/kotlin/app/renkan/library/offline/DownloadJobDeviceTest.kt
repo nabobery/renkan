@@ -4,6 +4,7 @@ import android.app.job.JobScheduler
 import android.content.Context
 import android.os.FileObserver
 import android.os.Process
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.downloads.DownloadExecution
 import app.renkan.library.downloads.DownloadJobScheduler
 import app.renkan.library.downloads.DownloadJobs
@@ -66,7 +67,7 @@ class DownloadJobDeviceTest : DownloadFixture() {
             stage = "checking process"
             check(File(root, "pid").readText().toInt() != Process.myPid())
             stage = "checking request"
-            val reopened = LibraryDatabase.open(File(root, "library.db").path)
+            val reopened = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk)
             try {
                 val stored = reopened.read {
                     check(it.downloads.requestFor(chapter) == null)
@@ -101,7 +102,7 @@ private class FixtureRun(context: Context) {
     var store: OfflineStore? = null
     var running: Job? = null
 
-    suspend fun open(root: File) = LibraryDatabase.open(File(root, "library.db").path).also { database = it }
+    suspend fun open(root: File) = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk).also { database = it }
 
     suspend fun close() {
         try {

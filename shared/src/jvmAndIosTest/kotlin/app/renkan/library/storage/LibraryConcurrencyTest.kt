@@ -3,6 +3,7 @@ package app.renkan.library.storage
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.ChapterImportOutcome.Created
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -81,7 +82,7 @@ class LibraryConcurrencyTest {
 
     @Test
     fun closeLetsQueuedWorkFinishOrFailAndRejectsLaterCalls() = libraryTest { path ->
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         val outcomes = coroutineScope {
             val writes = (1..8).map { i ->
                 async(Dispatchers.Default) {
