@@ -96,6 +96,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -358,11 +359,14 @@ class LibraryControllerTest {
 
     private suspend fun Library.contents(): List<String> = withLibrary(databasePath) { it.contents() }
 
-    private fun Library.withReaders(readerScope: CoroutineScope = scope): LibraryController {
+    private fun Library.withReaders(
+        readerScope: CoroutineScope = scope,
+        open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it, PackageFormat.Apk) },
+    ): LibraryController {
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         return LibraryController(
-            databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, readerScope,
-            PageReading(resources, DesktopPageImaging()), multipleReaders = true,
+            databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, readerScope, LocalChapterIndexer(), {},
+            PageReading(resources, DesktopPageImaging()), multipleReaders = true, open = open,
         )
     }
 
@@ -2074,6 +2078,37 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun closingCancelsADatabaseOpenBeforeWaitingForAChapterLookup() = library {
+        val opened = CompletableDeferred<LibraryDatabase>()
+        val release = CompletableDeferred<Unit>()
+        val controller = withReaders { path ->
+            val database = LibraryDatabase.open(path, PackageFormat.Apk)
+            opened.complete(database)
+            try {
+                release.await()
+            } catch (_: CancellationException) {
+                // The file already opened. Return it even if shutdown cancelled the open.
+            }
+            database
+        }
+        val database = opened.await()
+        try {
+            val chapter = ChapterId("outside")
+            controller.openChapter(chapter)
+            val sessions = controller.privateField("sessions") as ReaderAdmission
+            assertEquals(setOf(chapter), sessions.open())
+            val closing = controller.closeInBackground()
+            withTimeout(5_000) { closing.join() }
+            assertFalse(closing.isCancelled)
+            assertTrue(sessions.open().isEmpty())
+        } finally {
+            release.complete(Unit)
+            controller.close()
+        }
+        assertFailsWith<IllegalStateException> { database.read { Unit } }
+    }
+
+    @Test
     fun closingWhileTheDatabaseOpensWaitsUntilItsFileIsClosed() = library {
         val opening = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -2095,18 +2130,23 @@ class LibraryControllerTest {
                 }
             }
         }
-        val controller = open(database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
+        val controller = withReaders { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) }
         try {
             check(opening.await(10, SECONDS))
+            val chapter = ChapterId("outside")
+            controller.openChapter(chapter)
+            val sessions = controller.privateField("sessions") as ReaderAdmission
+            assertEquals(setOf(chapter), sessions.open())
             val closing = controller.closeInBackground()
-            delay(500)
-            assertFalse(closing.isCompleted, "Closing ended while the database was still opening")
+            withTimeout(5_000) { until { sessions.open().isEmpty() } }
+            assertNull(withTimeoutOrNull(500) { closing.join() }, "Closing ended while the database was still opening")
             release.countDown()
             closing.join()
             assertEquals(1, opened.get())
             assertEquals(0, connections.get())
         } finally {
             release.countDown()
+            controller.close()
         }
     }
 
