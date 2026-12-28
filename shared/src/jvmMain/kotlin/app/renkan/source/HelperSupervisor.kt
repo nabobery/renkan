@@ -1,0 +1,184 @@
+package app.renkan.source
+
+import app.renkan.catalog.SourceId
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * How long a helper may take. [connect] runs from starting the process to its hello, [call] from asking
+ * to the end of an answer, image bodies included, [gracefulEnd] from asking it to end to its exit, and
+ * [exitConfirm] from ending it without asking to the system saying it is gone.
+ */
+internal data class HelperLimits(
+    val connect: Duration = 30.seconds,
+    val call: Duration = 90.seconds,
+    val gracefulEnd: Duration = 2.seconds,
+    val exitConfirm: Duration = 5.seconds,
+)
+
+/**
+ * Runs one desktop helper at a time. Each start is an epoch with its own process and connection,
+ * which are never used again once it ends. A timeout, a broken protocol or [HelperEpoch.invalidate]
+ * ends the epoch, closes both ends, ends the process without asking it and waits for the system to
+ * say it is gone. If the system never does, no helper starts again, so code that may still run never
+ * has a second process beside it.
+ *
+ * Its watchdog runs apart from whoever calls, and holds none of their locks.
+ */
+internal class HelperSupervisor(private val launcher: HelperLauncher, private val limits: HelperLimits = HelperLimits()) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+    private var epochs = 0L
+    private var current: HelperEpoch? = null
+    private var unconfirmed: Long? = null
+
+    /** The process ID of a helper whose end the system did not confirm, after which none starts. */
+    val unconfirmedHelper: Long? get() = synchronized(lock) { unconfirmed }
+
+    /** Starts a helper and waits for its hello. Throws [SourceFailure] with [SourceProblem.Unavailable] when none can run. */
+    suspend fun start(): DesktopGuest {
+        synchronized(lock) { current }?.let { previous ->
+            check(!previous.valid) { "A helper is still running." }
+            withContext(NonCancellable) { previous.exited.await() }
+        }
+        val epoch = synchronized(lock) {
+            unconfirmed?.let { throw SourceFailure(SourceProblem.Unavailable, "An earlier helper may still be running.") }
+            check(current == null) { "A helper is still running." }
+            val process = try {
+                launcher.start()
+            } catch (failure: IOException) {
+                throw SourceFailure(SourceProblem.Unavailable, cause = failure)
+            }
+            HelperEpoch(++epochs, process).also { current = it }
+        }
+        val cause = try {
+            withTimeoutOrNull(limits.connect) { epoch.connection.awaitHello() }?.let { return DesktopGuest(epoch) }
+            HelperProtocolException("The helper did not say hello within ${limits.connect}.")
+        } catch (failure: IOException) {
+            failure
+        } catch (failure: CancellationException) {
+            epoch.invalidate(IOException("Nobody waits for the helper any more."))
+            throw failure
+        }
+        epoch.invalidate(cause)
+        withContext(NonCancellable) { epoch.exited.await() }
+        throw SourceFailure(SourceProblem.Unavailable, "The helper did not start.", cause)
+    }
+
+    /** One start of a helper. */
+    inner class HelperEpoch internal constructor(val number: Long, private val process: HelperProcess) {
+        val connection = HelperConnection(process.input, process.output, ::invalidate)
+        val pid: Long get() = process.pid
+
+        /** Completes once the epoch ended, with whether the system confirmed the process is gone. */
+        val exited = CompletableDeferred<Boolean>()
+
+        @Volatile
+        var valid = true
+            private set
+
+        private val ending = AtomicBoolean(false)
+        private val watching = Job(scope.coroutineContext[Job])
+
+        /** Ends this epoch without asking the helper. Calling it again, or after [end], does nothing more. */
+        fun invalidate(cause: IOException) {
+            valid = false
+            if (ending.compareAndSet(false, true)) scope.launch { tearDown(graceful = false, cause) }
+        }
+
+        /** Asks the helper to end, ends it if it does not, and returns once its end is confirmed or cannot be. */
+        suspend fun end(): Boolean {
+            valid = false
+            if (ending.compareAndSet(false, true)) scope.launch { tearDown(graceful = true, IOException("The helper was ended.")) }
+            return withContext(NonCancellable) { exited.await() }
+        }
+
+        /** Ends the epoch if call [number] has no whole answer within [HelperLimits.call]. */
+        fun watch(number: Int) {
+            scope.launch(watching) {
+                delay(limits.call)
+                if (connection.answering(number)) invalidate(HelperProtocolException("Call $number had no whole answer within ${limits.call}."))
+            }
+        }
+
+        /** Blocks for at most [HelperLimits.gracefulEnd] and [HelperLimits.exitConfirm]. */
+        private fun tearDown(graceful: Boolean, cause: IOException) {
+            watching.cancel()
+            if (graceful) {
+                connection.closeGracefully()
+                runCatching { process.awaitExit(limits.gracefulEnd) }
+            }
+            connection.shutdown(cause)
+            closeEnds()
+            // An adapter that fails to end or wait for its process leaves its end unconfirmed.
+            val confirmed = runCatching {
+                process.killTree()
+                process.awaitExit(limits.exitConfirm)
+            }.getOrDefault(false)
+            synchronized(lock) {
+                if (!confirmed) unconfirmed = process.pid
+                if (current === this) current = null
+            }
+            exited.complete(confirmed)
+        }
+
+        private fun closeEnds() {
+            // Closing waits for a write the pipe holds up, which only ending the process releases.
+            thread(isDaemon = true, name = "Renkan helper ends") {
+                runCatching { process.output.close() }
+                runCatching { process.input.close() }
+            }
+        }
+    }
+}
+
+/** The parent side of one helper epoch, for a [SourceRelay]. Once its epoch ended, nothing reaches any helper through it. */
+internal class DesktopGuest(private val epoch: HelperSupervisor.HelperEpoch) : SourceGuest {
+    val epochNumber: Long get() = epoch.number
+    val pid: Long get() = epoch.pid
+    val usage: HelperUsage get() = epoch.connection.usage
+
+    override val died: Boolean get() = !epoch.valid
+
+    /** Starts the source, whose fetches go to [relay]. Its outcome comes on the line returned. */
+    fun open(sourceId: SourceId, settings: Map<String, String>, relay: SourceRelay): SourceLine {
+        ensureValid()
+        val fetches = object : HelperFetches {
+            override fun fetch(number: Int, request: ByteArray, line: SourceLine) = relay.fetch(number, request, line)
+            override fun abort(number: Int) = relay.abort(number)
+        }
+        return epoch.connection.open(sourceId, settings, fetches).also { epoch.watch(0) }
+    }
+
+    override fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine {
+        ensureValid()
+        return epoch.connection.call(number, kind, argument).also { epoch.watch(number) }
+    }
+
+    override fun cancel(number: Int) = epoch.connection.cancel(number)
+
+    override suspend fun end() {
+        epoch.end()
+    }
+
+    /** Waits for the epoch to end, however it does, and returns whether the system confirmed the helper is gone. */
+    suspend fun awaitExit(): Boolean = epoch.exited.await()
+
+    private fun ensureValid() {
+        if (!epoch.valid) throw SourceFailure(SourceProblem.Failed, "The extension has ended.")
+    }
+}
