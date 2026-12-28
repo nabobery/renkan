@@ -435,6 +435,8 @@ To try a source without a public server, use the `fixture` build described above
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |
 
+Only one desktop window can open a library at a time. If Renkan says it is already open, use your app switcher to find the window. If it cannot open the library folder, check that you can read and write the folder above for your platform, then open Renkan again. Leave `library.lock` in place even after a crash. Quit older versions before upgrading.
+
 On desktop, pages kept in files while reading go to `pages` next to `library.db`, the copy of a backup you check goes to `backups` while it is read, and a Mihon, Komikku or Aidoku export is written and checked in `export-staging` before it is copied to the folder you chose. Desktop pages are decoded with the Java runtime's image readers, so the packaged runtime must include the `java.desktop` module, which the default Compose packaging already does.
 
 Desktop imports check that each page is still a regular file immediately before opening it. These checks reduce the risk of a file or directory changing between inspection and use. A replacement can still occur in that interval. If a saved path now goes through a symbolic link, use **Relink** to choose the intended location.

@@ -28,6 +28,8 @@ import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineStore
+import app.renkan.library.quitDesktopLibrary
+import app.renkan.library.runDesktopLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -36,10 +38,13 @@ import app.renkan.ui.RenkanApp
 import app.renkan.ui.RenkanLogo
 import java.awt.Desktop
 import java.awt.Dimension
+import java.awt.EventQueue
+import java.awt.GraphicsEnvironment
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
-import java.nio.file.Files
 import java.nio.file.Path
+import javax.swing.JOptionPane
+import kotlin.system.exitProcess
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +53,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 fun main() {
-    val data = Files.createDirectories(dataDirectory())
+    runDesktopLibrary(dataDirectory(), ::showStartupMessage, ::openLibrary)
+    exitProcess(0)
+}
+
+private fun showStartupMessage(message: String) {
+    if (GraphicsEnvironment.isHeadless()) {
+        System.err.println(message)
+        return
+    }
+    EventQueue.invokeAndWait {
+        JOptionPane.showMessageDialog(null, message, "Renkan", JOptionPane.PLAIN_MESSAGE)
+    }
+}
+
+private fun openLibrary(data: Path) {
     val picker = DesktopChapterPicker()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     lateinit var backups: DesktopRestores
@@ -88,7 +107,7 @@ fun main() {
     )
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
-    application {
+    application(exitProcessOnExit = false) {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
         // Quitting closes the library first, so the last settled place is saved, without blocking the window.
@@ -96,17 +115,16 @@ fun main() {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
-                    settings.close()
-                    downloads.close()
-                    schedule.close()
-                    exports.close()
-                    backups.end()
-                    library.closeInBackground().join()
-                    try {
-                        offlineStore.close()
-                    } finally {
-                        exitApplication()
-                    }
+                    quitDesktopLibrary(
+                        settings::close,
+                        downloads::close,
+                        schedule::close,
+                        exports::close,
+                        backups::end,
+                        library::close,
+                        offlineStore::close,
+                        exit = { exitApplication() },
+                    )
                 }
             }
         }
