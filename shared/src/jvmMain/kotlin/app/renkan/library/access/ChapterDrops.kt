@@ -45,14 +45,20 @@ fun Transferable.droppedItems(): DroppedItems {
 }
 
 /**
- * The chapter picker, which answers the next pick with a dropped file or folder instead of showing its
- * dialog, so a drop is added by the same action that adds what the dialog chose. The dropped path is
- * described when it is picked, inside that action, as the dialog's choice is.
+ * The chapter picker, which answers a pick with a dropped file or folder instead of showing its dialog,
+ * so a drop is added by the same action that adds what the dialog chose. The dropped path is described
+ * when it is picked, inside that action, as the dialog's choice is.
+ *
+ * Only a pick of the offer's kind made while its gate admits it takes the offer: [ChapterDrops] admits
+ * a pick only while the library is adding, so a relink or a link never receives a dropped file and
+ * opens its own dialog. The library doesn't say which adding action a pick belongs to, so when a person
+ * starts **Add CBZ file** or **Add folder** at the moment a drop offers its path, that action may add
+ * the dropped file or folder in place of opening its dialog. It adds only what was dropped.
  */
 class DropPicker(private val dialogs: ChapterPicker) : ChapterPicker {
 
     /** A dropped [path], waiting to be picked as a folder when [isFolder] or as an archive otherwise. */
-    internal class Offer(val path: Path, val isFolder: Boolean)
+    internal class Offer(val path: Path, val isFolder: Boolean, val admits: () -> Boolean)
 
     private val offered = AtomicReference<Offer?>(null)
 
@@ -60,15 +66,20 @@ class DropPicker(private val dialogs: ChapterPicker) : ChapterPicker {
 
     override suspend fun pickFolder(): LocalDocument? = take(folder = true)?.let { describe(it) } ?: dialogs.pickFolder()
 
-    /** Offers [path] to the next pick of its kind. */
-    internal fun offer(path: Path, isFolder: Boolean, admits: () -> Boolean): Offer = Offer(path, isFolder).also { offered.set(it) }
+    /** Offers [path] to the next pick of its kind that [admits] lets take it. */
+    internal fun offer(path: Path, isFolder: Boolean, admits: () -> Boolean): Offer = Offer(path, isFolder, admits).also { offered.set(it) }
 
     /** Takes [offer] back if no pick took it, and says whether it was still waiting. */
     internal fun withdraw(offer: Offer): Boolean = offered.compareAndSet(offer, null)
 
-    /** The waiting offer, when it is of the kind asked for. A pick of the other kind is not the drop's own, so it leaves the offer. */
-    private fun take(folder: Boolean): Offer? =
-        offered.getAndUpdate { if (it?.isFolder == folder) null else it }?.takeIf { it.isFolder == folder }
+    /** The waiting offer, when it is of the kind asked for and its gate admits this pick. Any other pick leaves it waiting. */
+    private fun take(folder: Boolean): Offer? {
+        while (true) {
+            val offer = offered.get() ?: return null
+            if (offer.isFolder != folder || !offer.admits()) return null
+            if (offered.compareAndSet(offer, null)) return offer
+        }
+    }
 
     private suspend fun describe(offer: Offer): LocalDocument {
         val document = withContext(Dispatchers.IO) { PathDocuments.describe(offer.path) }
@@ -104,7 +115,7 @@ class ChapterDrops(private val library: LocalLibrary, private val picker: DropPi
         val path = paths.singleOrNull() ?: return refuse(ONE_AT_A_TIME)
         if (library.reader.value != null) return refuse(READING)
         if (!library.state.value.canStartAction || !importing.compareAndSet(false, true)) return refuse(BUSY)
-        mutableState.value = DropState(importing = true)
+        mutableState.update { it.copy(importing = true, refusal = null) }
         scope.launch {
             try {
                 add(path)
@@ -137,6 +148,7 @@ class ChapterDrops(private val library: LocalLibrary, private val picker: DropPi
                 return
             }
         }
+        // Only an adding action may take the offer, so a relink or a link admitted meanwhile shows its own dialog.
         val offer = picker.offer(path, isFolder) { library.state.value.activity == LibraryActivity.Adding }
         try {
             if (isFolder) library.addFolder() else library.addFile()
