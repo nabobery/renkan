@@ -1,17 +1,28 @@
 package app.renkan.library.access
 
 import app.renkan.catalog.PackageFormat
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
+import app.renkan.library.LocalLibrary
 import app.renkan.library.index.ChapterIndex
 import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.ImportFixture
+import app.renkan.library.storage.ImportOutcome
+import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.withLibrary
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.net.URI
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -30,6 +41,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.junit.Assume.assumeTrue
 
 /** A file or folder dropped on the desktop window is added exactly as choosing it in the picker adds it. */
 class ChapterDropsTest {
@@ -73,11 +85,24 @@ class ChapterDropsTest {
         }
     }
 
-    private inner class Side(name: String, indexer: LocalChapterIndexer, documents: LocalDocuments = PathDocuments()) {
+    private inner class Side(
+        name: String,
+        indexer: LocalChapterIndexer,
+        documents: LocalDocuments = PathDocuments(),
+        reading: PageReading? = null,
+    ) {
         val dialogs = ScriptedDialogs()
         val picker = DropPicker(dialogs)
-        val library = LibraryController(root.resolve("$name.db").toString(), PackageFormat.Jar, documents, picker, NoGrants, scope, indexer, afterCommit = {})
+        val databasePath = root.resolve("$name.db").toString()
+        val library = LibraryController(databasePath, PackageFormat.Jar, documents, picker, NoGrants, scope, indexer, afterCommit = {}, reading = reading)
         val drops = ChapterDrops(library, picker, scope)
+
+        /** An offer of [path] that only an adding action may take, as a drop makes it. */
+        fun offer(path: Path, isFolder: Boolean) =
+            picker.offer(path, isFolder) { library.state.value.activity == LibraryActivity.Adding }
+
+        suspend fun boundTo(path: Path): Boolean =
+            library.openDatabase().read { it.localFileBinding(path.toRealPath().toString()) } != null
 
         suspend fun idle(): LibraryState = library.state.first { it.loaded && it.activity == null && !it.savingEditionChange && !it.savingImport }
 
@@ -132,8 +157,8 @@ class ChapterDropsTest {
         }
     }
 
-    private fun one(test: suspend (Side) -> Unit, documents: LocalDocuments = PathDocuments()) {
-        val side = Side("library", LocalChapterIndexer(), documents)
+    private fun one(test: suspend (Side) -> Unit, documents: LocalDocuments = PathDocuments(), reading: PageReading? = null) {
+        val side = Side("library", LocalChapterIndexer(), documents, reading)
         try {
             runBlocking { withTimeout(20_000) { test(side) } }
         } finally {
@@ -155,6 +180,9 @@ class ChapterDropsTest {
         Files.write(file, TestZip.archive(entries))
         return file
     }
+
+    private fun assumePosix() =
+        assumeTrue("This test needs POSIX links, permissions and named pipes.", "posix" in FileSystems.getDefault().supportedFileAttributeViews())
 
     private fun folder(relative: String, vararg labels: String): Path {
         val folder = Files.createDirectories(files.resolve(relative))
@@ -214,6 +242,7 @@ class ChapterDropsTest {
 
     @Test
     fun aLinkIsFollowedToWhatItLeadsToAsThePickerFollowsIt() = sides { picked, dropped ->
+        assumePosix()
         val target = archive("Target.cbz", "a")
         val link = Files.createSymbolicLink(files.resolve("Link.cbz"), target)
         val outcome = assertSameAsPicker(picked, dropped, link, folder = false)
@@ -224,6 +253,7 @@ class ChapterDropsTest {
 
     @Test
     fun anUnreadableFileShowsWhatThePickerShows() = sides { picked, dropped ->
+        assumePosix()
         val file = archive("Locked.cbz", "a")
         Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("---------"))
         val outcome = assertSameAsPicker(picked, dropped, file, folder = false)
@@ -277,6 +307,7 @@ class ChapterDropsTest {
 
     @Test
     fun aSpecialFileIsRefused() = one({ side ->
+        assumePosix()
         val pipe = files.resolve("pipe.cbz")
         check(ProcessBuilder("mkfifo", pipe.toString()).inheritIO().start().waitFor() == 0) { "mkfifo failed" }
         assertEquals("“pipe.cbz” isn't a CBZ or ZIP file or a folder.", side.refused(listOf(pipe)))
@@ -284,6 +315,7 @@ class ChapterDropsTest {
 
     @Test
     fun aLinkToAFileOfAnotherFormatIsRefused() = one({ side ->
+        assumePosix()
         val notes = files.resolve("notes.txt")
         Files.writeString(notes, "hello")
         val link = Files.createSymbolicLink(files.resolve("notes link"), notes)
@@ -344,6 +376,116 @@ class ChapterDropsTest {
         side.drops.dismiss()
         assertNull(side.drops.state.value.refusal)
     })
+
+    @Test
+    fun aRelinkWhileADropWaitsOpensItsOwnDialogAndLeavesTheDrop() = one({ side ->
+        side.drop(archive("Bound.cbz", "a"))
+        val chapter = side.idle().editions.single().chapters.single()
+        // The same pages, so a relink that took the dropped file would bind it without asking.
+        val dropped = archive("Dropped.cbz", "a")
+        val chosen = archive("Chosen.cbz", "a")
+        val offer = side.offer(dropped, isFolder = false)
+        side.dialogs.answers.addLast(chosen)
+        side.library.relink(chapter.id)
+        val end = side.idle()
+        assertEquals(1, side.dialogs.asked)
+        assertEquals("Relinked “Bound”.", end.notice)
+        assertTrue(side.boundTo(chosen))
+        assertFalse(side.boundTo(dropped))
+        assertTrue(side.picker.withdraw(offer), "The relink took the dropped file.")
+    })
+
+    @Test
+    fun aLinkWhileADropWaitsOpensItsOwnDialogAndLeavesTheDrop() {
+        runBlocking { seedBackupTitle(root.resolve("library.db").toString()) }
+        linkWhileADropWaits()
+    }
+
+    private fun linkWhileADropWaits() = one({ side ->
+        val chapter = side.idle().editions.single { it.seriesTitle == "Member title" }.chapters.first()
+        val dropped = archive("Dropped.cbz", "a")
+        val chosen = archive("Chosen.cbz", "b")
+        val offer = side.offer(dropped, isFolder = false)
+        side.dialogs.answers.addLast(chosen)
+        side.library.linkFile(chapter, hiddenCategory = null, side.library.state.value.listingVersion, Agreement())
+        side.idle()
+        assertEquals(1, side.dialogs.asked)
+        assertTrue(side.boundTo(chosen))
+        assertFalse(side.boundTo(dropped))
+        assertTrue(side.picker.withdraw(offer), "The link took the dropped file.")
+    })
+
+    @Test
+    fun aDropWhoseActionLosesToARelinkIsRefusedAndLeavesTheRelinkItsDialog() = one({ side ->
+        side.drop(archive("Bound.cbz", "a"))
+        val chapter = side.idle().editions.single().chapters.single()
+        val dropped = archive("Dropped.cbz", "a")
+        val chosen = archive("Chosen.cbz", "a")
+        side.dialogs.answers.addLast(chosen)
+        // A relink is admitted after the drop offered its file and before the drop's own action starts.
+        val racing = object : LocalLibrary by side.library {
+            override fun addFile() {
+                side.library.relink(chapter.id)
+                side.library.addFile()
+            }
+        }
+        val drops = ChapterDrops(racing, side.picker, scope)
+        assertTrue(drops.drop(listOf(dropped)))
+        drops.state.first { !it.importing }
+        side.idle()
+        assertEquals(BUSY, drops.state.value.refusal)
+        assertEquals(1, side.dialogs.asked)
+        assertTrue(side.boundTo(chosen))
+        assertFalse(side.boundTo(dropped))
+    })
+
+    @Test
+    fun aDroppedFileReplacedByAFolderBeforeItIsPickedAddsNothing() = one({ side ->
+        val dropped = archive("Swapped.cbz", "a")
+        val replacing = object : LocalLibrary by side.library {
+            override fun addFile() {
+                Files.delete(dropped)
+                Files.createDirectories(dropped)
+                Files.write(dropped.resolve("1.png"), png(800, 1200, "b"))
+                side.library.addFile()
+            }
+        }
+        val drops = ChapterDrops(replacing, side.picker, scope)
+        assertTrue(drops.drop(listOf(dropped)))
+        drops.state.first { !it.importing }
+        val end = side.idle()
+        assertEquals("Renkan couldn't read the files.", end.notice)
+        assertTrue(end.editions.isEmpty())
+        assertEquals(0, side.dialogs.asked)
+        assertFalse(side.boundTo(dropped))
+    })
+
+    @Test
+    fun aDropWhileAChapterIsOpenIsRefused() {
+        val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
+        one({ side ->
+            side.drop(archive("Open.cbz", "a"))
+            side.library.openChapter(side.idle().editions.single().chapters.single().id)
+            side.library.reader.first { it != null }
+            assertFalse(side.drops.drop(listOf(archive("Other.cbz", "b"))))
+            assertEquals("Close the chapter to add files.", side.drops.state.value.refusal)
+            side.library.closeChapter()
+            side.library.reader.first { it == null }
+            assertEquals(listOf("Open"), side.idle().editions.map { it.seriesTitle })
+        }, reading = reading)
+    }
+
+    /** A title from a backup, in the library, whose two chapters have no pages yet. */
+    private suspend fun seedBackupTitle(databasePath: String) {
+        val member = ImportFixture.title(
+            "/member", added = true,
+            chapters = listOf(ImportFixture.chapter("/m1"), ImportFixture.chapter("/m2")),
+        ).copy(shownTitle = "Member title")
+        val counts = mapOf(ImportRecord.Title to 1, ImportRecord.Chapter to 2).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        withLibrary(databasePath) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(listOf(member), counts, categories = emptyList()), ImportFixture.at) }
+        }
+    }
 
     @Test
     fun aDroppedFileListIsReadAsPaths() {

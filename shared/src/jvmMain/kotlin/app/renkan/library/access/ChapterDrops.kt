@@ -61,7 +61,7 @@ class DropPicker(private val dialogs: ChapterPicker) : ChapterPicker {
     override suspend fun pickFolder(): LocalDocument? = take(folder = true)?.let { describe(it) } ?: dialogs.pickFolder()
 
     /** Offers [path] to the next pick of its kind. */
-    internal fun offer(path: Path, isFolder: Boolean): Offer = Offer(path, isFolder).also { offered.set(it) }
+    internal fun offer(path: Path, isFolder: Boolean, admits: () -> Boolean): Offer = Offer(path, isFolder).also { offered.set(it) }
 
     /** Takes [offer] back if no pick took it, and says whether it was still waiting. */
     internal fun withdraw(offer: Offer): Boolean = offered.compareAndSet(offer, null)
@@ -137,7 +137,7 @@ class ChapterDrops(private val library: LocalLibrary, private val picker: DropPi
                 return
             }
         }
-        val offer = picker.offer(path, isFolder)
+        val offer = picker.offer(path, isFolder) { library.state.value.activity == LibraryActivity.Adding }
         try {
             if (isFolder) library.addFolder() else library.addFile()
             // An action that was not admitted leaves the offer waiting. One that was admitted takes it.
