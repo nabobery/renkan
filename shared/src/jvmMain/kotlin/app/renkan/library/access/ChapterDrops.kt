@@ -11,6 +11,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -113,21 +114,31 @@ class ChapterDrops internal constructor(
 
     private val importing = AtomicBoolean(false)
 
+    /** Numbers each drop, so a refusal reached late never replaces the refusal of a later drop. */
+    private val attempts = AtomicLong()
+
+    /** The drop whose refusal is shown, or the latest drop that started. Guarded by [attempts]. */
+    private var shownAttempt = 0L
+
     /** Adds what [transferable] holds. False when the drop was refused. */
     fun drop(transferable: Transferable): Boolean = when (val items = transferable.droppedItems()) {
         is DroppedItems.Local -> drop(items.paths)
-        is DroppedItems.Refused -> refuse(items.reason)
+        is DroppedItems.Refused -> refuse(attempts.incrementAndGet(), items.reason)
     }
 
     /** Adds the one file or folder in [paths]. False when the drop was refused. */
     fun drop(paths: List<Path>): Boolean {
-        val path = paths.singleOrNull() ?: return refuse(ONE_AT_A_TIME)
-        if (library.reader.value != null) return refuse(READING)
-        if (!library.state.value.canStartAction || !importing.compareAndSet(false, true)) return refuse(BUSY)
-        mutableState.update { it.copy(importing = true, refusal = null) }
+        val attempt = attempts.incrementAndGet()
+        val path = paths.singleOrNull() ?: return refuse(attempt, ONE_AT_A_TIME)
+        if (library.reader.value != null) return refuse(attempt, READING)
+        if (!library.state.value.canStartAction || !importing.compareAndSet(false, true)) return refuse(attempt, BUSY)
+        synchronized(attempts) {
+            shownAttempt = attempt
+            mutableState.update { it.copy(importing = true, refusal = null) }
+        }
         scope.launch {
             try {
-                add(path)
+                add(attempt, path)
             } finally {
                 importing.set(false)
                 mutableState.update { it.copy(importing = false) }
@@ -138,22 +149,22 @@ class ChapterDrops internal constructor(
 
     fun dismiss() = mutableState.update { it.copy(refusal = null) }
 
-    private suspend fun add(path: Path) {
+    private suspend fun add(attempt: Long, path: Path) {
         val name = path.fileName?.toString() ?: path.toString()
         val attributes = try {
             readAttributes(path)
         } catch (_: NoSuchFileException) {
-            refuse("“$name” can't be found.")
+            refuse(attempt, "“$name” can't be found.")
             return
         } catch (_: IOException) {
-            refuse("Renkan can't read “$name”.")
+            refuse(attempt, "Renkan can't read “$name”.")
             return
         }
         val isFolder = when {
             attributes.isDirectory -> true
             attributes.isRegularFile && name.isArchiveName() -> false
             else -> {
-                refuse("“$name” isn't a CBZ or ZIP file or a folder.")
+                refuse(attempt, "“$name” isn't a CBZ or ZIP file or a folder.")
                 return
             }
         }
@@ -163,17 +174,25 @@ class ChapterDrops internal constructor(
             if (isFolder) library.addFolder() else library.addFile()
             // An action that was not admitted leaves the offer waiting. One that was admitted takes it.
             if (library.state.value.activity != LibraryActivity.Adding && picker.withdraw(offer)) {
-                refuse(BUSY)
+                refuse(attempt, BUSY)
                 return
             }
             library.state.first { it.activity == null }
+            // Another add was running when this one was asked for, and it could not take the offer.
+            if (picker.withdraw(offer)) refuse(attempt, BUSY)
         } finally {
             picker.withdraw(offer)
         }
     }
 
-    private fun refuse(reason: String): Boolean {
-        mutableState.update { it.copy(refusal = reason) }
+    /** Shows why drop [attempt] was refused, unless a later drop already started or was refused. */
+    private fun refuse(attempt: Long, reason: String): Boolean {
+        synchronized(attempts) {
+            if (attempt >= shownAttempt) {
+                shownAttempt = attempt
+                mutableState.update { it.copy(refusal = reason) }
+            }
+        }
         return false
     }
 
