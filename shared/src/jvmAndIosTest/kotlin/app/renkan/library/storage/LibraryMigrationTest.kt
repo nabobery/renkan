@@ -1747,7 +1747,34 @@ class LibraryMigrationTest {
         val fresh = "$path-fresh"
         withLibrary(fresh) {}
         assertEquals(schemaOf(fresh), schemaOf(path))
+        for (table in listOf("edition_reading_layout", "offline_copy", "chapter_completion", "device_setting")) {
+            assertEquals(statementOf(fresh, table), statementOf(path, table), table)
+        }
         assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    /** Every statement in the file's schema, so that a failed upgrade can be shown to leave none behind. */
+    private fun everyStatement(path: String) = withRawConnection(path) { it.rows("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name") }
+
+    @Test
+    fun brokenReferencesAfterTheVersion23StepRollItBack() = libraryTest { path ->
+        // Foreign keys are off on a raw connection, so the orphan is stored and only the final check finds it.
+        rawExecute(path, *version23.toTypedArray(), "INSERT INTO chapter_bookmark VALUES ('missing-chapter')")
+        val before = everyRow(path)
+        val statements = everyStatement(path)
+        val problems = integrityProblems(path)
+        assertEquals(1, problems.size)
+
+        val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
+
+        assertEquals("The library has 1 broken reference.", failure.message)
+        withRawConnection(path) { db ->
+            assertEquals(23, db.long("PRAGMA user_version"))
+            assertEquals(0, db.long("SELECT count(*) FROM sqlite_schema WHERE name = 'edition_reading_layout'"))
+        }
+        assertEquals(statements, everyStatement(path))
+        assertEquals(before, everyRow(path))
+        assertEquals(problems, integrityProblems(path))
     }
 
     @Test
