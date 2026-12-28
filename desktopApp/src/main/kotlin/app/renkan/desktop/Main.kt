@@ -21,6 +21,8 @@ import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.ChapterDrops
+import app.renkan.library.access.DropPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.downloads.DesktopNetworkPolicy
@@ -34,6 +36,7 @@ import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.ui.ChapterDropTarget
 import app.renkan.ui.RenkanApp
 import app.renkan.ui.RenkanLogo
 import java.awt.Desktop
@@ -69,6 +72,7 @@ private fun showStartupMessage(message: String) {
 
 private fun openLibrary(data: Path) {
     val picker = DesktopChapterPicker()
+    val chapterPicker = DropPicker(picker)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     lateinit var backups: DesktopRestores
     lateinit var library: LibraryController
@@ -86,7 +90,7 @@ private fun openLibrary(data: Path) {
         databasePath = data.resolve("library.db").toString(),
         packageFormat = PackageFormat.Jar,
         documents = PathDocuments(),
-        picker = picker,
+        picker = chapterPicker,
         grants = NoGrants,
         scope = scope,
         reading = PageReading(
@@ -99,6 +103,7 @@ private fun openLibrary(data: Path) {
         offlineStore = store,
     )
     libraryReady.complete(library)
+    val drops = ChapterDrops(library, chapterPicker, scope)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
@@ -155,14 +160,17 @@ private fun openLibrary(data: Path) {
                     override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
                 })
             }
-            RenkanApp(
-                library,
-                settings = settings,
-                backups = backupWindow,
-                schedule = schedule,
-                exports = exports,
-                downloads = downloads.controller.collectAsState().value,
-            )
+            // A drop leaves the window behind the app it came from, so the library takes focus back for the keyboard.
+            ChapterDropTarget(drops, onDropped = { window.toFront(); window.requestFocus() }) {
+                RenkanApp(
+                    library,
+                    settings = settings,
+                    backups = backupWindow,
+                    schedule = schedule,
+                    exports = exports,
+                    downloads = downloads.controller.collectAsState().value,
+                )
+            }
         }
     }
 }

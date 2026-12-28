@@ -1,0 +1,165 @@
+package app.renkan.library.access
+
+import app.renkan.library.LibraryActivity
+import app.renkan.library.LocalLibrary
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.Transferable
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** What was dropped on the window: paths on this computer, or why nothing can be added from it. */
+sealed interface DroppedItems {
+    data class Local(val paths: List<Path>) : DroppedItems
+
+    data class Refused(val reason: String) : DroppedItems
+}
+
+/**
+ * The files and folders this drop holds. Only the system's list of files counts. A web address, a
+ * list of addresses or text is refused without being read, so nothing dropped is ever fetched.
+ */
+fun Transferable.droppedItems(): DroppedItems {
+    if (!isDataFlavorSupported(DataFlavor.javaFileListFlavor)) return DroppedItems.Refused(NOT_LOCAL)
+    val listed = try {
+        getTransferData(DataFlavor.javaFileListFlavor) as? List<*>
+    } catch (_: Exception) {
+        null
+    } ?: return DroppedItems.Refused(NOT_LOCAL)
+    val paths = listed.map { file -> (file as? File)?.toPath()?.takeIf { it.isAbsolute } ?: return DroppedItems.Refused(NOT_LOCAL) }
+    return DroppedItems.Local(paths)
+}
+
+/**
+ * The chapter picker, which answers the next pick with a dropped file or folder instead of showing its
+ * dialog, so a drop is added by the same action that adds what the dialog chose. The dropped path is
+ * described when it is picked, inside that action, as the dialog's choice is.
+ */
+class DropPicker(private val dialogs: ChapterPicker) : ChapterPicker {
+
+    /** A dropped [path], waiting to be picked as a folder when [isFolder] or as an archive otherwise. */
+    internal class Offer(val path: Path, val isFolder: Boolean)
+
+    private val offered = AtomicReference<Offer?>(null)
+
+    override suspend fun pickArchive(): LocalDocument? = take(folder = false)?.let { describe(it) } ?: dialogs.pickArchive()
+
+    override suspend fun pickFolder(): LocalDocument? = take(folder = true)?.let { describe(it) } ?: dialogs.pickFolder()
+
+    /** Offers [path] to the next pick of its kind. */
+    internal fun offer(path: Path, isFolder: Boolean): Offer = Offer(path, isFolder).also { offered.set(it) }
+
+    /** Takes [offer] back if no pick took it, and says whether it was still waiting. */
+    internal fun withdraw(offer: Offer): Boolean = offered.compareAndSet(offer, null)
+
+    /** The waiting offer, when it is of the kind asked for. A pick of the other kind is not the drop's own, so it leaves the offer. */
+    private fun take(folder: Boolean): Offer? =
+        offered.getAndUpdate { if (it?.isFolder == folder) null else it }?.takeIf { it.isFolder == folder }
+
+    private suspend fun describe(offer: Offer): LocalDocument {
+        val document = withContext(Dispatchers.IO) { PathDocuments.describe(offer.path) }
+        if (document.isFolder != offer.isFolder) throw NoSuchFileException(offer.path.toString(), null, "It was replaced.")
+        return document
+    }
+}
+
+/** Whether a drop is being added, and the refusal of the last drop, which stays shown until it is dismissed or another drop is added. */
+data class DropState(val importing: Boolean = false, val refusal: String? = null)
+
+/**
+ * Adds one file or folder dropped on the library window through [library]'s own actions, which pick it
+ * from [picker]. Exactly one regular CBZ or ZIP file or one folder on this computer is accepted. A
+ * link is followed to what it leads to, as the picker follows it. Anything else, more than one item,
+ * and a drop while an action or another drop runs or while a chapter is open, are refused before
+ * anything is read or written.
+ */
+class ChapterDrops(private val library: LocalLibrary, private val picker: DropPicker, private val scope: CoroutineScope) {
+    private val mutableState = MutableStateFlow(DropState())
+    val state: StateFlow<DropState> = mutableState.asStateFlow()
+
+    private val importing = AtomicBoolean(false)
+
+    /** Adds what [transferable] holds. False when the drop was refused. */
+    fun drop(transferable: Transferable): Boolean = when (val items = transferable.droppedItems()) {
+        is DroppedItems.Local -> drop(items.paths)
+        is DroppedItems.Refused -> refuse(items.reason)
+    }
+
+    /** Adds the one file or folder in [paths]. False when the drop was refused. */
+    fun drop(paths: List<Path>): Boolean {
+        val path = paths.singleOrNull() ?: return refuse(ONE_AT_A_TIME)
+        if (library.reader.value != null) return refuse(READING)
+        if (!library.state.value.canStartAction || !importing.compareAndSet(false, true)) return refuse(BUSY)
+        mutableState.value = DropState(importing = true)
+        scope.launch {
+            try {
+                add(path)
+            } finally {
+                importing.set(false)
+                mutableState.update { it.copy(importing = false) }
+            }
+        }
+        return true
+    }
+
+    fun dismiss() = mutableState.update { it.copy(refusal = null) }
+
+    private suspend fun add(path: Path) {
+        val name = path.fileName?.toString() ?: path.toString()
+        val attributes = try {
+            withContext(Dispatchers.IO) { Files.readAttributes(path, BasicFileAttributes::class.java) }
+        } catch (_: NoSuchFileException) {
+            refuse("“$name” can't be found.")
+            return
+        } catch (_: IOException) {
+            refuse("Renkan can't read “$name”.")
+            return
+        }
+        val isFolder = when {
+            attributes.isDirectory -> true
+            attributes.isRegularFile && name.isArchiveName() -> false
+            else -> {
+                refuse("“$name” isn't a CBZ or ZIP file or a folder.")
+                return
+            }
+        }
+        val offer = picker.offer(path, isFolder)
+        try {
+            if (isFolder) library.addFolder() else library.addFile()
+            // An action that was not admitted leaves the offer waiting. One that was admitted takes it.
+            if (library.state.value.activity != LibraryActivity.Adding && picker.withdraw(offer)) {
+                refuse(BUSY)
+                return
+            }
+            library.state.first { it.activity == null }
+        } finally {
+            picker.withdraw(offer)
+        }
+    }
+
+    private fun refuse(reason: String): Boolean {
+        mutableState.update { it.copy(refusal = reason) }
+        return false
+    }
+
+    private fun String.isArchiveName() = endsWith(".cbz", ignoreCase = true) || endsWith(".zip", ignoreCase = true)
+}
+
+private const val NOT_LOCAL = "Only files and folders on this computer can be added."
+private const val ONE_AT_A_TIME = "Drop one file or folder at a time."
+private const val BUSY = "Wait for the current action to finish, then drop again."
+private const val READING = "Close the chapter to add files."
