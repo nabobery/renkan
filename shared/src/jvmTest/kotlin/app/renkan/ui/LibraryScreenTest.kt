@@ -41,6 +41,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -873,7 +874,7 @@ class LibraryScreenTest {
     private val travel = LibraryCategory(CategoryId("travel"), "Fixture Travel", hidden = false)
 
     private fun categoryNames(body: ComposeUiTest.(FakeLibrary) -> Unit) = runComposeUiTest {
-        val library = FakeLibrary(LibraryState(loaded = true, categories = listOf(reading, travel)))
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(reading, travel)))
         setContent { Box(Modifier.size(360.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
         onNodeWithContentDescription("Library menu").requestFocus().performKeyInput { pressKey(Key.Enter) }
         onNodeWithText("Categories").requestFocus().performKeyInput { pressKey(Key.Enter) }
@@ -911,6 +912,55 @@ class LibraryScreenTest {
             onNodeWithText("Rename").requestFocus().performKeyInput { pressKey(Key.Enter) }
         }
         assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    /** Keeps the typed name when the listing changes between composing the dialog and pressing [button]. */
+    private fun ComposeUiTest.saveIsRejectedWhileTheListingIsStale(library: FakeLibrary, draft: String, button: String) {
+        onNode(hasSetTextAction()).performTextReplacement(draft)
+        val save = onNodeWithText(button).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+        runOnIdle {
+            library.state.value = library.state.value.copy(listingVersion = library.state.value.listingVersion + 1)
+            save()
+        }
+        assertEquals(emptyList(), library.calls)
+        onNode(hasSetTextAction()).assert(hasText(draft))
+    }
+
+    @Test
+    fun addingUnderAStaleListingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithText("Add category").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedWhileTheListingIsStale(library, "Comics", "Add")
+        onNodeWithText("Add").performClick()
+        assertEquals(listOf("create Comics"), library.calls)
+    }
+
+    @Test
+    fun renamingUnderAStaleListingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithContentDescription("Rename Fixture Travel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedWhileTheListingIsStale(library, "Trips", "Rename")
+        onNodeWithText("Rename").performClick()
+        assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    @Test
+    fun aRenameButtonPushedOutOfViewMeanwhileIsScrolledBackAndFocused() = runComposeUiTest {
+        val many = List(18) { LibraryCategory(CategoryId("c$it"), "Shelf $it", hidden = false) }
+        val library = FakeLibrary(LibraryState(loaded = true, categories = many))
+        var fontScale by mutableStateOf(1f)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
+                Box(Modifier.size(360.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) }
+            }
+        }
+        onNodeWithContentDescription("Library menu").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Categories").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasScrollToNodeAction() and hasAnyAncestor(isDialog())).performScrollToNode(hasContentDescription("Rename Shelf 16"))
+        onNodeWithContentDescription("Rename Shelf 16").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).assertIsFocused()
+        fontScale = 2f
+        onNodeWithText("Cancel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        onNodeWithContentDescription("Rename Shelf 16").assertIsDisplayed().assertIsFocused()
     }
 
     @Test

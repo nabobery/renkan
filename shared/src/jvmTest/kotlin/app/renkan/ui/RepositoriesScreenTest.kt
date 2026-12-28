@@ -74,7 +74,9 @@ import kotlin.test.assertNotEquals
 import kotlin.time.Duration
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -287,6 +289,30 @@ class RepositoriesScreenTest {
         repository = repository.copy(failure = RepositoryFailure(RefreshProblem.TimedOut, clock.time))
         assertEquals("Last refresh failed. The server took too long to answer. The last list is still available.", announcement().second)
         onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(1)
+    }
+
+    @Test
+    fun aFailureBetweenMinuteTicksIsJustNowAndAFutureOneStaysAFutureDate() = runComposeUiTest {
+        val start = Instant.parse("2026-03-09T07:30:00Z")
+        val clock = object : Clock {
+            var time = start
+            override fun now() = time
+        }
+        var repository by mutableStateOf(one.copy(refreshedAt = start - 3.hours))
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(repository)))
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { Duration.ZERO }) {
+                RepositoryCard(repository, repositories, onOpen = null, clock = clock)
+            }
+        }
+        onNodeWithText("Last good list: 3 hours ago", substring = true).assertIsDisplayed()
+        clock.time += 10.seconds
+        repository = repository.copy(failure = RepositoryFailure(RefreshProblem.Unreachable, clock.time))
+        onNodeWithText("Failed: Just now").assertIsDisplayed()
+        repository = repository.copy(refreshedAt = clock.time)
+        onNodeWithText("Last good list: Just now", substring = true).assertIsDisplayed()
+        repository = repository.copy(failure = RepositoryFailure(RefreshProblem.Unreachable, clock.time + 1.days))
+        onNodeWithText("Failed: Future date · 2026-03-10").assertIsDisplayed()
     }
 
     @Test

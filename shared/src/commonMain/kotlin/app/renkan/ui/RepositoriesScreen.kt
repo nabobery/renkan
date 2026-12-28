@@ -46,11 +46,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -246,7 +247,7 @@ internal fun RepositoryCard(repository: SourceRepository, repositories: SourceRe
 /** Where [repository] comes from, what it published last and how its last refresh went. */
 @Composable
 private fun RepositoryStatus(repository: SourceRepository, clock: Clock) {
-    val now = currentMinute(clock)
+    val now = currentMinute(clock, repository.refreshedAt, repository.failure?.at)
     val offsetAt = LocalUtcOffset.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("From ${repository.origin}", style = MaterialTheme.typography.bodyMedium)
@@ -414,11 +415,15 @@ internal fun RefreshProblem.explanation(what: String = "list"): String = when (t
     RefreshProblem.NotStored -> "The new $what couldn't be saved on this device."
 }
 
-/** The time now, updated every minute. */
+/** The time now, updated every minute and at once when any of [shown] changes, so a time just recorded never reads as a future date. */
 @Composable
-private fun currentMinute(clock: Clock): Instant = produceState(clock.now(), clock) {
-    while (true) {
-        delay(1.minutes)
-        value = clock.now()
+private fun currentMinute(clock: Clock, vararg shown: Any?): Instant {
+    var now by remember(clock, *shown) { mutableStateOf(clock.now()) }
+    LaunchedEffect(clock, *shown) {
+        while (true) {
+            delay(1.minutes)
+            now = clock.now()
+        }
     }
-}.value
+    return now
+}
