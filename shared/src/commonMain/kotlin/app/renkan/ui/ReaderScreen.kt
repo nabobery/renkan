@@ -562,26 +562,24 @@ private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableSta
 
 /**
  * Moves the column of [reader] with the mouse while its primary button drags it, which scrolling
- * leaves to touch, and settles once the button is released.
+ * leaves to touch, and settles once the button is released, not when the reader closes first.
  */
 private fun Modifier.mouseDrags(reader: ChapterReader): Modifier = pointerInput(reader) {
     awaitEachGesture {
         val down = awaitFirstDown()
         if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
         var moved = false
-        try {
-            drag(down.id) { change ->
-                val delta = change.positionChange().y
-                change.consume()
-                if (delta != 0f) {
-                    // Dragging the pages up brings later pages into view.
-                    reader.scrollBy(-delta)
-                    moved = true
-                }
+        // Leaving the reader mid-drag ends it with a release already consumed, so closing never keeps that movement.
+        val released = drag(down.id) { change ->
+            val delta = change.positionChange().y
+            change.consume()
+            if (delta != 0f) {
+                // Dragging the pages up brings later pages into view.
+                reader.scrollBy(-delta)
+                moved = true
             }
-        } finally {
-            if (moved) reader.settle()
         }
+        if (moved && released) reader.settle()
     }
 }
 
