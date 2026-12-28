@@ -1228,9 +1228,6 @@ class LibraryController internal constructor(
         val caller = currentCoroutineContext()
         val ready = CompletableDeferred<Job?>()
         val endEarlierWork = beforeReading()
-        // A same-chapter replacement keeps the handle occupied until the previous save settles.
-        val replacingHere = multipleReaders && replacing != null
-        if (replacingHere) checkNotNull(opening.leaving).close()
         val completed = AtomicBoolean(false)
         val session = ReaderSession(
             title = chapter.title,
@@ -1270,7 +1267,7 @@ class LibraryController internal constructor(
             val previous = sessions.admit(chapter.id) {
                 if (!opening.current() || !caller.isActive) return@admit null
                 if (multipleReaders && owners.any { it !== owner && it.attached?.chapterId == chapter.id }) return@admit null
-                if (!replacingHere) closing = opening.leaving?.let { detach(owner, it) }
+                closing = opening.leaving?.let { detach(owner, it) }
                 owner.attached = session
                 owners.add(owner)
                 installed = true
@@ -1281,6 +1278,8 @@ class LibraryController internal constructor(
             ready.complete(previous)
             if (opening.leaving != null) owner.forgetDownloadAgain()
             publishSession(owner)
+            // The load waits on ready. Keep other opens of this chapter waiting for the same save.
+            if (multipleReaders && replacing != null) previous?.join()
             return owner
         } finally {
             if (!installed) withContext(NonCancellable) { session.close() }
@@ -1349,17 +1348,18 @@ class LibraryController internal constructor(
     }
 
     private suspend fun checkOpenSessions(relinked: ChapterId?) {
-        val active = synchronized(sessions) { owners.mapNotNull { it.attached } }
-        for (session in active) checkOpenSession(session, relinked)
+        val active = synchronized(sessions) { owners.map { it to checkNotNull(it.attached) } }
+        for ((owner, session) in active) owner.checkOpenSession(session, relinked)
     }
 
-    private suspend fun checkOpenSession(session: ReaderSession, relinked: ChapterId?) {
+    private suspend fun ReaderOwner.checkOpenSession(session: ReaderSession, relinked: ChapterId?) {
         val db = try {
             database.await()
         } catch (_: Exception) {
             return
         }
         val generation = runCatching { db.read { it.readingProgress(session.chapterId).generation } }.getOrNull()
+        if (synchronized(sessions) { attached !== session }) return
         if (generation != null && session.markReset(generation)) return
         val shown = session.shownRevision
         if (shown == null) {
@@ -1372,6 +1372,7 @@ class LibraryController internal constructor(
         } catch (_: Exception) {
             return
         }
+        if (synchronized(sessions) { attached !== session }) return
         when {
             current != revision -> session.markChanged()
             chapterId == relinked -> session.reopen()
@@ -1539,7 +1540,10 @@ class LibraryController internal constructor(
                     state.listingVersion == version && state.canStartAction && admit()
                 if (accepted && claim == null) CompletableDeferred<Unit>().also { activeRestoreWrite = it } else null
             }
-            if (!accepted) return null
+            if (!accepted) {
+                releaseReaders()
+                return null
+            }
             return withContext(NonCancellable) {
                 try {
                     mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
@@ -1562,10 +1566,14 @@ class LibraryController internal constructor(
                 }
                 ended.complete(Unit)
             }
+            releaseReaders()
+            if (listing.holdsLock(this)) listing.unlock(this)
+        }
+
+        private fun releaseReaders() {
             if (multipleReaders) synchronized(sessions) {
                 if (restoring === this) restoring = null
             }
-            if (listing.holdsLock(this)) listing.unlock(this)
         }
     }
 
