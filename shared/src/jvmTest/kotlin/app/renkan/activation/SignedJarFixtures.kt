@@ -94,25 +94,48 @@ internal object SignedJarFixtures {
         unsigned: String? = null,
         missingManifestSection: String? = null,
         wrongManifestDigest: Boolean = false,
+        wrapAt72Bytes: Boolean = false,
     ): MutableMap<String, ByteArray> {
+        fun lines(text: String) = if (wrapAt72Bytes) wrapped(text) else text.encodeToByteArray()
         fun section(name: String, bytes: ByteArray, extra: String = "") =
             "Name: $name\r\nSHA-256-Digest: ${encoded(bytes)}\r\n$extra\r\n"
         val sections = payload.mapValues { (name, bytes) -> section(name, bytes, if (name == XML) sectionExtra else "") }
         val body = sections.filterKeys { it != missingManifestSection }.values.joinToString("")
-        val manifest = "Manifest-Version: 1.0\r\n$attributes\r\n$body".encodeToByteArray()
+        val manifest = lines("Manifest-Version: 1.0\r\n$attributes\r\n$body")
         val manifestDigest = encoded(if (wrongManifestDigest) byteArrayOf() else manifest)
-        val sf = buildString {
-            append("Signature-Version: 1.0\r\nCreated-By: 1.0 (Android)\r\n")
-            append("SHA-256-Digest-Manifest: $manifestDigest\r\n\r\n")
-            for ((name, value) in sections) {
-                if (name != unsigned) append(section(name, value.encodeToByteArray()))
-            }
-        }.encodeToByteArray()
+        val sf = lines(
+            buildString {
+                append("Signature-Version: 1.0\r\nCreated-By: 1.0 (Android)\r\n")
+                append("SHA-256-Digest-Manifest: $manifestDigest\r\n\r\n")
+                for ((name, value) in sections) {
+                    if (name != unsigned) append(section(name, lines(value)))
+                }
+            },
+        )
         return payload.toMutableMap().apply {
             put(SF, sf)
             put("META-INF/CERT.RSA", block(listOfNotNull(key, second), sf))
             put(MANIFEST, manifest)
         }
+    }
+
+    /** Wraps each header line as java.util.jar.Manifest writes it: by byte count, even inside a UTF-8 character. */
+    private fun wrapped(text: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        for ((index, line) in text.split("\r\n").withIndex()) {
+            if (index > 0) out.write("\r\n".encodeToByteArray())
+            val bytes = line.encodeToByteArray()
+            if (bytes.isEmpty()) continue
+            out.write(bytes, 0, 1)
+            var position = 1
+            while (bytes.size - position > 71) {
+                out.write(bytes, position, 71)
+                out.write("\r\n ".encodeToByteArray())
+                position += 71
+            }
+            out.write(bytes, position, bytes.size - position)
+        }
+        return out.toByteArray()
     }
 
     fun zip(entries: Map<String, ByteArray>): ByteArray {

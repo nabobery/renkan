@@ -72,7 +72,7 @@ class JarPackageInspectorTest {
         PackageApproval(RepositoryId("r"), "app.example.one", signer, 20, digest(bytes), PackageFormat.Jar)
 
     @Test
-    fun lateManifestAndSignedAndroidMetadataGiveAnOrderedImmutableSnapshot() = runBlocking {
+    fun lateManifestAndSignedAndroidMetadataGiveAnOrderedImmutableSnapshot() = runBlocking<Unit> {
         val entries = payload().apply { put("assets/cronet-runtime.apk", zip(mapOf("classes.dex" to byteArrayOf(3)))) }
         val signed = signed(key, entries)
         assertEquals(MANIFEST, signed.keys.last())
@@ -96,6 +96,23 @@ class JarPackageInspectorTest {
             entry.bytes().fill(0)
             assertContentEquals(entries.getValue(entry.name), entry.bytes())
         }
+        assertFailsWith<UnsupportedOperationException> { (snapshot.entries as MutableList<*>).removeAt(0) }
+        assertFailsWith<UnsupportedOperationException> { (snapshot.entryClasses as MutableList<*>).removeAt(0) }
+    }
+
+    @Test
+    fun headerWrappedInsideAMultibyteCharacterIsJoinedBeforeDecoding() = runBlocking<Unit> {
+        val name = "assets/" + "\u00e9".repeat(30) + "x.txt"
+        val signed = signed(key, payload() + (name to byteArrayOf(0)), wrapAt72Bytes = true)
+        val manifest = signed.getValue(MANIFEST)
+        val split = "c30d0a20a9".hexToByteArray()
+        assertTrue((0..manifest.size - split.size).any { at -> split.indices.all { manifest[at + it] == split[it] } })
+        assertNotNull(inspect(zip(signed)))
+    }
+
+    @Test
+    fun androidManifestMayStartWithAByteOrderMark() = runBlocking<Unit> {
+        assertNotNull(inspect(zip(signed(key, payload("\uFEFF" + xml)))))
     }
 
     @Test
