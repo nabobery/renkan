@@ -100,6 +100,7 @@ internal class IsolatedSources(
 private class SourceConnection(private val connected: CompletableDeferred<IBinder?>) : ServiceConnection {
     @Volatile
     var died = false
+        private set
 
     override fun onServiceConnected(name: ComponentName, service: IBinder) {
         connected.complete(service)
@@ -119,7 +120,10 @@ private class BinderGuest(
     private val connection: SourceConnection,
     private val service: IBinder,
 ) : SourceGuest {
-    override val died: Boolean get() = connection.died
+    @Volatile
+    private var failed = false
+
+    override val died: Boolean get() = connection.died || failed
 
     private fun port(source: SourceRelay) = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -181,7 +185,7 @@ private class BinderGuest(
             }
         } catch (failure: RemoteException) {
             line.close()
-            connection.died = true
+            failed = true
             throw SourceFailure(SourceProblem.Failed, "The extension ended unexpectedly.", failure)
         }
         return line
