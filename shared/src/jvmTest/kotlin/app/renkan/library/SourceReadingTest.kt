@@ -1,6 +1,7 @@
 package app.renkan.library
 
 import app.renkan.activation.ActivePackages
+import app.renkan.backup.RestoreDriver
 import app.renkan.backup.privateField
 import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ArchiveStaging
@@ -8,8 +9,10 @@ import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ReadingProgress
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.ChapterReader
@@ -34,21 +37,25 @@ import app.renkan.source.SourcePage
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceSessions
 import app.renkan.source.explanation
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -75,8 +82,13 @@ class SourceReadingTest {
             { library.openDatabase() }, SourceSessions(FakeRunner { server }, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
         )
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        val driver = RestoreDriver()
+        @Volatile var beforeReading: () -> Unit = {}
         val library: LibraryController = LibraryController(
-            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway, multipleReaders = multipleReaders,
+            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope,
+            LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()), gateway,
+            beforeReading = { beforeReading(); {} }, multipleReaders = multipleReaders,
+            open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
         )
 
         suspend fun state(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
@@ -282,6 +294,34 @@ class SourceReadingTest {
 
         app.library.openWhileWanted(chapter)
         assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun aWaitingOpenRetriesTheLookupAfterTheFirstReadFails() = sourceTest {
+        val app = app(multipleReaders = true)
+        val chapter = app.gateway.keepForReading(app.gateway.chapters(app.addSource(secrets), title), "/1")
+        app.state { it.categoriesCurrent }
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        app.driver.beforeBegin = {
+            app.driver.beforeBegin = {}
+            entered.complete(Unit)
+            check(release.await(20, TimeUnit.SECONDS))
+            throw IOException("First lookup failed")
+        }
+        val first = app.scope.async { app.library.openReader(chapter) }
+        val waiting = try {
+            entered.await()
+            app.scope.async(start = CoroutineStart.UNDISPATCHED) { app.library.openReader(chapter) }
+                .also { assertTrue(!it.isCompleted) }
+        } finally {
+            release.countDown()
+        }
+        assertNull(first.await())
+        val opened = assertNotNull(waiting.await())
+        assertSame(opened, app.library.readers.value.single())
+        assertEquals(chapter, opened.reader.value?.chapterId)
+        assertEquals(chapter, opened.unlisted.value?.chapters?.first()?.id)
     }
 
     @Test
@@ -600,6 +640,34 @@ class SourceReadingTest {
         assertEquals(edition, state.removed.single().id)
         assertEquals(emptyList(), state.editions)
         assertEquals(emptyList(), state.history)
+    }
+
+    @Test
+    fun cancellingPageReplacementBeforeAdmissionLeavesTheCurrentSessionUsable() = sourceTest {
+        val app = app(multipleReaders = true)
+        val chapter = app.addedChapters(app.addSource(secrets)).first().id
+        val handle = assertNotNull(app.library.openReader(chapter))
+        val current = assertNotNull(handle.reader.value)
+        current.setViewport(400, 600)
+        current.drawn()
+        app.state { it.editions.single().chapters.first().pageCount == 3 }
+        val jobs = app.scope.coroutineContext.job
+        val existing = jobs.children.toSet()
+        lateinit var replacement: Job
+        app.beforeReading = {
+            replacement = jobs.children.single { it !in existing }
+            replacement.cancel()
+        }
+        handle.useNewPages(chapter)
+        replacement.join()
+        assertTrue(replacement.isCancelled)
+        assertSame(current, handle.reader.value)
+        assertTrue((current.view.value as ReaderView.Showing).pages.first().tiles.isNotEmpty())
+        current.scrollBy(900f)
+        current.settle()
+        handle.close()
+        app.state { it.history.any { row -> row.chapterId == chapter } }
+        assertNotNull(app.progress(chapter).position)
     }
 
     @Test

@@ -61,6 +61,7 @@ import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.reader.ReaderView
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -357,13 +358,68 @@ class LibraryControllerTest {
 
     private suspend fun Library.contents(): List<String> = withLibrary(databasePath) { it.contents() }
 
-    @Test
-    fun aLookupDuringTheFinalMergeProbeReservesItsChapterUntilCancellation() = library {
+    private fun Library.withReaders(readerScope: CoroutineScope = scope): LibraryController {
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
-        val controller = LibraryController(
-            databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope,
+        return LibraryController(
+            databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, readerScope,
             PageReading(resources, DesktopPageImaging()), multipleReaders = true,
         )
+    }
+
+    @Test
+    fun refusedRestoreAllowsAnOpenBeforeTheListingIsReleased() = library {
+        val controller = withReaders()
+        val listing = controller.RestoreListing()
+        try {
+            picker.choose(series())
+            val rows = controller.run { addFolder() }
+            assertNull(listing.write(rows.listingVersion - 1, {}, { true }) { true })
+            val chapter = rows.chapters.first().id
+            assertEquals(chapter, controller.openReader(chapter)?.reader?.value?.chapterId)
+        } finally {
+            listing.release()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun closingAReaderDuringResetNotificationSkipsItAndStillNotifiesTheNextReader() = library {
+        val dispatcher = PausableDispatcher()
+        val controller = withReaders(CoroutineScope(scope.coroutineContext + dispatcher))
+        try {
+            archive("Series/Ch. 3.cbz", "3-1", "3-2")
+            picker.choose(series())
+            val chapters = controller.run { addFolder() }.chapters
+            val handles = chapters.map { assertNotNull(controller.openReader(it.id)) }
+            val (first, middle, last) = handles.map { handle ->
+                assertNotNull(handle.reader.value).also { reader ->
+                    reader.setViewport(400, 600)
+                    reader.view.first { it is ReaderView.Showing }
+                }
+            }
+            controller.openDatabase().write { writer ->
+                chapters.forEach { writer.resetReading(it.id, writer.readingProgress(it.id).generation) }
+            }
+            // Detach on the first notice, keeping the background close queued until the checks finish.
+            dispatcher.paused = true
+            val closed = scope.launch(Dispatchers.Unconfined) {
+                first.view.first { it is ReaderView.Showing && it.notice?.contains("reset") == true }
+                handles[1].close()
+            }
+            controller.showStored(null)
+            closed.join()
+            assertNull(handles[1].reader.value)
+            assertNull((middle.view.value as ReaderView.Showing).notice)
+            assertTrue("reset" in assertNotNull((last.view.value as ReaderView.Showing).notice))
+        } finally {
+            dispatcher.resume()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun aLookupDuringTheFinalMergeProbeReservesItsChapterUntilCancellation() = library {
+        val controller = withReaders()
         val listing = controller.RestoreListing()
         try {
             val version = controller.idle().listingVersion
