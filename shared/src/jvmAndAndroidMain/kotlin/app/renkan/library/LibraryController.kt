@@ -117,8 +117,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -138,7 +141,8 @@ import kotlin.time.Clock
  * finished, failed or was cancelled before or after its commit, so a grant nothing uses is released
  * and one a committed binding uses is kept.
  *
- * With [reading], one chapter at a time can be open for reading while actions run. Opening waits
+ * With [reading], each reader can open a chapter while actions run. By default there is one reader.
+ * With [multipleReaders], opening an occupied chapter returns its reader for focus. Opening waits
  * for the previous chapter to close, so its last place is saved first. Saving a place writes
  * directly to the library, which never holds a transaction while files are read, so it does not
  * wait for an action to finish. Once a chapter closes, whether the library records it as read is
@@ -178,6 +182,7 @@ class LibraryController internal constructor(
     private val offline: OfflineChapters? = null,
     private val downloads: Downloads? = null,
     offlineStore: (suspend () -> OfflineStore?)? = null,
+    private val multipleReaders: Boolean = false,
     open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it, packageFormat) },
 ) : LocalLibrary {
 
@@ -196,9 +201,10 @@ class LibraryController internal constructor(
         offline: OfflineChapters? = null,
         downloads: Downloads? = null,
         offlineStore: (suspend () -> OfflineStore?)? = null,
+        multipleReaders: Boolean = false,
     ) : this(
         databasePath, packageFormat, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading,
-        onEditionRemoved = onEditionRemoved, offline = offline, downloads = downloads, offlineStore = offlineStore,
+        onEditionRemoved = onEditionRemoved, offline = offline, downloads = downloads, offlineStore = offlineStore, multipleReaders = multipleReaders,
     )
 
     private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
@@ -212,9 +218,9 @@ class LibraryController internal constructor(
     private val database = CompletableDeferred<LibraryDatabase>()
 
     /**
-     * Opens [database]. Cancelling stops an open that can be stopped. One blocked in file I/O keeps going, and its
-     * database is still published, so that closing can close its file. If the job ends without publishing, as when
-     * [scope] is cancelled before it starts, [database] is cancelled so callers waiting for it stop.
+     * An open blocked in file I/O can outlive cancellation. Shutdown waits for the opener to finish
+     * so it can close the file. If [scope] is cancelled before the opener starts, cancelling [database]
+     * on completion releases callers waiting for it.
      */
     private val databaseOpening = scope.launch(Dispatchers.IO) {
         try {
@@ -277,11 +283,27 @@ class LibraryController internal constructor(
     /** The chapter the running action relinked, whose open reader reads it again once the library shows it. Guarded by [serial]. */
     private var relinked: ChapterId? = null
 
-    private val readerOwner = ReaderOwner(mutableState)
-    override val reader: StateFlow<ChapterReader?> = readerOwner.reader
+    private val singleReader = newOwner()
+    override val reader: StateFlow<ChapterReader?> = singleReader.reader
 
-    // Opening, closing and quitting decide under this lock, and never wait or publish while holding it.
-    private val sessions = ReaderAdmission(readerOwner::openChapters)
+    private val openReaders = MutableStateFlow<List<ReaderHandle>>(emptyList())
+    internal val readers = openReaders.asStateFlow()
+
+    private val owners = mutableSetOf<ReaderOwner>()
+    private val stopLookups = CompletableDeferred<Unit>()
+    private val importsOpening = mutableSetOf<CompletableDeferred<Unit>>()
+    private val openings = mutableSetOf<Opening>()
+    private val closings = mutableSetOf<Closing>()
+    private var restoring: RestoreListing? = null
+
+    // ReaderAdmission calls the supplier under the same monitor as reserve, attach and detach.
+    private val sessions = ReaderAdmission {
+        buildSet {
+            openings.forEach { add(it.chapter) }
+            owners.forEach { add(checkNotNull(it.attached).chapterId) }
+            closings.forEach { if (!it.saved) add(it.session.chapterId) }
+        }
+    }
 
     private val retention = offlineStore?.let { store ->
         DownloadStorageController(store, scope, ::openDatabase, sessions, onReleased = { publishListing() })
@@ -768,6 +790,7 @@ class LibraryController internal constructor(
 
     private fun privacyEdit(write: (LibraryWriter) -> Unit) = edit { db ->
         listing.withLock {
+            staleReaders()
             mutableState.update { it.staleListing(updatingPrivacy = true) }
             db.write(write)
         }
@@ -863,7 +886,7 @@ class LibraryController internal constructor(
             }
             withContext(NonCancellable) {
                 publishListing(outcome, duringAction)
-                readerOwner.checkOpenSession(relinked = null)
+                checkOpenSessions(relinked = null)
             }
         } finally {
             finish(edit)
@@ -894,38 +917,70 @@ class LibraryController internal constructor(
     }
 
     /** Opens [chapterId] as [LocalLibrary.openChapter] says, and also does nothing once the library is closing. */
-    override fun openChapter(chapterId: ChapterId) = readerOwner.openChapter(chapterId)
+    override fun openChapter(chapterId: ChapterId) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { openReader(chapterId) }
+    }
 
-    override fun closeChapter() = readerOwner.closeChapter()
+    override fun closeChapter() = singleReader.close()
 
-    override fun openAdjacentChapter(from: ChapterId, forward: Boolean) = readerOwner.openAdjacentChapter(from, forward)
+    override fun openAdjacentChapter(from: ChapterId, forward: Boolean) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { ownerOf(from)?.adjacent(from, forward) }
+    }
 
-    override fun useNewPages(chapterId: ChapterId) = readerOwner.useNewPages(chapterId)
+    private fun ownerOf(chapterId: ChapterId): ReaderOwner? = if (!multipleReaders) singleReader else synchronized(sessions) {
+        owners.firstOrNull { it.attached?.chapterId == chapterId }
+    }
 
-    override fun downloadAgain(chapterId: ChapterId) = readerOwner.downloadAgain(chapterId)
+    override fun useNewPages(chapterId: ChapterId) {
+        ownerOf(chapterId)?.useNewPages(chapterId)
+    }
+
+    override fun downloadAgain(chapterId: ChapterId) {
+        ownerOf(chapterId)?.downloadAgain(chapterId)
+    }
 
     /**
      * Opens the chapter of [editionId] that [chapterKey] names, once that title is linked to a source,
      * so a chapter the person asked to read opens where the title was linked. The source's own rows
      * come first, since it can list a chapter the backup never had; the backup's follow.
      */
-    internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String): Boolean {
-        val chapter = try {
-            database.await().read { reader ->
-                reader.remote.remoteChapters(editionId).firstOrNull { it.key == chapterKey }?.chapterId
-                    ?: reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        } ?: return false
-        openWhileWanted(chapter)
-        return reader.value?.chapterId == chapter
+    internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String): Boolean =
+        openImportedReader(editionId, chapterKey) != null
+
+    // Shutdown can end chapter lookups while accepted edits still need the database to open.
+    private suspend fun databaseForLookup(): LibraryDatabase? = select {
+        stopLookups.onAwait { null }
+        database.onAwait { it }
+    }
+
+    /** The source or import key must be resolved before there is a chapter id to reserve. */
+    internal suspend fun openImportedReader(editionId: EditionId, chapterKey: String): ReaderHandle? {
+        val resolving = CompletableDeferred<Unit>()
+        synchronized(sessions) {
+            if (shutdown != null || restoring != null) return null
+            importsOpening.add(resolving)
+        }
+        try {
+            val chapter = try {
+                databaseForLookup()?.read { reader ->
+                    reader.remote.remoteChapters(editionId).firstOrNull { it.key == chapterKey }?.chapterId
+                        ?: reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } ?: return null
+            val opened = openReader(chapter)
+            return if (multipleReaders) opened else singleReader.takeIf { reader.value?.chapterId == chapter }
+        } finally {
+            synchronized(sessions) { importsOpening.remove(resolving) }
+            resolving.complete(Unit)
+        }
     }
 
     /** Opens [chapterId] as [openChapter] does, unless the caller is cancelled before it is open. */
-    internal suspend fun openWhileWanted(chapterId: ChapterId) = readerOwner.openWhileWanted(chapterId)
+    internal suspend fun openWhileWanted(chapterId: ChapterId) = openReader(chapterId)
 
     /** Runs [removal] while no Download again deletes pages of a title it checked is in the library, or asks for it. */
     private suspend fun <T> removingTitles(removal: suspend () -> T): T = downloads.let { if (it != null) it.removingTitles(removal) else removal() }
@@ -956,318 +1011,380 @@ class LibraryController internal constructor(
         }
     }
 
-    /** The reader publishes its unlisted title and repair request in the same snapshot as the library. */
-    private inner class ReaderOwner(private val state: LibraryPublications) {
-        private val openSession = MutableStateFlow<ReaderSession?>(null)
-        val reader: StateFlow<ChapterReader?> = openSession.asStateFlow()
+    private class Opening(val owner: ReaderOwner, val chapter: ChapterId, val leaving: ReaderSession?) {
+        val finished = CompletableDeferred<Unit>()
+    }
 
-        /** The chapter open for reading, which [reader] shows once [publishSession] runs. Guarded by [sessions]. */
-        private var attached: ReaderSession? = null
+    private class Closing(val session: ReaderSession, val previous: Job?) {
+        val finished = CompletableDeferred<Unit>()
+        var saved = false
+    }
 
-        private val closingChapters = mutableMapOf<ChapterId, Int>()
+    /** Only the controller may transfer a chapter between owners. A handle always acts on its own visit. */
+    private class ReaderOwner(
+        private val navigate: suspend (ReaderOwner, ChapterId, Boolean) -> ReaderHandle?,
+        private val replace: (ReaderOwner, ChapterId) -> Unit,
+        private val repair: (ReaderOwner, ChapterId) -> Unit,
+        private val leave: (ReaderOwner) -> Unit,
+    ) : ReaderHandle {
+        override suspend fun adjacent(from: ChapterId, forward: Boolean) = navigate(this, from, forward)
+        override fun useNewPages(chapterId: ChapterId) = replace(this, chapterId)
+        override fun downloadAgain(chapterId: ChapterId) = repair(this, chapterId)
+        override fun close() = leave(this)
 
-        /**
-         * Closing of the last chapter that was open, which opening the next one and quitting wait for.
-         * Started before the chapter leaves [reader], so quitting never misses it. Guarded by [sessions].
-         */
-        private var closing: Job? = null
+        // Guarded by sessions. A closing may outlive an adjacent move in the same reader.
+        var attached: ReaderSession? = null
+        var opening: Opening? = null
+        var closing: Job? = null
 
-        /** The opening asked for last, which ends the look-up of an earlier one. Guarded by [sessions]. */
-        private var opening: Any? = null
+        // Retain the lookup id under the listing mutex even when a stale listing must hide the rows.
+        var outside: EditionId? = null
+        val edition = MutableStateFlow<LibraryEdition?>(null)
+        val request = MutableStateFlow<DownloadAgainState?>(null)
+        val shown = MutableStateFlow<ReaderSession?>(null)
+        val publishing = Any()
+        override val reader = shown.asStateFlow()
+        override val unlisted = edition.asStateFlow()
+        override val downloadAgain = request.asStateFlow()
+    }
 
-        /** Publications of [attached] take turns, so an earlier one never replaces a later one. */
-        private val publishing = Any()
+    private fun newOwner() = ReaderOwner(::navigate, ::replacePages, ::repairDownload, ::closeReader)
 
-        val unlisted: LibraryEdition? get() = state.value.unlisted
+    /** Returns the handle to focus, whether this request opened it or found an existing reader. */
+    internal suspend fun openReader(chapterId: ChapterId): ReaderHandle? =
+        open(chapterId, if (multipleReaders) newOwner() else singleReader)
 
-        /** Called by [ReaderAdmission] under [sessions] before releasing any downloaded pages. */
-        fun openChapters(): Set<ChapterId> = buildSet {
-            addAll(closingChapters.keys)
-            attached?.let { add(it.chapterId) }
+    private fun ReaderOwner.listing(): LibraryState =
+        if (multipleReaders) state.value.copy(unlisted = edition.value) else state.value
+
+    private suspend fun navigate(owner: ReaderOwner, from: ChapterId, forward: Boolean): ReaderHandle? {
+        val leaving = synchronized(sessions) { owner.attached } ?: return null
+        if (leaving.chapterId != from) return null
+        val next = owner.listing().adjacentChapter(from, forward) ?: return null
+        return open(next.id, owner, leaving, forward)
+    }
+
+    private fun replacePages(owner: ReaderOwner, chapterId: ChapterId) {
+        val leaving = synchronized(sessions) { owner.attached } ?: return
+        val (shown, revision) = leaving.shownRevision ?: return
+        if (shown != chapterId || owner.listing().editionOf(chapterId)?.fromSource != true) return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            open(chapterId, owner, leaving, replacing = revision)
         }
+    }
 
-        fun openChapter(chapterId: ChapterId) {
-            val reading = reading ?: return
-            val lookUp = openListed(chapterId, reading) ?: return
-            scope.launch { lookUpAndOpen(chapterId, lookUp, reading) }
-        }
-
-        suspend fun openWhileWanted(chapterId: ChapterId) {
-            val reading = reading ?: return
-            val caller = currentCoroutineContext()
+    private suspend fun open(
+        chapterId: ChapterId,
+        owner: ReaderOwner,
+        leaving: ReaderSession? = null,
+        forward: Boolean = true,
+        replacing: ManifestRevisionId? = null,
+    ): ReaderHandle? {
+        val reading = reading ?: return null
+        val caller = currentCoroutineContext()
+        val opening = Opening(owner, chapterId, leaving)
+        while (true) {
             caller.ensureActive()
-            val lookUp = openListed(chapterId, reading, caller[Job]) ?: return
-            lookUpAndOpen(chapterId, lookUp, reading)
+            val wait = synchronized(sessions) {
+                caller.ensureActive()
+                if (shutdown != null || restoring != null || owner.attached !== leaving) return null
+                if (multipleReaders && leaving != null && owner.opening != null) return null
+                val pending = if (multipleReaders) {
+                    val existing = owners.firstOrNull { it.attached?.chapterId == chapterId }
+                    val openingChapter = openings.firstOrNull { it.chapter == chapterId }
+                    when {
+                        openingChapter != null -> openingChapter.finished
+                        existing != null && existing !== owner -> return existing
+                        else -> closings.firstOrNull { it.session.chapterId == chapterId }?.finished
+                    }
+                } else null
+                if (pending == null) {
+                    owner.opening = opening
+                    openings.add(opening)
+                }
+                pending
+            } ?: break
+            wait.await()
         }
 
-        /** Opens [chapterId] if the library lists it. Otherwise returns the request to look it up with, or null when nothing may open. */
-        private fun openListed(chapterId: ChapterId, reading: PageReading, caller: Job? = null): Any? {
-            val edition = state.value.editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }
-            val chapter = edition?.chapters?.first { it.id == chapterId }
-            val request = Any()
-            synchronized(sessions) {
-                if (shutdown != null || attached != null || caller?.isActive == false) return null
-                opening = request
-                if (chapter == null || sessions.isReserved(chapterId)) return request
-                if (!state.value.canOpen(edition, chapter)) return null
-                attach(chapter, reading)
+        try {
+            val rows = owner.listing()
+            val edition = if (leaving != null) {
+                rows.editionOf(chapterId)
+            } else {
+                rows.editions.firstOrNull { title -> title.chapters.any { it.id == chapterId } }
             }
-            publishSession()
+            if (leaving == null && (edition == null || sessions.isReserved(chapterId))) {
+                return lookUpAndOpen(opening, reading)
+            }
+            val chapter = edition?.chapters?.firstOrNull { it.id == chapterId } ?: return null
+            if (replacing == null && !rows.canOpen(edition, chapter)) return null
+            val carried = leaving?.let { CarriedLayout(it.readingLayout, atEnd = !forward) }
+            return attach(opening, chapter, reading, carried, replacing)
+        } finally {
+            synchronized(sessions) {
+                if (owner.opening === opening) owner.opening = null
+                openings.remove(opening)
+            }
+            opening.finished.complete(Unit)
+        }
+    }
+
+    /** Called under sessions, both before publishing an outside title and at the point of attachment. */
+    private fun Opening.current() = shutdown == null && owner.opening === this && owner.attached === leaving
+
+    private suspend fun lookUpAndOpen(opening: Opening, reading: PageReading): ReaderHandle? = listing.withLock {
+        val owner = opening.owner
+        val chapterId = opening.chapter
+        val outsideIds = outsideIds()
+        val (edition, listed) = try {
+            databaseForLookup()?.read { reader ->
+                val editionId = reader.remote.remoteEditionOf(chapterId)
+                    ?: reader.outsideImportedEdition(chapterId)
+                    ?: return@read null
+                val outside = reader.unlistedEdition(editionId)
+                if (outside != null) return@read outside to null
+                val listed = reader.listing(outsideIds)
+                listed.editions.first { it.id == editionId } to listed
+            } ?: return null
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            staleReaders()
+            mutableState.update { it.staleListing() }
+            if (synchronized(sessions) { opening.current() }) show(describe(failure))
             return null
         }
+        val chapter = edition.chapters.firstOrNull { it.id == chapterId } ?: return null
+        if (!state.value.canOpen(edition, chapter) || !synchronized(sessions) { opening.current() }) return null
+        val previous = owner.outside
+        val shown = owner.listing().unlisted
+        if (listed == null) {
+            owner.outside = edition.id
+            owner.showOutside(edition.withAvailability())
+        } else {
+            showReaders(listed)
+            mutableState.update { it.showing(listed) }
+        }
+        var attached = false
+        try {
+            attach(opening, chapter, reading).also { attached = it != null }
+        } finally {
+            if (!attached && listed == null) {
+                owner.outside = previous
+                owner.showOutside(shown)
+            }
+        }
+    }
 
-        /**
-         * Looks up [chapterId] when its edition was outside the library or a release was committing.
-         * Opens it with the latest download availability unless [request] gave way to a
-         * later one or the caller is cancelled. An edition that was added or restored since is shown in
-         * the library first.
-         */
-        private suspend fun lookUpAndOpen(chapterId: ChapterId, request: Any, reading: PageReading) {
-            val caller = currentCoroutineContext()
-            listing.withLock {
-                val (edition, listed) = try {
-                    database.await().read { reader ->
-                        // A chapter from a source, or one of a title from a backup that shows outside the library.
-                        val editionId = reader.remote.remoteEditionOf(chapterId)
-                            ?: reader.outsideImportedEdition(chapterId)
-                            ?: return@read null
-                        val unlisted = reader.unlistedEdition(editionId)
-                        if (unlisted != null) return@read unlisted to null
-                        val listed = reader.listing(unlisted = null)
-                        listed.editions.first { it.id == editionId } to listed
-                    } ?: return
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: Exception) {
-                    state.update { it.staleListing() }
-                    if (synchronized(sessions) { shutdown == null && opening === request }) show(describe(failure))
-                    return
+    private fun ReaderOwner.publishDownloadAgain() {
+        if (!multipleReaders) mutableState.update { it.copy(downloadAgain = request.value) }
+    }
+
+    private fun ReaderOwner.forgetDownloadAgain() {
+        request.value = null
+        publishDownloadAgain()
+    }
+
+    private fun ReaderOwner.beginDownloadAgain(asking: DownloadAgainState): Boolean {
+        val before = request.value
+        val current = reader.value
+        if (before?.pending == true || (multipleReaders && current?.chapterId != asking.chapterId)) return false
+        if (!request.compareAndSet(before, asking)) return false
+        if (multipleReaders && synchronized(sessions) { attached !== current }) {
+            request.update { if (it === asking) null else it }
+            return false
+        }
+        publishDownloadAgain()
+        return true
+    }
+
+    private fun repairDownload(owner: ReaderOwner, chapterId: ChapterId) {
+        val asking = DownloadAgainState(chapterId, pending = true)
+        launchDownloadRequest(admit = { owner.beginDownloadAgain(asking) }) { downloads ->
+            var outcome = DOWNLOAD_NOT_ASKED
+            try {
+                outcome = try {
+                    val request = downloads.downloadAgain(chapterId)
+                    if (request.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) DOWNLOAD_AWAITS_ACCOUNT else DOWNLOADING_AGAIN
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: DownloadRequestStaleException) {
+                    DOWNLOAD_NOT_IN_LIBRARY
+                } catch (_: StoredPageUnreadableException) {
+                    DOWNLOAD_NOT_CHECKED
+                } catch (_: Exception) {
+                    DOWNLOAD_NOT_ASKED
                 }
-                val chapter = edition.chapters.first { it.id == chapterId }
-                if (!state.value.canOpen(edition, chapter)) return
-                if (!synchronized(sessions) { mayOpen(request) }) return
-                val shownBefore = unlisted
-                // Shown before the chapter, so its neighbours are known, and an observer may close it already.
-                state.update { if (listed == null) it.copy(unlisted = edition.withAvailability()) else it.showing(listed) }
-                var opened = false
-                try {
-                    opened = sessions.admit(chapterId) {
-                        (mayOpen(request) && caller.isActive).also { if (it) attach(chapter, reading) }
-                    }
-                } finally {
-                    if (!opened && listed == null) state.update { it.copy(unlisted = shownBefore) }
-                }
-                if (!opened) return
+            } finally {
+                val result = DownloadAgainState(chapterId, pending = false, outcome)
+                owner.request.update { if (it === asking) result else it }
+                owner.publishDownloadAgain()
             }
-            publishSession()
+            publishListing()
         }
+    }
 
-        /** Whether [request] is still the opening asked for last. Called under [sessions]. */
-        private fun mayOpen(request: Any): Boolean = shutdown == null && attached == null && opening === request
-
-        /**
-         * Opens the neighbour of [from] as [LocalLibrary.openAdjacentChapter] says. The chapter being
-         * left closes as going back to the library closes it, saving its last settled place, and the
-         * neighbour reads nothing until that closing finished.
-         */
-        fun openAdjacentChapter(from: ChapterId, forward: Boolean) {
-            val reading = reading ?: return
-            val chapter = state.value.adjacentChapter(from, forward) ?: return
-            val leaving = synchronized(sessions) { attached } ?: return
-            if (leaving.chapterId != from) return
-            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                val opened = sessions.admit(chapter.id) {
-                    if (shutdown != null || attached !== leaving) return@admit false
-                    val carried = CarriedLayout(leaving.readingLayout, atEnd = !forward)
-                    attached = null
-                    startClosing(leaving)
-                    attach(chapter, reading, carried)
-                    true
-                }
-                if (opened) {
-                    forgetDownloadAgain()
-                    publishSession()
-                }
-            }
-        }
-
-        fun useNewPages(chapterId: ChapterId) {
-            val reading = reading ?: return
-            val chapter = state.value.editionOf(chapterId)?.takeIf { it.fromSource }?.chapters?.first { it.id == chapterId } ?: return
-            synchronized(sessions) {
-                val leaving = attached ?: return
-                val (shown, revision) = leaving.shownRevision ?: return
-                if (shutdown != null || shown != chapterId) return
-                attached = null
-                startClosing(leaving)
-                attach(chapter, reading, CarriedLayout(leaving.readingLayout, atEnd = false), replacing = revision)
-            }
-            forgetDownloadAgain()
-            publishSession()
-        }
-
-        private fun beginDownloadAgain(asking: DownloadAgainState): Boolean {
-            while (true) {
-                val before = state.value
-                if (before.downloadAgain?.pending == true) return false
-                if (state.compareAndSet(before, before.copy(downloadAgain = asking))) return true
-            }
-        }
-
-        fun downloadAgain(chapterId: ChapterId) {
-            val asking = DownloadAgainState(chapterId, pending = true)
-            launchDownloadRequest(admit = { beginDownloadAgain(asking) }) { downloads ->
-                var outcome = DOWNLOAD_NOT_ASKED
-                try {
-                    outcome = try {
-                        val request = downloads.downloadAgain(chapterId)
-                        if (request.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) DOWNLOAD_AWAITS_ACCOUNT else DOWNLOADING_AGAIN
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: DownloadRequestStaleException) {
-                        DOWNLOAD_NOT_IN_LIBRARY
-                    } catch (_: StoredPageUnreadableException) {
-                        DOWNLOAD_NOT_CHECKED
-                    } catch (_: Exception) {
-                        DOWNLOAD_NOT_ASKED
-                    }
-                } finally {
-                    state.update { if (it.downloadAgain === asking) it.copy(downloadAgain = DownloadAgainState(chapterId, pending = false, outcome)) else it }
-                }
-                publishListing()
-            }
-        }
-
-        /**
-         * Makes a session for [chapter] the open one, in the [carried] layout from the moment it exists,
-         * and loads the chapter once the chapter closing before it finished, with new pages in place of
-         * revision [replacing] if given. Called under [sessions].
-         */
-        private fun attach(chapter: LibraryChapter, reading: PageReading, carried: CarriedLayout? = null, replacing: ManifestRevisionId? = null) {
-            check(!sessions.isReserved(chapter.id))
-            val previous = closing
-            val endEarlierWork = beforeReading()
-            val completed = AtomicBoolean(false)
-            attached = ReaderSession(
-                title = chapter.title,
-                chapterId = chapter.id,
-                resources = reading.resources,
-                imaging = reading.imaging,
-                scope = scope,
-                load = {
-                    previous?.join()
-                    endEarlierWork()
-                    val loaded = loadChapter(chapter.id, carried, replacing)
-                    if (retention != null && loaded.completed && !completed.get()) {
-                        try {
-                            database.await().write { it.offline.rereading(chapter.id, loaded.generation) }
-                            completed.set(true)
-                        } catch (failure: Throwable) {
-                            loaded.pages.close()
-                            throw failure
-                        }
-                    }
-                    loaded
-                },
-                save = { update ->
-                    database.await().write { it.saveReadingPosition(update) }
-                    if (update.completed && completed.compareAndSet(false, true)) retention?.schedule()
-                },
-                mark = { id, revision, generation ->
-                    database.await().write { it.markRead(id, revision, generation) }
-                    if (completed.compareAndSet(false, true)) retention?.schedule()
-                },
-                recheckClaimedPlace = { database.await().read { it.claimedPlace(chapter.id) } },
-                carriedLayout = carried?.layout,
-            )
-        }
-
-        fun closeChapter() {
-            synchronized(sessions) {
-                opening = null
-                val session = attached ?: return
-                attached = null
-                startClosing(session)
-            }
-            forgetDownloadAgain()
-            publishSession()
-        }
-
-        /**
-         * Forgets Download again once the reader that asked for it is left, however it is left. One still being asked for
-         * goes on, and says nothing more, so the next visit shows nothing of it and can ask for its own.
-         */
-        private fun forgetDownloadAgain() {
-            state.update { if (it.downloadAgain != null) it.copy(downloadAgain = null) else it }
-        }
-
-        /** Closes [session] after the chapter closing before it, as the latest [closing]. Called under [sessions]. */
-        @OptIn(DelicateCoroutinesApi::class)
-        private fun startClosing(session: ReaderSession) {
-            val previous = closing
-            val chapter = session.chapterId
-            closingChapters[chapter] = closingChapters.getOrElse(chapter) { 0 } + 1
-            closing = scope.launch(start = CoroutineStart.ATOMIC) {
-                withContext(NonCancellable) {
-                    previous?.join()
+    private suspend fun attach(
+        opening: Opening,
+        chapter: LibraryChapter,
+        reading: PageReading,
+        carried: CarriedLayout? = null,
+        replacing: ManifestRevisionId? = null,
+    ): ReaderHandle? {
+        val owner = opening.owner
+        val caller = currentCoroutineContext()
+        val ready = CompletableDeferred<Job?>()
+        val endEarlierWork = beforeReading()
+        val completed = AtomicBoolean(false)
+        val session = ReaderSession(
+            title = chapter.title,
+            chapterId = chapter.id,
+            resources = reading.resources,
+            imaging = reading.imaging,
+            scope = scope,
+            load = {
+                ready.await()?.join()
+                endEarlierWork()
+                val loaded = loadChapter(chapter.id, carried, replacing)
+                if (retention != null && loaded.completed && !completed.get()) {
                     try {
-                        session.close()
-                    } finally {
-                        synchronized(sessions) {
-                            val remaining = closingChapters.getValue(chapter) - 1
-                            if (remaining == 0) closingChapters.remove(chapter) else closingChapters[chapter] = remaining
-                        }
+                        database.await().write { it.offline.rereading(chapter.id, loaded.generation) }
+                        completed.set(true)
+                    } catch (failure: Throwable) {
+                        loaded.pages.close()
+                        throw failure
                     }
+                }
+                loaded
+            },
+            save = { update ->
+                database.await().write { it.saveReadingPosition(update) }
+                if (update.completed && completed.compareAndSet(false, true)) retention?.schedule()
+            },
+            mark = { id, revision, generation ->
+                database.await().write { it.markRead(id, revision, generation) }
+                if (completed.compareAndSet(false, true)) retention?.schedule()
+            },
+            recheckClaimedPlace = { database.await().read { it.claimedPlace(chapter.id) } },
+            carriedLayout = carried?.layout,
+        )
+        var installed = false
+        var closing: Closing? = null
+        try {
+            val previous = sessions.admit(chapter.id) {
+                if (!opening.current() || !caller.isActive) return@admit null
+                if (multipleReaders && owners.any { it !== owner && it.attached?.chapterId == chapter.id }) return@admit null
+                closing = opening.leaving?.let { detach(owner, it) }
+                owner.attached = session
+                owners.add(owner)
+                installed = true
+                owner.closing
+            }
+            if (!installed) return null
+            closing?.let { startClosing(it) }
+            ready.complete(previous)
+            if (opening.leaving != null) owner.forgetDownloadAgain()
+            publishSession(owner)
+            // The load waits on ready. Keep other opens of this chapter waiting for the same save.
+            if (multipleReaders && replacing != null) previous?.join()
+            return owner
+        } finally {
+            if (!installed) withContext(NonCancellable) { session.close() }
+        }
+    }
+
+    private fun closeReader(owner: ReaderOwner) {
+        val closing = synchronized(sessions) {
+            owner.opening = null
+            detach(owner, owner.attached ?: return)
+        }
+        startClosing(closing)
+        owner.forgetDownloadAgain()
+        publishSession(owner)
+    }
+
+    /** Register before publishing or dispatching so neither a reopen nor shutdown can miss the save. */
+    private fun detach(owner: ReaderOwner, session: ReaderSession): Closing {
+        owner.attached = null
+        owners.remove(owner)
+        return Closing(session, owner.closing).also {
+            owner.closing = it.finished
+            closings.add(it)
+        }
+    }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun startClosing(closing: Closing) {
+        scope.launch(start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) {
+                try {
+                    closing.previous?.join()
+                    closing.session.close()
+                    synchronized(sessions) { closing.saved = true }
                     retention?.schedule()
-                    // Whether it is read and when it was last read, as the reading that just closed left them.
                     publishListing()
+                } finally {
+                    synchronized(sessions) { closings.remove(closing) }
+                    closing.finished.complete(Unit)
                 }
             }
         }
+    }
 
-        /**
-         * Shows the chapter open now in [reader]. An observer of [reader] that runs on the publishing
-         * thread holds up later publications, but never opening, closing or quitting.
-         */
-        private fun publishSession() {
-            synchronized(publishing) {
-                openSession.value = synchronized(sessions) { attached }
+    private fun publishSession(owner: ReaderOwner) {
+        // Only publications of this handle take turns. No observer runs under the admission monitor.
+        synchronized(owner.publishing) {
+            owner.shown.value = synchronized(sessions) { owner.attached }
+            if (multipleReaders) openReaders.update { current ->
+                when {
+                    owner.shown.value == null -> current - owner
+                    owner in current -> current
+                    else -> current + owner
+                }
             }
         }
+    }
 
-        suspend fun awaitClosed() {
-            forgetDownloadAgain()
-            synchronized(sessions) { closing }?.join()
+    private suspend fun closeReaders() {
+        stopLookups.complete(Unit)
+        val active = synchronized(sessions) { owners.toList() }
+        active.forEach { it.close() }
+        downloadJobs.cancelAndJoin()
+        singleReader.forgetDownloadAgain()
+        val pending = synchronized(sessions) { openings.map { it.finished } + closings.map { it.finished } + importsOpening }
+        pending.joinAll()
+    }
+
+    private suspend fun checkOpenSessions(relinked: ChapterId?) {
+        val active = synchronized(sessions) { owners.map { it to checkNotNull(it.attached) } }
+        for ((owner, session) in active) owner.checkOpenSession(session, relinked)
+    }
+
+    private suspend fun ReaderOwner.checkOpenSession(session: ReaderSession, relinked: ChapterId?) {
+        val db = try {
+            database.await()
+        } catch (_: Exception) {
+            return
         }
-
-        /**
-         * Tells the open chapter when its reading progress started over or the library holds other
-         * pages for it, and reads it again when the last action [relinked] it to the same pages.
-         */
-        suspend fun checkOpenSession(relinked: ChapterId?) {
-            val db = try {
-                database.await()
-            } catch (_: Exception) {
-                return
-            }
-            val session = synchronized(sessions) { attached } ?: return
-            val generation = runCatching { db.read { reader -> reader.readingProgress(session.chapterId).generation } }.getOrNull()
-            if (generation != null && session.markReset(generation)) return
-            val shown = session.shownRevision
-            if (shown == null) {
-                if (session.chapterId == relinked) session.reopen()
-                return
-            }
-            val (chapterId, revision) = shown
-            val current = try {
-                db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id }
-            } catch (_: Exception) {
-                return
-            }
-            when {
-                current != revision -> session.markChanged()
-                chapterId == relinked -> session.reopen()
-            }
+        val generation = runCatching { db.read { it.readingProgress(session.chapterId).generation } }.getOrNull()
+        if (synchronized(sessions) { attached !== session }) return
+        if (generation != null && session.markReset(generation)) return
+        val shown = session.shownRevision
+        if (shown == null) {
+            if (session.chapterId == relinked) session.reopen()
+            return
+        }
+        val (chapterId, revision) = shown
+        val current = try {
+            db.read { it.manifestRevisions(chapterId).lastOrNull()?.id }
+        } catch (_: Exception) {
+            return
+        }
+        if (synchronized(sessions) { attached !== session }) return
+        when {
+            current != revision -> session.markChanged()
+            chapterId == relinked -> session.reopen()
         }
     }
 
@@ -1378,7 +1495,7 @@ class LibraryController internal constructor(
     /** Shows what was stored from a source, with [notice] about it, and tells the open chapter. */
     internal suspend fun showStored(notice: String?): Long? {
         val version = publishListing(notice?.let(::Outcome))
-        readerOwner.checkOpenSession(relinked = null)
+        checkOpenSessions(relinked = null)
         return version
     }
 
@@ -1386,6 +1503,7 @@ class LibraryController internal constructor(
     internal inner class RestoreListing {
         suspend fun invalidate() {
             listing.lock(this)
+            staleReaders()
             mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
         }
 
@@ -1420,6 +1538,10 @@ class LibraryController internal constructor(
         private suspend fun <T> writeAdmitted(version: Long, probe: suspend () -> Unit, admit: () -> Boolean, apply: suspend () -> T): T? {
             listing.lock(this)
             probe()
+            if (multipleReaders) synchronized(sessions) {
+                if (shutdown != null || owners.isNotEmpty() || openings.isNotEmpty() || importsOpening.isNotEmpty() || closings.isNotEmpty()) return null
+                restoring = this
+            }
             var accepted = false
             val written = synchronized(admission) {
                 val state = mutableState.value
@@ -1427,9 +1549,13 @@ class LibraryController internal constructor(
                     state.listingVersion == version && state.canStartAction && admit()
                 if (accepted && claim == null) CompletableDeferred<Unit>().also { activeRestoreWrite = it } else null
             }
-            if (!accepted) return null
+            if (!accepted) {
+                releaseReaders()
+                return null
+            }
             return withContext(NonCancellable) {
                 try {
+                    staleReaders()
                     mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
                     apply()
                 } finally {
@@ -1450,7 +1576,14 @@ class LibraryController internal constructor(
                 }
                 ended.complete(Unit)
             }
+            releaseReaders()
             if (listing.holdsLock(this)) listing.unlock(this)
+        }
+
+        private fun releaseReaders() {
+            if (multipleReaders) synchronized(sessions) {
+                if (restoring === this) restoring = null
+            }
         }
     }
 
@@ -1476,25 +1609,29 @@ class LibraryController internal constructor(
     fun closeInBackground(): Job {
         // Not under sessions, so that the two locks are never held together.
         synchronized(admission) { restoreWritesClosed = true }
-        return synchronized(sessions) {
-            shutdown ?: scope.launch(start = CoroutineStart.ATOMIC) {
-                withContext(NonCancellable) {
-                    closeChapter()
-                    downloadJobs.cancelAndJoin()
-                    readerOwner.awaitClosed()
-                    running?.cancelAndJoin()
-                    edits.close()
-                    editor.join()
-                    synchronized(admission) { claim ?: activeRestoreWrite }?.await()
-                    serial.withLock {
-                        databaseOpening.cancelAndJoin()
-                        retention?.close()
-                        database.cancel()
-                        if (!database.isCancelled) runCatching { database.await().close() }
-                    }
-                }
-            }.also { shutdown = it }
+        val finished = CompletableDeferred<Unit>()
+        synchronized(sessions) {
+            shutdown?.let { return it }
+            shutdown = finished
         }
+        scope.launch(start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) {
+                closeReaders()
+                running?.cancelAndJoin()
+                edits.close()
+                editor.join()
+                synchronized(admission) { claim ?: activeRestoreWrite }?.await()
+                serial.withLock {
+                    databaseOpening.cancelAndJoin()
+                    retention?.close()
+                    database.cancel()
+                    if (!database.isCancelled) runCatching { database.await().close() }
+                }
+            }
+        }.invokeOnCompletion { cause ->
+            if (cause == null) finished.complete(Unit) else finished.completeExceptionally(cause)
+        }
+        return finished
     }
 
     /**
@@ -1663,7 +1800,7 @@ class LibraryController internal constructor(
             // Without a reliable view of the bindings, keeping every grant is the safe choice.
         }
         publishListing()
-        readerOwner.checkOpenSession(relinked = relinked.also { relinked = null })
+        checkOpenSessions(relinked = relinked.also { relinked = null })
     }
 
     /**
@@ -1681,17 +1818,39 @@ class LibraryController internal constructor(
         }
         return listing.withLock {
             val listed = try {
-                val unlisted = readerOwner.unlisted?.id
+                val unlisted = outsideIds()
                 db.read { reader -> reader.listing(unlisted) }
             } catch (_: Exception) {
                 null
             }
+            if (listed == null) staleReaders() else showReaders(listed)
             mutableState.update { current ->
                 val updated = listed?.let { current.showing(it) } ?: current.staleListing()
                 val shown = outcome?.let { updated.showing(it, duringAction || updated.activity != null) } ?: updated
                 shown.copy(loaded = true)
             }
             if (listed == null) null else mutableState.value.listingVersion
+        }
+    }
+
+    private fun outsideReaders() = if (multipleReaders) synchronized(sessions) { owners.toList() } else listOf(singleReader)
+
+    private fun outsideIds() = outsideReaders().mapNotNullTo(mutableSetOf()) { it.outside }
+
+    private fun ReaderOwner.showOutside(edition: LibraryEdition?) {
+        this.edition.value = edition
+        if (!multipleReaders) mutableState.update { it.copy(unlisted = edition) }
+    }
+
+    private fun showReaders(listed: Listing) {
+        for (owner in outsideReaders()) {
+            owner.edition.value = listed.unlisted[owner.outside]?.withAvailability()
+        }
+    }
+
+    private fun staleReaders() {
+        for (owner in outsideReaders()) {
+            owner.edition.update { it?.takeIf { title -> title.importedFrom == null } }
         }
     }
 
@@ -1710,7 +1869,7 @@ class LibraryController internal constructor(
     private fun LibraryState.showing(listed: Listing): LibraryState = copy(
         editions = listed.editions.withAvailability(),
         removed = listed.removed,
-        unlisted = listed.unlisted?.withAvailability(),
+        unlisted = singleReader.edition.value,
         categories = listed.categories,
         categoriesCurrent = true,
         updatingPrivacy = false,
@@ -1722,6 +1881,7 @@ class LibraryController internal constructor(
     )
 
     private fun publishAvailability() {
+        for (owner in outsideReaders()) owner.edition.update { it?.withAvailability() }
         mutableState.update { it.copy(editions = it.editions.withAvailability(), unlisted = it.unlisted?.withAvailability()) }
     }
 
@@ -1867,21 +2027,21 @@ class LibraryController internal constructor(
     private class Listing(
         val editions: List<LibraryEdition>,
         val removed: List<LibraryEdition>,
-        val unlisted: LibraryEdition?,
+        val unlisted: Map<EditionId, LibraryEdition>,
         val categories: List<LibraryCategory>,
         val history: List<LibraryHistoryEntry>,
         val outside: OutsideCounts,
         val hasLocalFiles: Boolean,
     )
 
-    /** The library, with the edition [unlisted] while it still is not listed. Other editions never added are left unread. */
-    private fun LibraryReader.listing(unlisted: EditionId?): Listing {
+    /** Read outside editions only for readers that need their chapter lists. */
+    private fun LibraryReader.listing(unlisted: Set<EditionId>): Listing {
         val followed = mutableMapOf<ImportCollectionId, SourceInstanceId?>()
         val added = display.members().map { libraryEdition(it, followed) }
         return Listing(
             editions = added.filter { it.removedAt == null },
             removed = added.filter { it.removedAt != null }.sortedByDescending { it.removedAt },
-            unlisted = unlisted?.let { unlistedEdition(it, followed) },
+            unlisted = unlisted.mapNotNull { unlistedEdition(it, followed) }.associateBy { it.id },
             categories = categories().map { LibraryCategory(it.id, it.name, it.hidden) },
             outside = display.outsideCounts(),
             hasLocalFiles = hasFileBindings(),
@@ -2120,3 +2280,14 @@ class LibraryController internal constructor(
 
 internal fun LibraryState.agreesToListing(version: Long): Boolean =
     loaded && categoriesCurrent && !updatingPrivacy && !updatingRestore && listingVersion == version
+
+/** One reader visit across chapter changes. An occupied neighbour returns its own handle for focus. */
+internal interface ReaderHandle {
+    val reader: StateFlow<ChapterReader?>
+    val unlisted: StateFlow<LibraryEdition?>
+    val downloadAgain: StateFlow<DownloadAgainState?>
+    suspend fun adjacent(from: ChapterId, forward: Boolean): ReaderHandle?
+    fun useNewPages(chapterId: ChapterId)
+    fun downloadAgain(chapterId: ChapterId)
+    fun close()
+}
