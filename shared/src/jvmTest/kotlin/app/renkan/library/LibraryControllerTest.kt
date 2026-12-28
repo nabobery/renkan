@@ -2078,6 +2078,36 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun closingWhileTheDatabaseOpensEndsLookupsButSavesAcceptedEdits() = library {
+        val opening = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val controller = withReaders { path ->
+            opening.complete(Unit)
+            release.await()
+            LibraryDatabase.open(path, PackageFormat.Apk)
+        }
+        try {
+            opening.await()
+            controller.createCategory("Later")
+            val lookup = scope.async(start = CoroutineStart.UNDISPATCHED) {
+                controller.openImportedReader(EditionId("outside"), "/1")
+            }
+            assertFalse(lookup.isCompleted)
+            val closing = controller.closeInBackground()
+            withTimeout(5_000) { lookup.join() }
+            release.complete(Unit)
+            withTimeout(5_000) { closing.join() }
+
+            val names = withLibrary(databasePath) { db -> db.read { reader -> reader.categories().map { it.name } } }
+            assertEquals(listOf("Later"), names)
+            assertNull(lookup.await())
+        } finally {
+            release.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
     fun closingCancelsADatabaseOpenBeforeWaitingForAChapterLookup() = library {
         val opened = CompletableDeferred<LibraryDatabase>()
         val release = CompletableDeferred<Unit>()
