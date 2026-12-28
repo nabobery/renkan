@@ -37,6 +37,7 @@ class MacKeychainKeyStoreRealTest {
     private lateinit var folder: Path
     private lateinit var security: TestSecurity
     private var keychain: Pointer? = null
+    private lateinit var path: String
     private val password = ByteArray(24).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }.encodeToByteArray()
 
     @BeforeTest
@@ -46,10 +47,11 @@ class MacKeychainKeyStoreRealTest {
         folder = createTempDirectory("renkan-keychain")
         security = Native.load("Security", TestSecurity::class.java)
         val created = PointerByReference()
-        val status = security.SecKeychainCreate(folder.resolve("test.keychain-db").toString(), password.size, password, 0, null, created)
+        val file = folder.toRealPath().resolve("test.keychain-db")
+        val status = security.SecKeychainCreate(file.toString(), password.size, password, 0, null, created)
         assertEquals(0, status, "SecKeychainCreate")
-        // Without a handle the calls would reach the default keychain.
         keychain = checkNotNull(created.value) { "SecKeychainCreate gave no keychain." }
+        path = file.toRealPath().toString()
     }
 
     @AfterTest
@@ -67,7 +69,8 @@ class MacKeychainKeyStoreRealTest {
         }
     }
 
-    private fun store() = MacKeychainKeyStore("real-keychain-test", SecurityKeychain(keychain))
+    /** The store, pointed at this test's keychain in place of the login keychain. */
+    private fun store(account: String = "real-keychain-test") = MacKeychainKeyStore(account, SecurityKeychain({ path }))
 
     @Test
     fun keyIsMissingThenKeptAndNeverReplaced() {
@@ -87,9 +90,17 @@ class MacKeychainKeyStoreRealTest {
         assertEquals(0, security.SecKeychainLock(checkNotNull(keychain)))
         assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Locked), store().load())
         // Its attributes can be read while it is locked, so an item that was never made is still missing.
-        assertEquals(WrappingKeyLookup.Missing, MacKeychainKeyStore("never-made", SecurityKeychain(keychain)).load())
+        assertEquals(WrappingKeyLookup.Missing, store("never-made").load())
         assertEquals(KeyStoreProblem.Locked, assertFailsWith<SourceSecretsUnavailableException> { store().save(ByteArray(WrappingKeyLookup.KEY_BYTES)) }.problem)
         assertEquals(0, security.SecKeychainUnlock(checkNotNull(keychain), password.size, password, 1))
         assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store().load()).key)
+    }
+
+    @Test
+    fun pathWithNoKeychainIsUnavailable() {
+        // Security.framework gives a handle for any path, so only the keychain's status tells that none is there.
+        val nowhere = MacKeychainKeyStore("real-keychain-test", SecurityKeychain({ folder.toRealPath().resolve("none.keychain-db").toString() }))
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), nowhere.load())
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { nowhere.save(ByteArray(WrappingKeyLookup.KEY_BYTES)) }.problem)
     }
 }

@@ -6,65 +6,65 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.PointerByReference
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
+import java.nio.file.Path
 
 /**
- * Keeps the wrapping key as a generic password in the macOS keychain, under [SERVICE] and [account], which names this
- * install. Every call runs with keychain prompts turned off, so a locked keychain, or an item whose access list does not
- * name this build, answers [WrappingKeyLookup.Unavailable] instead of asking the person.
+ * Keeps the wrapping key as a generic password in the person's login keychain, under [SERVICE] and [account], which
+ * names this install. Every call runs with keychain prompts turned off, so a locked keychain, or an item whose access
+ * list does not name this build, answers [WrappingKeyLookup.Unavailable] instead of asking the person.
+ *
+ * An item it finds is never changed: one that holds no key of [WrappingKeyLookup.KEY_BYTES] bytes is unavailable until
+ * the person removes it, since it may belong to an install whose secrets it encrypts.
  */
 internal class MacKeychainKeyStore(internal val account: String, private val calls: KeychainCalls = SecurityKeychain()) : WrappingKeyStore {
-    override fun load(): WrappingKeyLookup {
-        val answer = try {
-            calls.find(SERVICE, account)
-        } catch (_: LinkageError) {
-            return WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
-        } catch (_: KeychainUnusable) {
-            return WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
-        }
-        val password = answer.password
-        try {
-            return when {
-                answer.status == ITEM_NOT_FOUND -> WrappingKeyLookup.Missing
-                answer.status != SUCCESS -> WrappingKeyLookup.Unavailable(problemOf(answer.status))
-                password == null || password.size != WrappingKeyLookup.KEY_BYTES -> WrappingKeyLookup.Missing
-                else -> WrappingKeyLookup.Present(password)
+    override fun load(): WrappingKeyLookup = try {
+        inKeychain { keychain ->
+            val answer = keychain.find(SERVICE, account)
+            val password = answer.password
+            try {
+                when {
+                    answer.status == ITEM_NOT_FOUND -> WrappingKeyLookup.Missing
+                    answer.status != SUCCESS -> WrappingKeyLookup.Unavailable(problemOf(answer.status, keychain))
+                    password == null || password.size != WrappingKeyLookup.KEY_BYTES -> WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
+                    else -> WrappingKeyLookup.Present(password)
+                }
+            } finally {
+                password?.fill(0)
             }
-        } finally {
-            password?.fill(0)
         }
+    } catch (failure: SourceSecretsUnavailableException) {
+        WrappingKeyLookup.Unavailable(failure.problem)
     }
 
     override fun save(key: ByteArray) {
-        val status = try {
-            calls.add(SERVICE, account, key).let { added -> if (added == DUPLICATE_ITEM) replaceMalformed(key) else added }
-        } catch (_: LinkageError) {
-            throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
-        } catch (_: KeychainUnusable) {
-            throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
+        val problem = inKeychain { keychain ->
+            when (val status = keychain.add(SERVICE, account, key)) {
+                SUCCESS -> null
+                // One the lookup found no key in, or that another Renkan kept since, is never changed.
+                DUPLICATE_ITEM -> KeyStoreProblem.Unavailable
+                else -> problemOf(status, keychain)
+            }
         }
-        if (status != SUCCESS) throw SourceSecretsUnavailableException(if (status == ITEM_NOT_FOUND) KeyStoreProblem.Unavailable else problemOf(status))
+        problem?.let { throw SourceSecretsUnavailableException(it) }
     }
 
-    /**
-     * Replaces the item an add found with [key] only when it holds no key of the right length. A lookup may have
-     * skipped a keychain it could not search and answered that there is none, so an item that holds a key, or can't be
-     * read, is never replaced: every secret encrypted with it would be lost.
-     */
-    private fun replaceMalformed(key: ByteArray): Int {
-        val found = calls.find(SERVICE, account)
-        try {
-            if (found.status != SUCCESS) return if (found.status == ITEM_NOT_FOUND) UNEXPLAINED else found.status
-            if (found.password?.size == WrappingKeyLookup.KEY_BYTES) return UNEXPLAINED
-        } finally {
-            found.password?.fill(0)
-        }
-        return calls.replace(SERVICE, account, key)
+    /** Runs [use] in the keychain, or fails with [SourceSecretsUnavailableException] when it can't be reached quietly. */
+    private fun <T> inKeychain(use: (KeychainSession) -> T): T = try {
+        calls.session(use)
+    } catch (_: LinkageError) {
+        throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
+    } catch (_: KeychainUnusable) {
+        throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
     }
 
-    /** Why a status other than success or a missing item kept the keychain from answering. */
-    private fun problemOf(status: Int): KeyStoreProblem = when (status) {
+    /** Why a status other than success or a missing item kept [keychain] from answering. */
+    private fun problemOf(status: Int, keychain: KeychainSession): KeyStoreProblem = when (status) {
         in LOCKED -> KeyStoreProblem.Locked
-        in LOCKED_OR_REFUSED -> when (lockState()) {
+        in LOCKED_OR_REFUSED -> when (keychain.isLocked()) {
             true -> KeyStoreProblem.Locked
             false -> KeyStoreProblem.Denied
             null -> KeyStoreProblem.Unavailable
@@ -73,23 +73,12 @@ internal class MacKeychainKeyStore(internal val account: String, private val cal
         else -> KeyStoreProblem.Unavailable
     }
 
-    private fun lockState(): Boolean? = try {
-        calls.isLocked()
-    } catch (_: LinkageError) {
-        null
-    } catch (_: KeychainUnusable) {
-        null
-    }
-
     internal companion object {
         const val SERVICE = "app.renkan.source-secrets"
 
         private const val SUCCESS = 0
         private const val ITEM_NOT_FOUND = -25300
         private const val DUPLICATE_ITEM = -25299
-
-        /** A status no keychain call answers, for an answer that can't be explained, which reads as unavailable. */
-        private const val UNEXPLAINED = Int.MIN_VALUE
 
         /** Statuses that say the keychain is locked, or could only be read by asking the person. */
         private val LOCKED = setOf(
@@ -119,17 +108,24 @@ internal class MacKeychainKeyStore(internal val account: String, private val cal
 /** What the keychain answered: its status and, on success, the password, which the caller clears. */
 internal class KeychainAnswer(val status: Int, val password: ByteArray? = null)
 
-/** The generic-password calls the store makes, all in one keychain. Each answers the keychain's `OSStatus`. */
+/** Opens the keychain the store uses for one logical operation. */
 internal interface KeychainCalls {
+    /**
+     * Runs [use] against one keychain, opened for this call alone and with keychain interaction off.
+     *
+     * @throws KeychainUnusable when that keychain can't be opened or reached without the chance of a prompt.
+     */
+    fun <T> session(use: (KeychainSession) -> T): T
+}
+
+/** The generic-password calls the store makes in the one keychain a [KeychainCalls.session] opened. Each answers its `OSStatus`. */
+internal interface KeychainSession {
     fun find(service: String, account: String): KeychainAnswer
 
     /** Adds the item, or answers `errSecDuplicateItem` when there is one. */
     fun add(service: String, account: String, password: ByteArray): Int
 
-    /** Replaces the password of the item there is, or answers `errSecItemNotFound`. */
-    fun replace(service: String, account: String, password: ByteArray): Int
-
-    /** Whether the keychain these calls use is locked, or null when that can't be told. */
+    /** Whether the keychain is locked, or null when that can't be told. */
     fun isLocked(): Boolean?
 }
 
@@ -155,49 +151,114 @@ internal fun <T> withInteractionOff(read: () -> Byte?, write: (Byte) -> Boolean,
 }
 
 /**
- * The keychain through Security.framework and Java Native Access: [keychain], or the default keychain when it is null.
- * Each call resolves that keychain once and looks up, stores and checks the lock state in it alone, never in the whole
- * search list. Calls take turns, each with interaction turned off for this process and the setting put back after, so
- * none of them can show a prompt.
+ * The Security.framework calls [SecurityKeychain] makes, each answering its `OSStatus` or null for a call that failed.
+ * A keychain is an opaque reference the caller gives back to [release].
  */
-internal class SecurityKeychain(private val keychain: Pointer? = null) : KeychainCalls {
-    override fun find(service: String, account: String): KeychainAnswer = quietly { target ->
+internal interface SecurityCalls {
+    fun interactionAllowed(): Byte?
+    fun setInteractionAllowed(allowed: Byte): Boolean
+
+    /** The keychain at [path], which Security.framework gives also for a file that isn't there. */
+    fun open(path: String): Any?
+
+    /** Where [keychain] is kept. */
+    fun path(keychain: Any): String?
+
+    /** The keychain's `SecKeychainStatus`, which only a keychain that exists answers. */
+    fun status(keychain: Any): Int?
+
+    fun find(keychain: Any, service: ByteArray, account: ByteArray): KeychainAnswer
+    fun add(keychain: Any, service: ByteArray, account: ByteArray, password: ByteArray): Int
+    fun release(keychain: Any)
+}
+
+/**
+ * The keychain at the path [locate] gives, the login keychain, through [security]. Each session opens it once by that
+ * path and looks up, stores and checks the lock state in it alone; the default keychain and the search list are never
+ * consulted, so changing the default can't split an install across two keys. A path there is none for, or a keychain
+ * that doesn't answer as the one at that path, is unusable. Sessions take turns, each with interaction turned off for
+ * this process and the setting put back after, so none of them can show a prompt.
+ */
+internal class SecurityKeychain(private val locate: () -> String? = { loginKeychainPath() }, private val security: SecurityCalls = NativeSecurity) : KeychainCalls {
+    override fun <T> session(use: (KeychainSession) -> T): T = synchronized(LOCK) {
+        withInteractionOff(security::interactionAllowed, security::setInteractionAllowed) {
+            val path = locate() ?: throw KeychainUnusable()
+            val keychain = security.open(path) ?: throw KeychainUnusable()
+            try {
+                if (security.status(keychain) == null || !isAt(keychain, path)) throw KeychainUnusable()
+                use(Session(keychain))
+            } finally {
+                security.release(keychain)
+            }
+        }
+    }
+
+    private fun isAt(keychain: Any, path: String): Boolean = try {
+        security.path(keychain)?.let { Path.of(it).toRealPath().toString() } == path
+    } catch (_: IOException) {
+        false
+    } catch (_: InvalidPathException) {
+        false
+    }
+
+    private inner class Session(private val keychain: Any) : KeychainSession {
+        override fun find(service: String, account: String) = security.find(keychain, service.encodeToByteArray(), account.encodeToByteArray())
+
+        override fun add(service: String, account: String, password: ByteArray) =
+            security.add(keychain, service.encodeToByteArray(), account.encodeToByteArray(), password)
+
+        override fun isLocked(): Boolean? = security.status(keychain)?.let { it and UNLOCKED == 0 }
+    }
+
+    private companion object {
+        /** `kSecUnlockStateStatus`. */
+        const val UNLOCKED = 1
+        val LOCK = Any()
+    }
+}
+
+/** [SecurityCalls] through Security.framework and Java Native Access. */
+internal object NativeSecurity : SecurityCalls {
+    override fun interactionAllowed(): Byte? = ByteArray(1).takeIf { security.SecKeychainGetUserInteractionAllowed(it) == 0 }?.get(0)
+
+    override fun setInteractionAllowed(allowed: Byte) = security.SecKeychainSetUserInteractionAllowed(allowed) == 0
+
+    override fun open(path: String): Any? {
+        val keychain = PointerByReference()
+        return if (security.SecKeychainOpen(path, keychain) == 0) keychain.value else null
+    }
+
+    override fun path(keychain: Any): String? {
+        val buffer = ByteArray(PATH_BYTES)
+        val length = IntByReference(buffer.size)
+        if (security.SecKeychainGetPath(keychain as Pointer, length, buffer) != 0 || length.value !in 1..buffer.size) return null
+        return buffer.decodeToString(0, length.value)
+    }
+
+    override fun status(keychain: Any): Int? {
+        val state = IntByReference()
+        return if (security.SecKeychainGetStatus(keychain as Pointer, state) == 0) state.value else null
+    }
+
+    override fun find(keychain: Any, service: ByteArray, account: ByteArray): KeychainAnswer {
         val length = IntByReference()
         val data = PointerByReference()
-        val (serviceName, accountName) = service.encodeToByteArray() to account.encodeToByteArray()
-        val status = security.SecKeychainFindGenericPassword(target, serviceName.size, serviceName, accountName.size, accountName, length, data, null)
+        val status = security.SecKeychainFindGenericPassword(keychain as Pointer, service.size, service, account.size, account, length, data, null)
         val content = data.value
-        if (status != 0 || content == null) return@quietly KeychainAnswer(status)
+        if (status != 0 || content == null) return KeychainAnswer(status)
         try {
-            KeychainAnswer(status, content.getByteArray(0, length.value))
+            return KeychainAnswer(status, content.getByteArray(0, length.value))
         } finally {
             content.setMemory(0, length.value.toLong(), 0)
             security.SecKeychainItemFreeContent(null, content)
         }
     }
 
-    override fun add(service: String, account: String, password: ByteArray): Int = quietly { target ->
-        val (serviceName, accountName) = service.encodeToByteArray() to account.encodeToByteArray()
-        withMemory(password) { data -> security.SecKeychainAddGenericPassword(target, serviceName.size, serviceName, accountName.size, accountName, password.size, data, null) }
+    override fun add(keychain: Any, service: ByteArray, account: ByteArray, password: ByteArray): Int = withMemory(password) { data ->
+        security.SecKeychainAddGenericPassword(keychain as Pointer, service.size, service, account.size, account, password.size, data, null)
     }
 
-    override fun replace(service: String, account: String, password: ByteArray): Int = quietly { target ->
-        val (serviceName, accountName) = service.encodeToByteArray() to account.encodeToByteArray()
-        val item = PointerByReference()
-        val found = security.SecKeychainFindGenericPassword(target, serviceName.size, serviceName, accountName.size, accountName, null, null, item)
-        if (found != 0) return@quietly found
-        val reference = item.value ?: return@quietly ITEM_NOT_FOUND
-        try {
-            withMemory(password) { data -> security.SecKeychainItemModifyAttributesAndData(reference, null, password.size, data) }
-        } finally {
-            coreFoundation.CFRelease(reference)
-        }
-    }
-
-    override fun isLocked(): Boolean? = quietly { target ->
-        val state = IntByReference()
-        if (security.SecKeychainGetStatus(target, state) != 0) null else state.value and UNLOCKED == 0
-    }
+    override fun release(keychain: Any) = coreFoundation.CFRelease(keychain as Pointer)
 
     private fun withMemory(bytes: ByteArray, use: (Memory) -> Int): Int {
         val memory = Memory(bytes.size.toLong()).apply { write(0, bytes, 0, bytes.size) }
@@ -206,25 +267,6 @@ internal class SecurityKeychain(private val keychain: Pointer? = null) : Keychai
         } finally {
             memory.clear()
             memory.close()
-        }
-    }
-
-    /** Runs [call] on the keychain it uses, with interaction off. */
-    private fun <T> quietly(call: (Pointer) -> T): T = synchronized(LOCK) {
-        withInteractionOff(
-            read = { ByteArray(1).takeIf { security.SecKeychainGetUserInteractionAllowed(it) == 0 }?.get(0) },
-            write = { security.SecKeychainSetUserInteractionAllowed(it) == 0 },
-        ) {
-            if (keychain != null) return@withInteractionOff call(keychain)
-            val default = PointerByReference()
-            val status = security.SecKeychainCopyDefault(default)
-            val target = default.value
-            if (status != 0 || target == null) throw KeychainUnusable()
-            try {
-                call(target)
-            } finally {
-                coreFoundation.CFRelease(target)
-            }
         }
     }
 
@@ -240,9 +282,9 @@ internal class SecurityKeychain(private val keychain: Pointer? = null) : Keychai
             passwordLength: Int, passwordData: Pointer, itemRef: PointerByReference?,
         ): Int
 
-        fun SecKeychainItemModifyAttributesAndData(itemRef: Pointer, attrList: Pointer?, length: Int, data: Pointer): Int
         fun SecKeychainItemFreeContent(attrList: Pointer?, data: Pointer?): Int
-        fun SecKeychainCopyDefault(keychain: PointerByReference): Int
+        fun SecKeychainOpen(pathName: String, keychain: PointerByReference): Int
+        fun SecKeychainGetPath(keychain: Pointer, ioPathLength: IntByReference, pathName: ByteArray): Int
         fun SecKeychainGetStatus(keychain: Pointer, status: IntByReference): Int
         fun SecKeychainGetUserInteractionAllowed(state: ByteArray): Int
         fun SecKeychainSetUserInteractionAllowed(state: Byte): Int
@@ -253,13 +295,21 @@ internal class SecurityKeychain(private val keychain: Pointer? = null) : Keychai
         fun CFRelease(reference: Pointer)
     }
 
-    private companion object {
-        const val ITEM_NOT_FOUND = -25300
+    /** `PATH_MAX`, with room for the terminating zero. */
+    private const val PATH_BYTES = 1025
 
-        /** `kSecUnlockStateStatus`. */
-        const val UNLOCKED = 1
-        val LOCK = Any()
-        val security: Security by lazy { Native.load("Security", Security::class.java) }
-        val coreFoundation: CoreFoundation by lazy { Native.load("CoreFoundation", CoreFoundation::class.java) }
-    }
+    private val security: Security by lazy { Native.load("Security", Security::class.java) }
+    private val coreFoundation: CoreFoundation by lazy { Native.load("CoreFoundation", CoreFoundation::class.java) }
+}
+
+/**
+ * The real path of the login keychain in [home], or null when there is no such file. It is the only keychain the store
+ * uses, whichever keychain is the default.
+ */
+internal fun loginKeychainPath(home: Path = Path.of(System.getProperty("user.home"))): String? = try {
+    home.resolve("Library/Keychains/login.keychain-db").takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }?.toRealPath()?.toString()
+} catch (_: IOException) {
+    null
+} catch (_: InvalidPathException) {
+    null
 }

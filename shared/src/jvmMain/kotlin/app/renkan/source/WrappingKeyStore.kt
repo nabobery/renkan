@@ -14,9 +14,10 @@ interface WrappingKeyStore {
     fun load(): WrappingKeyLookup
 
     /**
-     * Keeps [key], [WrappingKeyLookup.KEY_BYTES] bytes, in place of any key before.
+     * Keeps [key], [WrappingKeyLookup.KEY_BYTES] bytes, in place of any key before that the store answered
+     * [WrappingKeyLookup.Missing] for. A store may instead refuse while it holds a key, which it then never replaces.
      *
-     * @throws SourceSecretsUnavailableException when the store is locked, refuses it or cannot be reached.
+     * @throws SourceSecretsUnavailableException when the store is locked, refuses it, cannot be reached, or holds a key.
      */
     @Throws(SourceSecretsUnavailableException::class)
     fun save(key: ByteArray)
@@ -24,7 +25,10 @@ interface WrappingKeyStore {
 
 /** What a [WrappingKeyStore] holds now. */
 sealed interface WrappingKeyLookup {
-    /** The key, of [KEY_BYTES] bytes. A store that holds a key of another length answers [Missing]. */
+    /**
+     * The key, of [KEY_BYTES] bytes. A store that holds a key of another length answers [Missing] when its next save
+     * replaces it, and [Unavailable] when it never does.
+     */
     class Present(key: ByteArray) : WrappingKeyLookup {
         init {
             require(key.size == KEY_BYTES) { "A wrapping key has $KEY_BYTES bytes." }
