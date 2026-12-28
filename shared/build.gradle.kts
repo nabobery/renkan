@@ -63,11 +63,12 @@ kotlin {
         jvmTest.get().dependsOn(jvmAndIosTest)
         iosTest.get().dependsOn(jvmAndIosTest)
 
-        // Local chapter indexing reads files through Java APIs on Android and the desktop JVM.
+        // Local chapter indexing and source requests use Java APIs on Android and the desktop JVM.
         val jvmAndAndroidMain = create("jvmAndAndroidMain") {
             dependsOn(commonMain.get())
             dependencies {
                 implementation(libs.commons.compress)
+                implementation(libs.okhttp)
             }
         }
         jvmMain.get().dependsOn(jvmAndAndroidMain)
@@ -99,9 +100,8 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.annotation)
             implementation(libs.androidx.webkit)
-            // Extensions are built against these and find them in the app.
+            // Extensions find these libraries and OkHttp from jvmAndAndroidMain in the app.
             implementation(libs.jsoup)
-            implementation(libs.okhttp)
             implementation(libs.okhttp.brotli)
             implementation(libs.okhttp.zstd)
             implementation(libs.kotlinx.serialization.json)
@@ -128,8 +128,46 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
     providers.gradleProperty(property).orNull?.let { path ->
         tasks.withType<Test>().configureEach {
             systemProperty(property, path)
-            inputs.file(path).withPropertyName(property).withPathSensitivity(PathSensitivity.NONE)
+            // Let PinnedCatalog name a missing input without Gradle printing its path.
+            if (file(path).isFile) inputs.file(path).withPropertyName(property).withPathSensitivity(PathSensitivity.NONE)
         }
+    }
+}
+
+typealias HostJar = java.util.zip.ZipFile
+
+class ExtensionLibraryArguments(@get:Input val libraries: Provider<String>) : CommandLineArgumentProvider {
+    override fun asArguments() = listOf("-Drenkan.extensionLibraries=${libraries.get()}")
+}
+
+// Match the transformed JAR names on the host test classpath. A metadata-only AAR can
+// produce an empty JAR with the same filename as the Android implementation.
+val extensionLibraries = configurations.named("androidRuntimeClasspath")
+    .flatMap { runtime ->
+        runtime.incoming.artifactView {
+            attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "android-classes-jar")
+        }.artifacts.resolvedArtifacts
+    }
+    .map { artifacts ->
+        artifacts.mapNotNull { artifact ->
+            val module = artifact.id.componentIdentifier as? ModuleComponentIdentifier ?: return@mapNotNull null
+            val suppliesClasses = HostJar(artifact.file).use { jar ->
+                jar.entries().asSequence().any { it.name.endsWith(".class") }
+            }
+            if (suppliesClasses) "${artifact.file.name}=${module.module} ${module.version}" else null
+        }.sorted().joinToString(";")
+    }
+tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
+    jvmArgumentProviders.add(ExtensionLibraryArguments(extensionLibraries))
+}
+
+providers.gradleProperty("renkan.extensionJars").orNull?.let { path ->
+    tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
+        systemProperty("renkan.extensionJars", path)
+        // Let the test name a missing input without Gradle printing its path.
+        if (file(path).isDirectory) inputs.dir(path).withPropertyName("renkan.extensionJars").withPathSensitivity(PathSensitivity.NONE)
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
     }
 }
 

@@ -5,6 +5,7 @@ import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.ChapterImportOutcome.Created
 import app.renkan.library.storage.ChapterImportOutcome.Revised
 import app.renkan.library.storage.ChapterImportOutcome.Unchanged
@@ -208,7 +209,7 @@ class LibraryImportTest {
             override fun open(fileName: String): SQLiteConnection =
                 BundledSQLiteDriver().open(fileName).also { connection = it }
         }
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             val failure = runCatching {
                 db.write { writer ->
                     writer.importEdition(standard)

@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ChapterPicker
@@ -70,7 +71,7 @@ class SettingsScreenTest {
             override suspend fun pickArchive() = null
             override suspend fun pickFolder() = null
         }
-        val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope)
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope)
         try {
             val db = library.openDatabase()
             prepare(db)

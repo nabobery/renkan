@@ -7,6 +7,7 @@ import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
 import app.renkan.catalog.CatalogFixtures.source
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceId
 import kotlin.test.assertIs
 import kotlin.time.Instant
@@ -136,7 +137,7 @@ internal object SourceLinkFixture {
             signingKey = signer.hex,
         )
         catalog.activateCatalog(catalog.beginRefresh(repository), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, at)
-        val version = PackageApproval(repository, PACKAGE, signer, 1, Sha256("1".padStart(64, '0')))
+        val version = PackageApproval(repository, PACKAGE, signer, 1, Sha256("1".padStart(64, '0')), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(repository)).snapshot)
         activation.activate(version)
         return SourceOrigin(repository, signer)

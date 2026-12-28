@@ -2,6 +2,7 @@ package app.renkan.library
 
 import app.renkan.activation.ActivePackages
 import app.renkan.backup.privateField
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -57,6 +58,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Chapters of a source open from the library through the real gateway, database, reader and desktop decoders. */
@@ -74,7 +76,7 @@ class SourceReadingTest {
         )
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         val library: LibraryController = LibraryController(
-            root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
+            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
         )
 
         suspend fun state(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
@@ -280,6 +282,37 @@ class SourceReadingTest {
 
         app.library.openWhileWanted(chapter)
         assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun racingOpensOfTwoUnlistedTitlesKeepOnlyTheWinningTitlesNeighbours() = sourceTest {
+        val app = app()
+        val source = app.addSource(secrets)
+        val first = app.gateway.keepForReading(app.gateway.chapters(source, title), "/1")
+        val other = app.gateway.keepForReading(app.gateway.chapters(source, ListedTitle("/other", "Other")), "/1")
+        val library = app.library
+        app.duringLookup(first) { library.openChapter(other) }
+        val winner = library.reader.filterNotNull().first()
+        assertEquals(other, winner.chapterId)
+        winner.setViewport(400, 600)
+        winner.drawn()
+        val neighbour = assertNotNull(library.state.value.adjacentChapter(other, forward = true))
+        assertNull(library.state.value.editionOf(first))
+        library.openChapter(first)
+        assertSame(winner, library.reader.value)
+        winner.scrollBy(900f)
+        winner.settle()
+        library.openAdjacentChapter(other, forward = true)
+        assertEquals(neighbour.id, library.reader.value?.chapterId)
+        library.closeChapter()
+
+        val next = app.open(first)
+        next.drawn()
+        assertEquals(first, next.chapterId)
+        assertNull(library.state.value.editionOf(other))
+        assertNotNull(library.state.value.adjacentChapter(first, forward = true))
+        assertTrue(library.state.value.editions.isEmpty())
+        assertEquals(listOf(other), library.openDatabase().read { it.readingHistory(10).map { entry -> entry.chapterId } })
     }
 
     @Test

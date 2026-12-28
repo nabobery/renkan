@@ -19,6 +19,7 @@ import app.renkan.backup.float
 import app.renkan.backup.komikku
 import app.renkan.backup.series
 import app.renkan.backup.source
+import app.renkan.catalog.PackageFormat
 import app.renkan.source.SourceFixture.addSource
 import java.io.File
 import kotlin.test.Test
@@ -83,7 +84,7 @@ class MergeStatementTest {
 
     private suspend fun watching(path: String, body: suspend (WatchingDriver, LibraryDatabase) -> Unit) {
         val driver = WatchingDriver()
-        val db = LibraryDatabase.open(path, driver)
+        val db = LibraryDatabase.open(path, driver, PackageFormat.Apk)
         try {
             driver.prepared.clear()
             body(driver, db)

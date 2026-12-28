@@ -1,6 +1,7 @@
 package app.renkan.backup
 
 import app.renkan.activation.Sha256
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.BackupRow
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.BackupTable
@@ -124,7 +125,7 @@ class RenkanRecoveryTest {
         assertEquals(CopyResult.Saved, backups.manual(0, CopyProtection.Plain) { listOf(series) })
         val choice = backups.discover().manual.single()
         val driver = RestoreDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             var transactions = 0
             driver.beforeBegin = {
                 if (++transactions == 2) {
@@ -172,7 +173,7 @@ object RecoverLibraryChild {
             awaitKill()
         }
         if (phase == "before") driver.beforeCommit = { stop() } else driver.afterCommit = { stop() }
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             db.recover(recoveryAttempt, RenkanCopy(manual, rows), recoveryLimits.snapshot, ImportFixture.at)
         }
     }

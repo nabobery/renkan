@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
  * catalog or leaves it as it was. Nothing here installs, trusts or runs an extension.
  */
 interface SourceRepositories {
+    val host: PackageHost
     val state: StateFlow<RepositoriesState>
 
     /** Adds the repository whose index is at [address] and refreshes it. An address that cannot be used is refused with a notice. */

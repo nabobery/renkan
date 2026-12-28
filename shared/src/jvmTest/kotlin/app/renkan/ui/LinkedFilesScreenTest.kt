@@ -19,7 +19,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
+import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
@@ -35,6 +37,10 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterGroup
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ImportedReadingFacts
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
@@ -61,6 +67,7 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -155,7 +162,7 @@ class LinkedFilesScreenTest {
         }
         val staging = Files.createTempDirectory("renkan-linked-pages")
         val library = LibraryController(
-            path, documents, picker, NoGrants, scope, LocalChapterIndexer(), {},
+            path, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {},
             PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(staging, Long.MAX_VALUE)), DesktopPageImaging()),
         )
         try {
@@ -621,6 +628,89 @@ class LinkedFilesScreenTest {
                 waitUntil(timeoutMillis = 10_000) { library.reader.value == null }
                 onNodeWithText("Member title").assertIsDisplayed()
                 onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun linkedGroupsKeepBackupClaimsSeparateFromProgressHere() = runComposeUiTest {
+        val fixtures = LibraryScreenTest()
+        val chapter = fixtures.standard.chapters.first().copy(
+            imported = true, translation = "East", claim = ImportedReadingFacts(isRead = true),
+        )
+        val edition = fixtures.standard.copy(
+            importedFrom = ImportedOrigin("7", null), sourceName = "North",
+            chapters = listOf(
+                chapter.copy(group = ChapterGroup.Listed, listedBySource = true),
+                chapter.copy(id = ChapterId("former"), title = "Former", group = ChapterGroup.NoLongerListed, unlisted = true),
+                chapter.copy(id = ChapterId("backup"), title = "Backup", group = ChapterGroup.FromImportOnly,
+                    availability = ChapterAvailability.Disconnected, revision = null, pageCount = 0),
+            ),
+        )
+        val library = fixtures.FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, readsSources = true, editions = listOf(edition)))
+        val local: LocalLibrary = library
+        setContent { LibraryScreen(local) }
+        onNodeWithText("Standard").performClick()
+        onNode(hasText("Ch. 41") and hasText("Read in the other app", substring = true) and hasText("Unread")).assertIsDisplayed()
+        onNode(hasText("Former") and hasText("No longer listed")).assertIsDisplayed()
+        onNode(hasText("Backup") and hasText("Only in the backup")).assertIsDisplayed()
+        onNode(hasText("Backup") and hasClickAction()).assertDoesNotExist()
+        onNodeWithContentDescription("More actions for Backup in Standard").performClick()
+        onNodeWithText("Mark as read").assertDoesNotExist()
+        onNodeWithText("Clear imported reading").performClick()
+        assertEquals(listOf("clear backup 0"), library.calls)
+    }
+
+    private fun ComposeUiTest.openOutsideChapterMenu(library: LocalLibrary, title: String, chapter: String) {
+        setContent { RenkanApp(library = library) }
+        onNodeWithText("Outside the library (1 visible, 0 hidden)").performScrollTo().performClick()
+        val row = hasText(title) and hasClickAction()
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+        onNode(row).performClick()
+        val menu = hasContentDescription("More actions for $chapter in $title")
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
+        onNode(menu).performScrollTo().performClick()
+        onNodeWithText("Bookmark").assertIsDisplayed()
+    }
+
+    @Test
+    fun outsideChapterListedByASourceOffersNoFileOrFolderLink() = libraryTest { path ->
+        val book = SourceLinkFixture.book("B1")
+        val title = SourceLinkFixture.title(added = false, chapters = listOf(SourceLinkFixture.chapter(book)))
+        val id = SourceLinkFixture.restore(path, listOf(title)).getValue(SourceLinkFixture.series)
+        val ticket = SourceLinkFixture.ticket(path, SourceLinkFixture.addSources(path).first())
+        withLibrary(path) { db ->
+            db.write { writer ->
+                val listing = SourceLinkFixture.listing(listOf(book))
+                writer.remote.linkImportedEdition(with(SourceLinkFixture) { writer.linkWrite(ticket, id, ImportFixture.collection, listing) })
+            }
+        }
+        withController(path) { library ->
+            library.listed()
+            val outside = assertNotNull(library.outsideDetails(id, null, 0))
+            val chapter = outside.chapters.rows.single()
+            assertEquals(ChapterGroup.Listed, chapter.group)
+            assertNull(chapter.revision)
+            runComposeUiTest {
+                openOutsideChapterMenu(library, outside.title.seriesTitle, chapter.title)
+                onNodeWithText("Link a file…").assertDoesNotExist()
+                onNodeWithText("Link a folder…").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun outsideChapterWithoutASourceStillOffersFileAndFolderLinks() = libraryTest { path ->
+        val (_, id) = seed(path, member = false)
+        withController(path) { library ->
+            library.listed()
+            val outside = assertNotNull(library.outsideDetails(id, null, 0))
+            val chapter = outside.chapters.rows.single()
+            assertNull(chapter.group)
+            runComposeUiTest {
+                openOutsideChapterMenu(library, outside.title.seriesTitle, chapter.title)
+                onNodeWithText("Link a file…").assertIsDisplayed()
+                onNodeWithText("Link a folder…").assertIsDisplayed()
             }
         }
     }

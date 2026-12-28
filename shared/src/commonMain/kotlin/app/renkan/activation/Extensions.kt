@@ -1,6 +1,7 @@
 package app.renkan.activation
 
 import app.renkan.catalog.CatalogPackage
+import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.OriginUse
 import app.renkan.catalog.UnsupportedReason
 import app.renkan.library.storage.RefreshProblem
@@ -66,6 +67,7 @@ enum class ExtensionStep { Downloading, Trying, Checking, Removing }
 
 sealed interface ExtensionQuestion {
     val repositoryId: RepositoryId
+    val snapshot: Long
 
     /** Whether the repository may also be fetched from [origin], which is not its own. */
     data class ContactOrigin(
@@ -73,6 +75,7 @@ sealed interface ExtensionQuestion {
         val repositoryName: String,
         val use: OriginUse,
         val origin: String,
+        override val snapshot: Long,
     ) : ExtensionQuestion
 
     /** Whether to try the version [request] names and use it when it works. */
@@ -82,6 +85,9 @@ sealed interface ExtensionQuestion {
         val listed: CatalogPackage,
         val request: PackageApproval,
         val reasons: List<ApprovalReason>,
+        override val snapshot: Long,
+        val contentWarning: ContentWarning,
+        val previousWarning: ContentWarning?,
     ) : ExtensionQuestion
 }
 

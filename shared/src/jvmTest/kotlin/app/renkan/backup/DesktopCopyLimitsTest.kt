@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.BackupRow
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.BackupTable
@@ -43,7 +44,7 @@ class DesktopCopyLimitsTest {
         val schedule = DesktopSchedule(state, folder, ResourceBudget(DESKTOP_COPY_CAPACITY.heapBytes), DESKTOP_COPY_CAPACITY, { 0L })
         schedule.confirm(DailyOptions(2), 0, acknowledged = true)
         var duringRead = -1L
-        val db = LibraryDatabase.open(path, DesktopScheduleTest.Hooked("FROM page r") { duringRead = Files.list(folder).use { it.count() } })
+        val db = LibraryDatabase.open(path, DesktopScheduleTest.Hooked("FROM page r") { duringRead = Files.list(folder).use { it.count() } }, PackageFormat.Apk)
         try {
             assertEquals(CopyResult.TooLarge, schedule.onForeground(db))
             assertEquals(0L, duringRead)

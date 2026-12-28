@@ -3,6 +3,7 @@ package app.renkan.library.storage
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
 import app.renkan.backup.ReviewedMerge
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.ChapterImportOutcome.Created
 import app.renkan.library.storage.ChapterImportOutcome.Revised
 import app.renkan.library.storage.ChapterImportOutcome.Unchanged
@@ -33,7 +34,7 @@ private class StoredClaim(
     val formatCode: String,
 )
 
-internal open class SqlLibraryReader(private val connection: SQLiteConnection) : LibraryReader {
+internal open class SqlLibraryReader(private val connection: SQLiteConnection, packageFormat: PackageFormat) : LibraryReader {
 
     private var active = true
 
@@ -54,7 +55,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val catalog: RepositoryReader = SqlRepositoryReader(connection, ::requireActive)
 
-    override val activation: ActivationReader = SqlActivationReader(connection, ::requireActive)
+    override val activation: ActivationReader = SqlActivationReader(connection, packageFormat, ::requireActive)
 
     override val remote: SqlRemoteLibraryReader = SqlRemoteLibraryReader(connection, ::requireActive)
 
@@ -321,11 +322,11 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
     }
 }
 
-internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader(connection), LibraryWriter {
+internal class SqlLibraryWriter(connection: SQLiteConnection, packageFormat: PackageFormat) : SqlLibraryReader(connection, packageFormat), LibraryWriter {
 
     override val catalog: RepositoryWriter = SqlRepositoryWriter(connection, ::requireActive, ::settling)
 
-    override val activation: ActivationWriter = SqlActivationWriter(connection, ::requireActive, ::settling)
+    override val activation: ActivationWriter = SqlActivationWriter(connection, packageFormat, ::requireActive, ::settling)
 
     private val guard = object : WriteGuard {
         override fun <T> run(write: () -> T): T = poisonOnFailure(write)

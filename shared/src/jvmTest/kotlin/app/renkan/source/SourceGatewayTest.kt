@@ -10,6 +10,7 @@ import app.renkan.library.index.ByteArraySink
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.PageSink
+import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DeviceSetting
@@ -32,12 +33,14 @@ import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.addSource
 import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -110,6 +113,26 @@ class SourceGatewayTest {
 
     private suspend fun assertProblem(problem: SourceProblem, block: suspend () -> Unit) =
         assertEquals(problem, assertFailsWith<SourceFailure> { block() }.problem)
+
+    @Test
+    fun unsupportedImageAfterListingEstablishesNoPageAndLeavesTheChapterUnread() = gatewayTest {
+        val source = source()
+        val listed = gateway.titles(source, SourceQuery.Popular, 1).titles.single()
+        val chapter = gateway.keepForReading(gateway.chapters(source, listed), "/b/1")
+        val body = ByteArrayOutputStream()
+        FramedOutput(body).apply {
+            write(images.first())
+            fail(SourceFailure(SourceProblem.Unsupported))
+        }
+        server.response = { RemotePageImage(FramedInput(body.toByteArray().inputStream())) }
+
+        gateway.open(chapter).use { pages ->
+            assertEquals(images.size, revision(chapter)!!.pages.size)
+            assertProblem(SourceProblem.Unsupported) { pages.bytes(chapter, 0) }
+        }
+        assertEquals(0, revision(chapter)!!.pages.count { it.contentSha256 != null })
+        assertFalse(db.read { it.readingProgress(chapter).completed })
+    }
 
     @Test
     fun refreshingOneTitleSignalsOnlyNewRuleRequestsAfterCommit() = gatewayTest {

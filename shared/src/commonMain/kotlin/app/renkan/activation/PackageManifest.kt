@@ -1,6 +1,7 @@
 package app.renkan.activation
 
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
 
 /**
  * What a package file declares about itself, as its platform reads it. [metadata] holds the values of
@@ -14,10 +15,10 @@ class PackageManifest(
     val metadata: Map<String, Any?>,
 ) {
     /** Describes the package signed by [signers] whose file has [digest], or returns null when it is not an extension. */
-    fun describe(signers: Set<Sha256>, digest: Sha256): InspectedPackage? {
+    fun describe(signers: Set<Sha256>, digest: Sha256, format: PackageFormat): InspectedPackage? {
         val entryClasses = entryClasses()
         if (FEATURE !in features || entryClasses.isEmpty()) return null
-        return InspectedPackage(packageName, versionCode, extensionLibrary(), signers, digest, contentWarning(), entryClasses)
+        return InspectedPackage(packageName, versionCode, extensionLibrary(), signers, digest, contentWarning(), entryClasses, format = format)
     }
 
     /**

@@ -1,6 +1,7 @@
 package app.renkan.library.offline
 
 import app.renkan.activation.ActivePackages
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.index.TestImages
 import app.renkan.library.downloads.Retention
@@ -214,7 +215,7 @@ object DownloadCrashChild {
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         val chapter = db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) }.single() }
         val copy = db.write { it.offline.begin(chapter.id, it.manifestRevisions(chapter.id).single().id, Instant.fromEpochSeconds(1)) }
         val page = db.read { it.manifestRevisions(chapter.id).single().pages.single() }
@@ -332,7 +333,7 @@ object GuardedKeepCrashChild {
         val (scenario, path) = args
         check(scenario == BEFORE_GUARDED_KEEP) { "Unknown scenario $scenario" }
         val chapter = ChapterId(Path(path).resolveSibling(CHAPTER).readText())
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         ScriptedDownloads(db).use { downloads ->
             downloads.knowKey(chapter)
             val stopping = object : DownloadSource by downloads.gateway {
@@ -374,7 +375,7 @@ object QueueCrashChild {
         val (scenario, path) = args
         check(scenario == AFTER_LAST_KEEP) { "Unknown scenario $scenario" }
         val chapter = ChapterId(Path(path).resolveSibling(CHAPTER).readText())
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         ScriptedDownloads(db).use { downloads ->
             downloads.knowKey(chapter)
             val stopping = object : DownloadSource by downloads.gateway {

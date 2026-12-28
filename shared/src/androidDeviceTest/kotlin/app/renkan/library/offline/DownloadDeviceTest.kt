@@ -13,6 +13,7 @@ import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogRepository
 import app.renkan.catalog.CatalogSource
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceId
 import app.renkan.library.downloads.CurrentNetwork
@@ -100,7 +101,7 @@ abstract class DownloadFixture {
             sources = listOf(CatalogSource(SourceId(FixtureSource.ID), "Fixture", "en", "https://fixture.example", emptyList(), null)),
         )
         writer.catalog.activateCatalog(writer.catalog.beginRefresh(repository), SourceCatalog(CatalogRepository("Fixture", "", key.hex, "", null, null), listOf(listed), null), NOW)
-        val approved = PackageApproval(repository, name, key, 1, Sha256("1".padStart(64, '0')))
+        val approved = PackageApproval(repository, name, key, 1, Sha256("1".padStart(64, '0')), PackageFormat.Apk)
         writer.activation.startProbe(approved, snapshot = 1)
         writer.activation.activate(approved)
         writer.remote.addSource(
@@ -139,7 +140,7 @@ class DownloadDeviceTest : DownloadFixture() {
     @Test
     fun aChapterDownloadsThroughTheBrokerIntoFilesAndRows() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val db = LibraryDatabase.open(File(root, "library.db").path)
+        val db = LibraryDatabase.open(File(root, "library.db").path, PackageFormat.Apk)
         val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
         try {
             val gateway = fixtureGateway(context, db, sessions)

@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.BackupNotice
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
@@ -330,7 +331,7 @@ class HistoryScreenTest {
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
-        val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope, reading = PageReading(resources, DesktopPageImaging()))
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope, reading = PageReading(resources, DesktopPageImaging()))
         try {
             val listed = withTimeout(10_000) { library.state.first { it.loaded && it.categoriesCurrent } }
             block(library, listed)

@@ -26,7 +26,7 @@ object CatalogActivationChild {
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         db.write { writer ->
             val id = writer.catalog.repositories().single().id
             writer.catalog.activateCatalog(writer.catalog.beginRefresh(id), LARGE, Instant.fromEpochSeconds(2))

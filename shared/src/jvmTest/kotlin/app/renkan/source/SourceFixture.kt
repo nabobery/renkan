@@ -7,6 +7,7 @@ import app.renkan.activation.Sha256
 import app.renkan.catalog.CatalogDecoder
 import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryWriter
@@ -29,22 +30,32 @@ internal object SourceFixture {
 
     fun digest(versionCode: Long) = Sha256(versionCode.toString().padStart(64, '0'))
 
-    /** Adds a repository that lists [packageName] with [sourceIds], and approves its version [versionCode]. */
-    fun LibraryWriter.approveExtension(packageName: String = KOMGA, versionCode: Long = 1, address: String = "https://$packageName.example/index.pb"): SourceOrigin {
+    /** Adds a repository that lists [packageName] with [sources], and approves its version [versionCode]. */
+    fun LibraryWriter.approveExtension(
+        packageName: String = KOMGA,
+        versionCode: Long = 1,
+        address: String = "https://$packageName.example/index.pb",
+        sources: List<SourceId> = sourceIds,
+    ): SourceOrigin {
         activation.record(packageName).active?.takeIf { it.versionCode == versionCode }?.let { return SourceOrigin(it.repositoryId!!, it.signer) }
-        val id = listExtension(packageName, versionCode, address)
-        val version = PackageApproval(id, packageName, signer, versionCode, digest(versionCode))
+        val id = listExtension(packageName, versionCode, address, sources)
+        val version = PackageApproval(id, packageName, signer, versionCode, digest(versionCode), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
         activation.activate(version)
         return SourceOrigin(id, signer)
     }
 
     /** Adds the repository at [address] if needed, and makes version [versionCode] of [packageName] the one it lists. */
-    fun LibraryWriter.listExtension(packageName: String = KOMGA, versionCode: Long, address: String = "https://$packageName.example/index.pb"): RepositoryId {
+    fun LibraryWriter.listExtension(
+        packageName: String = KOMGA,
+        versionCode: Long,
+        address: String = "https://$packageName.example/index.pb",
+        sources: List<SourceId> = sourceIds,
+    ): RepositoryId {
         val id: RepositoryId = catalog.repositories().firstOrNull { it.address == address }?.id ?: catalog.addRepository(address)
         val listed = CatalogFixtures.extension(
             packageName,
-            sourceIds.mapIndexed { index, source -> CatalogFixtures.source(source.value, name = if (index == 0) "Komga" else "Komga (${index + 1})") },
+            sources.mapIndexed { index, source -> CatalogFixtures.source(source.value, name = if (index == 0) "Komga" else "Komga (${index + 1})") },
             versionCode = versionCode,
         )
         val index = CatalogFixtures.store(listOf(listed), signingKey = signer.hex)

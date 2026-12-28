@@ -1,6 +1,7 @@
 package app.renkan.library.offline
 
 import app.renkan.activation.ActivePackages
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterDownload
 import app.renkan.library.DownloadAgainState
 import app.renkan.library.LibraryController
@@ -85,9 +86,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * decoders, from a scripted source that refuses whatever [Fixture.refusing] says.
  */
 class OfflineReadingTest {
-    private object NoPicker : ChapterPicker {
+    private class Picker : ChapterPicker {
+        val folders = ArrayDeque<Path>()
         override suspend fun pickArchive(): LocalDocument? = null
-        override suspend fun pickFolder(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = folders.removeFirstOrNull()?.let(PathDocuments::describe)
     }
 
     private class Fixture(val root: Path) {
@@ -137,8 +139,9 @@ class OfflineReadingTest {
         }
         val offline = OfflineChapters({ stores.await() })
         val downloads = Downloads({ library.openDatabase() }, { stores.await() }, gateway, clock = { Instant.fromEpochSeconds(9) })
+        val picker = Picker()
         val library: LibraryController = LibraryController(
-            root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
+            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
             offline = offline, downloads = downloads,
         )
 
@@ -372,6 +375,53 @@ class OfflineReadingTest {
 
         reader.retry()
         assertShows(2, reader.drawn())
+    }
+
+    @Test
+    fun repairingADownloadWhileRelinkingTheNextChapterKeepsTheirResultsSeparate() = offlineTest {
+        val remote = chapters().second.first()
+        assertEquals(ChapterDownloadResult.Complete, download(remote))
+        val folder = Files.createDirectory(root.resolve("Local"))
+        folder.resolve("1.png").writeBytes(image(7))
+        folder.resolve("2.png").writeBytes(image(8))
+        picker.folders.addLast(folder)
+        library.addFolder()
+        val local = state { it.activity == null && it.editions.size == 2 }.editions.single { !it.fromSource }.chapters.single()
+        val moved = Files.move(folder, root.resolve("Moved"))
+
+        val damaged = file(remote, 1)
+        damaged.writeBytes(damaged.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
+        val reader = open(remote)
+        reader.drawn()
+        reader.scrollBy(600f)
+        assertContains(assertNotNull(reader.failed().problem).actions, ReaderAction.DownloadAgain)
+        val held = file(remote, 0)
+        val repairing = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        files.opening = { path -> if (path == held && repairing.complete(Unit)) release.await() }
+        val next = try {
+            library.downloadAgain(remote)
+            repairing.await()
+            library.closeChapter()
+            val next = open(local.id)
+            next.openingFailed()
+            picker.folders.addLast(moved)
+            library.relink(local.id)
+            assertShows(7, next.drawn())
+            state { it.activity == null }
+            next
+        } finally {
+            release.countDown()
+        }
+        val repaired = state { it.editionOf(remote)?.chapters?.first { chapter -> chapter.id == remote }?.download == ChapterDownload.Partial }
+        assertNull(repaired.downloadAgain)
+        assertEquals(DownloadStatus.Queued(), request(remote)?.status)
+        assertNull(next.drawn().notice)
+        next.scrollBy(300f)
+        next.settle()
+        library.closeChapter()
+        state { it.history.isNotEmpty() }
+        assertEquals(listOf(local.id), db().read { it.readingHistory(10).map { entry -> entry.chapterId } })
     }
 
     @Test

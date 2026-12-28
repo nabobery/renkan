@@ -1,5 +1,6 @@
 package app.renkan.library
 
+import app.renkan.catalog.PackageFormat
 import java.io.InputStream
 import app.renkan.backup.retainedClick
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -195,7 +196,7 @@ class ChapterReadingTest {
         @Volatile var beforeReading: () -> suspend () -> Unit = { {} }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
-        val library = LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()), beforeReading = { beforeReading() })
+        val library = LibraryController(databasePath, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()), beforeReading = { beforeReading() })
 
         /** A CBZ of 800 × 1200 pages, each one colour picked by its label, so equal labels mean equal pages. */
         fun archive(name: String, vararg labels: Int): Path {
@@ -244,7 +245,7 @@ class ChapterReadingTest {
          */
         suspend fun progress(): ReadingProgress {
             library.close()
-            val db = LibraryDatabase.open(databasePath)
+            val db = LibraryDatabase.open(databasePath, PackageFormat.Apk)
             try {
                 return db.read { reader ->
                     val chapter = reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) }.first()
@@ -286,7 +287,7 @@ class ChapterReadingTest {
         withRawConnection(databasePath) { connection ->
             connection.execSQL("INSERT INTO chapter (id, edition_id, number) SELECT 'remote', id, '2' FROM edition")
         }
-        val reopened = LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
+        val reopened = LibraryController(databasePath, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
         val listed = reopened.state.first { it.loaded }.editions.single().chapters
         assertEquals(listOf(ChapterAvailability.Unchecked, ChapterAvailability.Unresolved), listed.map { it.availability })
         reopened.openChapter(ChapterId("remote"))
@@ -332,6 +333,36 @@ class ChapterReadingTest {
         assertEquals(-300f, first2.pages.first().top)
         val saved = assertNotNull(progress().position)
         assertEquals(0.5, saved.anchor.offset)
+    }
+
+    @Test
+    fun reopeningWaitsForCloseToRetryTheFailedSettledPlace() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        rawExecute(databasePath, "CREATE TRIGGER refuse_history BEFORE INSERT ON reading_history BEGIN SELECT RAISE(ABORT, 'full'); END")
+        try {
+            reader.moveAndSettle()
+            reader.view.first { it is ReaderView.Showing && it.notice == "Your place couldn't be saved." }
+            assertEquals(0, historyRows())
+        } finally {
+            rawExecute(databasePath, "DROP TRIGGER refuse_history")
+        }
+        reader.scrollBy(300f)
+
+        // Hold the database so the retry cannot finish before the next session attaches.
+        val reopened = library.openDatabase().read {
+            close()
+            library.openChapter(reader.chapterId)
+            assertNotNull(library.reader.value)
+        }
+        reopened.setViewport(400, 600)
+        val shown = reopened.firstShown()
+        assertEquals(2, shown.pages.first().number)
+        assertEquals(-300f, shown.pages.first().top)
+        assertNull(shown.notice)
+        close()
+        assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
+        assertEquals(1, historyRows())
     }
 
     @Test
@@ -648,7 +679,7 @@ class ChapterReadingTest {
 
     /** Starts reading [chapterId] over through a separate connection, while the library does nothing else. */
     private suspend fun Fixture.startOver(chapterId: ChapterId) {
-        val db = LibraryDatabase.open(databasePath)
+        val db = LibraryDatabase.open(databasePath, PackageFormat.Apk)
         try {
             db.write { writer -> writer.resetReading(chapterId, writer.readingProgress(chapterId).generation) }
         } finally {
@@ -748,6 +779,7 @@ class ChapterReadingTest {
 
         assertTrue("changed" in notice.notice!!, notice.notice)
         assertNull(progress().position)
+        assertEquals(0, historyRows())
     }
 
     @Test
@@ -769,6 +801,7 @@ class ChapterReadingTest {
 
         assertNull(unchecked.notice)
         assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
+        assertEquals(1, historyRows())
     }
 
     @Test
@@ -777,7 +810,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         val chapterId = reader.chapterId
-        val db = LibraryDatabase.open(databasePath)
+        val db = LibraryDatabase.open(databasePath, PackageFormat.Apk)
         val generation = try {
             db.write { writer -> writer.resetReading(chapterId, writer.readingProgress(chapterId).generation).generation }
         } finally {
@@ -1016,6 +1049,7 @@ class ChapterReadingTest {
         val progress = progress()
         assertEquals(1, progress.generation)
         assertNull(progress.position)
+        assertEquals(0, historyRows())
     }
 
     @Test
@@ -1082,6 +1116,7 @@ class ChapterReadingTest {
 
         assertNull(shown.problem)
         assertTrue(progress().completed)
+        assertEquals(1, historyRows())
         assertEquals(0, resources.decoders.inUse)
     }
 
@@ -1139,7 +1174,7 @@ class ChapterReadingTest {
     /** The reading progress of [chapterId], read through a separate connection once the library closed. */
     private suspend fun Fixture.progressOf(chapterId: ChapterId): ReadingProgress {
         library.close()
-        val db = LibraryDatabase.open(databasePath)
+        val db = LibraryDatabase.open(databasePath, PackageFormat.Apk)
         try {
             return db.read { it.readingProgress(chapterId) }
         } finally {
@@ -1148,7 +1183,7 @@ class ChapterReadingTest {
     }
 
     private suspend fun <T> Fixture.storage(block: suspend (LibraryDatabase) -> T): T {
-        val db = LibraryDatabase.open(databasePath)
+        val db = LibraryDatabase.open(databasePath, PackageFormat.Apk)
         return try {
             block(db)
         } finally {
@@ -1157,7 +1192,7 @@ class ChapterReadingTest {
     }
 
     private suspend fun Fixture.restarted(): LibraryController =
-        LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
+        LibraryController(databasePath, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
             .also { library -> library.state.first { it.loaded } }
 
     /** Adds a repository that lists one extension with one source, and approves the extension. */
@@ -1166,7 +1201,7 @@ class ChapterReadingTest {
         val repository = catalog.addRepository("https://one.example/index.pb")
         val index = CatalogFixtures.store(listOf(CatalogFixtures.extension("app.example", listOf(CatalogFixtures.source(7)), versionCode = 1)), signingKey = signer.hex)
         catalog.activateCatalog(catalog.beginRefresh(repository), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, Clock.System.now())
-        val approval = PackageApproval(repository, "app.example", signer, 1, Sha256("1".padStart(64, '0')))
+        val approval = PackageApproval(repository, "app.example", signer, 1, Sha256("1".padStart(64, '0')), PackageFormat.Apk)
         activation.startProbe(approval, checkNotNull(catalog.repository(repository)).snapshot)
         activation.activate(approval)
         return SourceOrigin(repository, signer)

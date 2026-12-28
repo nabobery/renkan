@@ -6,6 +6,7 @@ import app.renkan.backup.chapter
 import app.renkan.backup.consenting
 import app.renkan.backup.komikku
 import app.renkan.backup.series
+import app.renkan.catalog.PackageFormat
 import kotlinx.coroutines.runBlocking
 
 /** Merges a backup into the library at a path in a separate JVM, which [MergeProcessDeathTest] kills. Takes the arguments of [ImportRestoreChild]. */
@@ -22,7 +23,7 @@ object MergeRestoreChild {
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
         val merge = merge(path)
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         db.write {
             (it as SqlLibraryWriter).merge(merge, mergedAt)
             if (scenario == ImportRestoreChild.BEFORE_COMMIT) waitToBeKilled()

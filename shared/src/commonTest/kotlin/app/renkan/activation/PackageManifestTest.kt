@@ -1,6 +1,7 @@
 package app.renkan.activation
 
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -13,13 +14,13 @@ class PackageManifestTest {
     private val sourceClass = "tachiyomi.extension.class" to "app.example.One"
 
     private fun describe(vararg metadata: Pair<String, Any?>, versionName: String? = "1.4.7", features: Set<String> = setOf("tachiyomi.extension")) =
-        PackageManifest("app.example.one", 7, versionName, features, mapOf(*metadata)).describe(signers, digest)
+        PackageManifest("app.example.one", 7, versionName, features, mapOf(*metadata)).describe(signers, digest, PackageFormat.Apk)
 
     @Test
     fun anExtensionIsDescribedByWhatItDeclares() {
         val described = describe(sourceClass, "tachiyomix.extensionLib" to 1.6f, "tachiyomix.contentWarning" to 1, "tachiyomi.extension.nsfw" to 1)
 
-        assertEquals(InspectedPackage("app.example.one", 7, "1.6", signers, digest, ContentWarning.Mixed, listOf("app.example.One")), described)
+        assertEquals(InspectedPackage("app.example.one", 7, "1.6", signers, digest, ContentWarning.Mixed, listOf("app.example.One"), format = PackageFormat.Apk), described)
     }
 
     @Test

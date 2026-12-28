@@ -3,6 +3,8 @@ package app.renkan.activation
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogRepository
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageHost
 import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.UnsupportedReason
 import app.renkan.library.storage.RepositoryId
@@ -34,6 +36,9 @@ data class InspectedPackage(
     val entryClasses: List<String>,
     /** Whether its code looks for the modules of a Runtime. */
     val usesRuntime: Boolean = false,
+    val format: PackageFormat,
+    val versionName: String? = null,
+    val containsAndroidCode: Boolean = false,
 )
 
 /**
@@ -71,6 +76,7 @@ data class PackageApproval(
     val signer: Sha256,
     val versionCode: Long,
     val digest: Sha256,
+    val format: PackageFormat,
 )
 
 sealed interface CandidateVerdict {
@@ -91,9 +97,9 @@ sealed interface CandidateProblem {
     /** The file is no longer the one that was downloaded. */
     data class BytesChanged(val staged: Sha256, val found: Sha256) : CandidateProblem
 
-    data class UnsupportedListing(val reasons: List<UnsupportedReason>) : CandidateProblem
+    data class UnsupportedListing(val reasons: List<UnsupportedReason>, val missingFor: PackageHost? = null) : CandidateProblem
     data class DifferentPackage(val listed: String, val found: String) : CandidateProblem
-    data class DifferentVersion(val listed: Long, val found: Long) : CandidateProblem
+    data class DifferentVersion(val listed: Long, val found: Long, val listedName: String? = null, val foundName: String? = null) : CandidateProblem
 
     /** The package itself names an unsupported library or none, whatever its listing says. */
     data class UnsupportedLibrary(val found: String?) : CandidateProblem
@@ -128,8 +134,8 @@ sealed interface ApprovalReason {
 fun PackageCandidate.evaluate(approval: PackageApproval?, held: HeldVersions): CandidateVerdict {
     val problems = problems(held)
     if (problems.isNotEmpty()) return CandidateVerdict.Rejected(problems)
-    val request = PackageApproval(repositoryId, inspected.packageName, inspected.signers.first(), inspected.versionCode, inspected.digest)
-    val previous = approval?.takeIf { it.repositoryId != null && it.packageName == request.packageName }
+    val request = PackageApproval(repositoryId, inspected.packageName, inspected.signers.first(), inspected.versionCode, inspected.digest, inspected.format)
+    val previous = approval?.takeIf { it.repositoryId != null && it.packageName == request.packageName && it.format == request.format }
     val reasons = buildList {
         addAll(request.reasonsToAsk(previous, held))
         if (inspected.contentWarning.exceeds(listed.contentWarning)) {
@@ -141,12 +147,16 @@ fun PackageCandidate.evaluate(approval: PackageApproval?, held: HeldVersions): C
 
 private fun PackageCandidate.problems(held: HeldVersions): List<CandidateProblem> = buildList {
     if (inspected.digest != stagedDigest) add(CandidateProblem.BytesChanged(stagedDigest, inspected.digest))
-    when (val support = listed.support) {
+    when (val support = listed.support(inspected.format.host)) {
         PackageSupport.Supported -> Unit
-        is PackageSupport.Unsupported -> add(CandidateProblem.UnsupportedListing(support.reasons))
+        is PackageSupport.Unsupported -> add(CandidateProblem.UnsupportedListing(support.reasons, support.missingFor))
     }
     if (inspected.packageName != listed.packageName) add(CandidateProblem.DifferentPackage(listed.packageName, inspected.packageName))
-    if (inspected.versionCode != listed.versionCode) add(CandidateProblem.DifferentVersion(listed.versionCode, inspected.versionCode))
+    if (inspected.format == PackageFormat.Jar && (inspected.versionName.isNullOrBlank() || inspected.versionName != listed.versionName)) {
+        add(CandidateProblem.DifferentVersion(listed.versionCode, inspected.versionCode, listed.versionName, inspected.versionName))
+    } else if (inspected.versionCode != listed.versionCode) {
+        add(CandidateProblem.DifferentVersion(listed.versionCode, inspected.versionCode))
+    }
     val library = inspected.extensionLibrary
     if (library == null || library !in CatalogPackage.SUPPORTED_LIBRARIES) {
         add(CandidateProblem.UnsupportedLibrary(library))
