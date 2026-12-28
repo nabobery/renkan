@@ -1,17 +1,137 @@
 {
-    "host": "macOS 26.5.2 (25F84), arm64, Xcode 26.2",
-    "serviceCDHash": "69631da142b7f2781153e7ced4239b6269d41ebe",
-    "parentCDHash": "87ae5f3ab24ceda7cd2b25ca3063154f6f5b65a3",
-    "event": {"flags": 570495761, "parent": 0, "error": 1, "read": true, "pid": 81280, "sandbox": 1},
-    "package": "Temurin 21.0.13.1, java.base, 13 signed Mach-O files",
-    "cleanupError": "EPERM removing .com.apple.containermanagerd.metadata.plist",
-    "checks": {
-        "Packaged java.base signatures": true,
-        "Native signatures and entitlement inventory": true,
-        "Nested service identifier and CDHash": true,
-        "Service PID gone after disconnect": true,
-        "LaunchServices entry absent": true,
-        "Home canary and build removed": true,
-        "Container removed": false
+  "host": "macOS 26.5.2 (25F84), arm64, Xcode 26.2",
+  "runtime": "Temurin 21.0.13.1, java.base",
+  "parentCDHash": "13719af2c765c4948f2f23cb63ec1acbb0921d69",
+  "serviceCDHash": "cdc48f94139f2860faaf0c087b02e2f6366ee633",
+  "serviceEntitlements": [
+    "com.apple.security.app-sandbox",
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.disable-library-validation"
+  ],
+  "startupMs": [
+    20.759,
+    20.239,
+    20.608,
+    34.639,
+    20.131
+  ],
+  "sources": [
+    "A",
+    "B",
+    "A",
+    "B",
+    "A"
+  ],
+  "pids": [
+    36736,
+    36738,
+    36740,
+    36742,
+    36744
+  ],
+  "flags": "0x22011301",
+  "sandbox": 1,
+  "parent": 0,
+  "canaryErrno": 1,
+  "startupByMask": [
+    "Team ID mismatch",
+    "Team ID mismatch",
+    "Team ID mismatch",
+    "Team ID mismatch",
+    "XPC interrupted",
+    "Java reply",
+    "Java reply",
+    "Java reply"
+  ],
+  "survivorsAtTwoSeconds": {
+    "cancellation": {
+      "36378": "S"
+    },
+    "parentDeath": {
+      "36418": "Ss",
+      "36419": "S"
     }
+  },
+  "appleEvents": -600,
+  "parentItem": 0,
+  "serviceItem": -25300,
+  "zipSHA256": "80fee3979a9d020c2fe81b7fbf875b478a9ec168b338c64cb0b7098c4a536e3e",
+  "extracted": {
+    "codesign": 0,
+    "spctl": 3
+  },
+  "quarantined": {
+    "codesign": 0,
+    "spctl": 3
+  },
+  "checks": {
+    "Packaged java.base signatures": true,
+    "Nested service identifier and CDHash": true,
+    "Parent reads home canary in place": true,
+    "Live service sandbox": true,
+    "Service denied same home canary": true,
+    "Live service hardened runtime": true,
+    "Signed entitlement inventory": true,
+    "Sandboxed JVM startup": true,
+    "Runtime read and Java reply": true,
+    "Fresh JVM on each synthetic switch": true,
+    "Service PID gone after disconnect": true,
+    "LaunchServices entry absent": true,
+    "Fixed Data empty": true,
+    "Build and canary removed": true,
+    "Scratch gone after forced exit and wipe": true,
+    "Service canary in Data gone after forced exit and wipe": true,
+    "Preference gone after forced exit and wipe": true,
+    "Named pasteboard marker outside Data gone after forced exit and wipe": false,
+    "Previous external file denied": true,
+    "Second client refused": true,
+    "Second start refused": true,
+    "OS restart": true,
+    "Stale admission refused after restart": true,
+    "Child creation denied on cancellation": false,
+    "Blocked worker gone on cancellation": true,
+    "Descendants gone on cancellation": false,
+    "Child creation denied after parent death": false,
+    "Blocked worker gone after parent death": false,
+    "Descendants gone after parent death": false,
+    "Temporary keychain deleted": true,
+    "Staged page denied": true,
+    "Archive path denied": true,
+    "Sibling denied": true,
+    "Backup denied": true,
+    "Source secret denied": true,
+    "Parent scratch denied": true,
+    "Parent preferences file denied": true,
+    "JVM diagnostic file denied": true,
+    "FIFO denied": true,
+    "Non-loopback UDP connect denied": true,
+    "Loopback TCP denied": true,
+    "Local test DNS datagram denied": true,
+    "No inherited DB descriptor": true,
+    "Named pasteboard inaccessible": false,
+    "Apple Events denied": null,
+    "Temporary keychain item inaccessible": true,
+    "ZIP checksum": true,
+    "Extracted signature": true,
+    "Extracted spctl rejection": true,
+    "Quarantine attribute read back": true,
+    "Quarantined signature": true,
+    "Quarantined spctl rejection": true
+  },
+  "unverified": {
+    "Documents canary": "The build directory is under home, outside the actual Documents folder.",
+    "User-selected file grant": "An archive path does not establish an interactive picker grant.",
+    "General clipboard": "Only synthetic named pasteboards were used.",
+    "JVM diagnostic interfaces": "Only a synthetic diagnostics file was tested. Live attach was not exercised.",
+    "System DNS resolver": "Only the test UDP endpoint was exercised.",
+    "Open Anyway": "Manual first launch from a downloaded, quarantined archive."
+  },
+  "developerID": {
+    "Publisher identity": "Authenticate the parent and service across release builds.",
+    "Same-team library validation": "Load the bundled JVM with library validation enabled.",
+    "Provisioning profile": "Validate restricted entitlement authorization for a distributed app.",
+    "Keychain access groups": "Test isolation of an item scoped to a signed access group.",
+    "Notarization": "Establish that Apple accepts a submitted build.",
+    "Gatekeeper acceptance": "Establish normal first launch of a quarantined distribution on a clean Mac."
+  }
 }

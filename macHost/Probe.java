@@ -3,7 +3,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 public final class Probe {
-    public static String run(String packagedHome) throws IOException {
+    private static native void entered();
+
+    public static void hang() {
+        entered();
+        for (;;) java.util.concurrent.locks.LockSupport.park();
+    }
+
+    public static String run(String packagedHome, boolean sourceB) throws IOException {
         Path home = Path.of(System.getProperty("java.home"));
         if (!Files.isSameFile(home, Path.of(packagedHome))) {
             throw new IOException("Unexpected runtime");
@@ -11,6 +18,6 @@ public final class Probe {
         if (!Files.readAllLines(home.resolve("release")).contains("MODULES=\"java.base\"")) {
             throw new IOException("Unexpected modules");
         }
-        return "read java.base";
+        return sourceB ? "B read java.base" : "A read java.base";
     }
 }

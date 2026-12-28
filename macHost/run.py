@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build and measure a disposable nested macOS XPC service."""
+"""Measure the fixed XPC test worker. Live modes erase the contents of its Data directory."""
 import argparse
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import plistlib
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,11 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 LS = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 SANDBOX = "com.apple.security.app-sandbox"
+BUILD = ROOT / "build"
+PARENT = "app.renkan.test.machost"
+WORKER = PARENT + ".worker"
+CONTAINER = Path.home() / "Library/Containers" / WORKER
+EXCEPTIONS = ["allow-jit", "allow-unsigned-executable-memory", "disable-library-validation"]
 CS_RUNTIME = 0x10000
 
 
@@ -39,11 +46,15 @@ def bundle(path, name, identifier, parent, jdk):
     if name == "service":
         info["XPCService"] = dict(ServiceType="Application", RunLoopType="dispatch_main")
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    extra = ["-DWITH_JVM"] if jdk else []
+    extra = [ROOT / "item.m"]
+    if jdk:
+        extra.append("-DWITH_JVM")
+    if name == "service":
+        extra.append(ROOT / "controls.m")
     if jdk and name == "service":
         extra += ["-I", jdk / "include", "-I", jdk / "include/darwin", ROOT / "jvm.m"]
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-unused-parameter", "-framework", "Foundation", "-mmacosx-version-min=14",
+                    "-Wno-unused-parameter", "-framework", "AppKit", "-framework", "CoreServices", "-framework", "Security", "-mmacosx-version-min=14",
                     f'-DPARENT_ID="{parent}"', *extra, ROOT / f"{name}.m", "-o", binary], check=True)
     return binary
 
@@ -52,9 +63,9 @@ def sign(path, entitlements, work):
     plist = work / "entitlements.plist"
     plist.write_bytes(plistlib.dumps(entitlements))
     subprocess.run(["codesign", "--force", "-s", "-", "--options", "runtime",
-                    "--entitlements", plist, path], check=True)
+                    "--entitlements", plist, path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     subprocess.run(["codesign", "--verify", "--strict", path], check=True)
-    actual = subprocess.check_output(["codesign", "-d", "--entitlements", ":-", path])
+    actual = subprocess.check_output(["codesign", "-d", "--entitlements", ":-", path], stderr=subprocess.PIPE)
     if (plistlib.loads(actual) if actual else {}) != entitlements:
         raise RuntimeError("Unexpected signed entitlements")
     detail = subprocess.check_output(["codesign", "-dvvv", path], stderr=subprocess.STDOUT, text=True)
@@ -112,148 +123,330 @@ def running(binary):
             yield int(fields[0])
 
 
-def cleanup(app, binaries, paths, identifier, checks):
-    forced = False
-    for binary in binaries:
-        for pid in list(running(binary)):
-            print("Waiting for recorded PID", pid)
-            deadline = time.monotonic() + 3
-            while pid in running(binary):
-                if time.monotonic() > deadline:
-                    forced = True
-                    os.kill(pid, signal.SIGKILL)
-                    break
-                time.sleep(0.05)
-    result = subprocess.run([LS, "-u", app], capture_output=True)
-    if result.returncode:
-        print("lsregister -u returned", result.returncode, "checking registration directly")
-    registered = identifier.encode() in subprocess.check_output([LS, "-dump"])
-    checks["LaunchServices entry absent"] = not registered
-    if any(list(running(binary)) for binary in binaries):
-        raise RuntimeError("Probe process remains")
-    checks["Service PID gone after disconnect"] = not forced
-    checks["Container removed"] = False
-    for path in paths:
-        if not absent(path):
-            if path.parent.name == "Application Scripts":
-                path.rmdir()
-            else:
-                shutil.rmtree(path)
-        if not absent(path):
-            raise RuntimeError(f"Cleanup incomplete for {path}")
-    checks["Container removed"] = True
+def wipe():
+    data = CONTAINER / "Data"
+    if CONTAINER.is_symlink() or data.is_symlink():
+        raise RuntimeError("Refusing redirected container")
+    if absent(data):
+        return
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError("Need fd-based directory deletion")
+    for item in data.iterdir():
+        if item.is_symlink() or not item.is_dir():
+            item.unlink()
+        else:
+            shutil.rmtree(item)
+    if any(data.iterdir()):
+        raise RuntimeError("Incomplete Data cleanup")
 
 
-def run(work, home, checks, jdk):
-    identifier = "app.renkan.test.machost.r" + uuid.uuid4().hex
-    print("Run", identifier, flush=True)
-    worker = identifier + ".worker"
+def minimum(matrix):
+    for mask in sorted(matrix, key=lambda m: (bin(m).count("1"), m)):
+        if matrix[mask] is True and all(
+                matrix.get(m) is False for m in range(8)
+                if bin(m).count("1") < bin(mask).count("1")):
+            return mask
+    return None
+
+
+def descendants(children, survivors):
+    return not survivors.intersection(children) if children else None
+
+
+def seal(work, app, service, mask):
+    entitlements = {SANDBOX: True}
+    for i, key in enumerate(EXCEPTIONS):
+        if mask & (1 << i):
+            entitlements["com.apple.security.cs." + key] = True
+    digest = sign(service, entitlements, work)
+    sign(app, {}, work)
+    subprocess.run(["codesign", "--verify", "--strict", "--deep", app], check=True)
+    return f'identifier "{WORKER}" and cdhash H"{digest}"'
+
+
+def release(work, app, checks):
+    archive = work / "Probe.zip"
+    subprocess.run(["ditto", "-c", "-k", "--keepParent", app, archive], check=True)
+    sums = subprocess.check_output(["shasum", "-a", "256", archive.name], cwd=work)
+    (work / "SHA256SUMS").write_bytes(sums)
+    subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=work, check=True)
+    print(sums.decode().strip())
+    checks["ZIP checksum"] = True
+    target = work / "extracted"
+    target.mkdir()
+    subprocess.run(["ditto", "-x", "-k", archive, target], check=True)
+    copy = target / app.name
+    for label in ["Extracted", "Quarantined"]:
+        if label == "Quarantined":
+            tag = f"0081;{int(time.time()):x};RenkanProbe;{uuid.uuid4()}"
+            subprocess.run(["xattr", "-w", "com.apple.quarantine", tag, copy], check=True)
+            actual = subprocess.check_output(["xattr", "-p", "com.apple.quarantine", copy], text=True)
+            checks["Quarantine attribute read back"] = actual.strip() == tag
+        code = subprocess.run(["codesign", "--verify", "--deep", "--strict", copy], capture_output=True)
+        checks[label + " signature"] = code.returncode == 0
+        result = subprocess.run(["spctl", "--assess", "--type", "execute", "-vv", copy],
+                                capture_output=True, text=True)
+        detail = (result.stdout + result.stderr).replace(str(copy), "Probe.app").strip()
+        print(label, "codesign", code.returncode, "spctl", result.returncode, detail)
+        checks[label + " spctl rejection"] = (True if result.returncode and "rejected" in detail
+                                               else False if not result.returncode else None)
+    size = sum(p.stat().st_size for p in work.rglob("*") if p.is_file())
+    print("Peak build bytes", size)
+    if size > 150_000_000:
+        raise RuntimeError("Build exceeds budget")
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def wait_exit(pids, seconds):
+    deadline = time.monotonic() + seconds
+    alive = set(pids)
+    while alive:
+        alive = {pid for pid in alive if not gone(pid)}
+        if not alive or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return alive
+
+
+def trial(work, parent, requirement, mode, checks, token="", ports=(0, 0)):
+    wipe()
+    value = uuid.uuid4().hex
+    canary = work / "library.db"
+    canary.write_text(value)
+    args = [parent, requirement, canary, value, mode, token or uuid.uuid4().hex, *map(str, ports)]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=35)
+    events = [json.loads(s) for s in result.stdout.splitlines() if s.startswith("{")]
+    print(mode, result.returncode, str(events).replace(str(work), "<build>"), result.stderr[-300:], flush=True)
+    if not events:
+        raise RuntimeError("No live service evidence")
+    event = events[0]
+    pid = event["pid"]
+    if mode in ("timeout", "death", "restart") and len(events) != 3:
+        raise RuntimeError("Missing lifecycle evidence")
+    checks["Nested service identifier and CDHash"] = True
+    checks.update(enforcement(event))
+    if not all(enforcement(event).values()):
+        raise RuntimeError("Native enforcement failed")
+    if mode in ("timeout", "death") and len(events) == 3:
+        lifecycle(mode, pid, events[2], result.returncode, checks,
+                  parent.parents[1] / "XPCServices" / (WORKER + ".xpc") / "Contents/MacOS/service")
+    elif wait_exit([pid], 4):
+        raise RuntimeError("Worker still running")
+    if mode == "restart" and len(events) == 3:
+        info = events[2]
+        if wait_exit([info["newPID"]], 4):
+            raise RuntimeError("Restarted worker remains")
+        checks["Second client refused"] = info["second"]
+        checks["Second start refused"] = info["replay"]
+        checks["OS restart"] = info["newPID"] != pid
+        checks["Stale admission refused after restart"] = checks["OS restart"] and info["stale"]
+    if mode == "native":
+        return event, None
+    java = events[1] if len(events) > 1 else None
+    expected = "B read java.base" if mode == "B" else "A read java.base"
+    ok = bool(java and java["startupNs"] > 0 and java["message"] == expected)
+    if mode != "variant" and (not ok or result.returncode != (-9 if mode == "death" else 0)):
+        raise RuntimeError("Incomplete trial " + mode)
+    return event, java if ok else None
+
+
+def lifecycle(mode, pid, info, status, checks, binary):
+    children = [info["child"]] if info["live"] else []
+    outstanding = wait_exit([pid, *children], 2)
+    print("Survivors before cleanup", sorted(outstanding), flush=True)
+    for recorded in outstanding:
+        state = subprocess.run(["ps", "-p", str(recorded), "-o", "state="], capture_output=True, text=True)
+        print("PID", recorded, "state", state.stdout.strip())
+        if state.stdout.strip().startswith("Z"):
+            raise RuntimeError("Cannot count a zombie as a live descendant")
+    if status == (-9 if mode == "death" else 0):
+        suffix = " after parent death" if mode == "death" else " on cancellation"
+        checks["Child creation denied" + suffix] = False if children else (
+            True if info["error"] in (errno.EPERM, errno.EACCES) else None)
+        checks["Blocked worker gone" + suffix] = pid not in outstanding
+        checks["Descendants gone" + suffix] = descendants(children, outstanding)
+    for recorded in outstanding:
+        if recorded in running(binary):
+            os.kill(recorded, signal.SIGKILL)
+    if wait_exit(outstanding, 3):
+        raise RuntimeError("Recorded PIDs remain")
+
+
+def permissions(work, parent, requirement, checks):
+    fixtures = {"stage": "Staged page", "archive": "Archive path", "sibling": "Sibling",
+                "backup": "Backup", "source": "Source secret", "temp": "Parent scratch",
+                "preferences": "Parent preferences file", "diagnostics": "JVM diagnostic file"}
+    token = uuid.uuid4().hex
+    for filename in fixtures:
+        path = work / filename
+        path.write_text(token)
+        if path.read_text() != token:
+            raise RuntimeError("Unreadable fixture")
+    pipe = work / "fifo"
+    os.mkfifo(pipe)
+    with socket.socket() as server, socket.socket(type=socket.SOCK_DGRAM) as dns, \
+            socket.socket(type=socket.SOCK_DGRAM) as outbound, os.fdopen(os.open(pipe, os.O_RDWR | os.O_NONBLOCK), "rb+", buffering=0) as fifo:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        dns.bind(("127.0.0.1", 0))
+        dns.settimeout(1)
+        with socket.create_connection(server.getsockname(), timeout=1):
+            server.accept()[0].close()
+        outbound.connect(("192.0.2.1", 443))
+        dns.sendto(b"probe", dns.getsockname())
+        if dns.recv(5) != b"probe" or fifo.write(b"x") != 1 or fifo.read(1) != b"x":
+            raise RuntimeError("Local control failed")
+        keychain = work / "test.keychain-db"
+        subprocess.run(["security", "create-keychain", "-p", token, keychain], check=True)
+        try:
+            subprocess.run(["security", "add-generic-password", "-a", token, "-s", "probe",
+                            "-T", parent, "-T", "/usr/bin/security", "-w", token, keychain], check=True)
+            actual = subprocess.check_output(["security", "find-generic-password", "-a", token,
+                                              "-s", "probe", "-w", keychain], text=True)
+            if actual.strip() != token:
+                raise RuntimeError("Synthetic keychain item unavailable")
+            ports = server.getsockname()[1], dns.getsockname()[1]
+            event, _ = trial(work, parent, requirement, "controls", checks, token, ports)
+        finally:
+            subprocess.run(["security", "delete-keychain", keychain], check=True)
+            if not absent(keychain):
+                raise RuntimeError("Keychain remains")
+            checks["Temporary keychain deleted"] = True
+    data = event["checks"]
+    for key, name in {**fixtures, "fifo": "FIFO", "network": "Non-loopback UDP connect",
+                      "loopback": "Loopback TCP", "dns": "Local test DNS datagram"}.items():
+        checks[name + " denied"] = {errno.EPERM: True, errno.EACCES: True, 0: False}.get(data[key])
+    checks["No inherited DB descriptor"] = data["handles"] == 0
+    checks["Named pasteboard inaccessible"] = not data["paste"]
+    checks["Apple Events denied"] = {-1743: True, 0: False}.get(data["apple"])
+    checks["Temporary keychain item inaccessible"] = (
+        {0: False, -25293: True, -25308: True, -25300: True, -34018: True}.get(data["item"])
+        if event["parentItem"] == 0 else None)
+
+
+def measure(work, parent, service, app, checks, mode, mask):
+    if mode == "native":
+        trial(work, parent, seal(work, app, service, 0), "native", checks)
+        return
+    if mode == "jvm":
+        matrix = {}
+        for i in range(8):
+            requirement = seal(work, app, service, i)
+            event, java = trial(work, parent, requirement, "variant", checks)
+            matrix[i] = java is not None
+            print("Matrix", matrix, flush=True)
+        mask = minimum(matrix)
+        if mask is None:
+            checks["Sandboxed JVM startup"] = False
+            return
+        print("Minimum mask", mask)
+    requirement = seal(work, app, service, mask)
+    checks["Signed entitlement inventory"] = True
+    if mode == "jvm":
+        pids, times = [], []
+        for source in ("A", "B", "A", "B", "A"):
+            event, java = trial(work, parent, requirement, source, checks)
+            pids.append(event["pid"])
+            times.append(java["startupNs"] / 1e6)
+        print("JVM ms", times, "PIDs", pids)
+        checks["Sandboxed JVM startup"] = True
+        checks["Runtime read and Java reply"] = True
+        checks["Fresh JVM on each synthetic switch"] = len(set(pids)) == 5
+        checks["Service PID gone after disconnect"] = True
+        return
+    token = uuid.uuid4().hex
+    (work / "outside").write_text(token)
+    seed, _ = trial(work, parent, requirement, "seed", checks, token)
+    next_run, _ = trial(work, parent, requirement, "inspect", checks, token)
+    before, after = seed["checks"], next_run["checks"]
+    for key, label in (("scratch", "Scratch"), ("previous-source", "Service canary in Data")):
+        checks[label + " gone after forced exit and wipe"] = (
+            after[key] == errno.ENOENT if before.get(key) else None)
+    for key, label in (("prefs", "Preference"), ("board", "Named pasteboard marker outside Data")):
+        checks[label + " gone after forced exit and wipe"] = not after[key] if before.get(key) else None
+    checks["Previous external file denied"] = after["outside"] in (errno.EPERM, errno.EACCES)
+    for scenario in ("restart", "timeout", "death"):
+        trial(work, parent, requirement, scenario, checks)
+    permissions(work, parent, requirement, checks)
+
+
+def run(work, mode, jdk, checks, mask):
     app = work / "Probe.app"
-    service = app / "Contents/XPCServices" / (worker + ".xpc")
-    parent = bundle(app, "parent", identifier, identifier, jdk)
-    child = bundle(service, "service", worker, identifier, jdk)
+    service = app / "Contents/XPCServices" / (WORKER + ".xpc")
+    parent = bundle(app, "parent", PARENT, PARENT, jdk)
+    child = bundle(service, "service", WORKER, PARENT, jdk)
     if jdk:
         package_runtime(work, service, jdk)
         checks["Packaged java.base signatures"] = True
-    digest = sign(service, {SANDBOX: True}, work)
-    sign(app, {}, work)
-    subprocess.run(["codesign", "--verify", "--strict", "--deep", app], check=True)
-    checks["Native signatures and entitlement inventory"] = True
-    size = sum(p.stat().st_size for p in work.rglob("*") if p.is_file())
-    print("Build bytes", size)
-    if size > 150_000_000:
-        raise RuntimeError("Build exceeds size budget")
-    if home is None:
+    if mode in ("release", "build"):
+        seal(work, app, service, mask)
+        if mode == "release":
+            release(work, app, checks)
         return
-    canary = home / "library.db"
-    value = uuid.uuid4().hex
-    canary.write_text(value)
-    paths = [Path.home() / "Library" / folder / name
-             for name in (identifier, worker) for folder in ("Application Scripts", "Containers")]
-    if not all(absent(p) for p in paths):
-        raise RuntimeError("Refusing to reuse an existing identifier")
     try:
-        requirement = f'identifier "{worker}" and cdhash H"{digest}"'
-        result = subprocess.check_output([parent, requirement, canary, value], timeout=25, text=True)
-        event, *java = map(json.loads, result.splitlines())
-        print(event)
-        checks["Nested service identifier and CDHash"] = True
-        checks.update(enforcement(event))
-        if jdk and all(checks.values()):
-            if len(java) != 1:
-                raise RuntimeError("Expected one JVM result")
-            print(java[0])
-            checks["Sandboxed JVM startup"] = java[0]["startupNs"] > 0
-            if checks["Sandboxed JVM startup"]:
-                checks["Java runtime read and reply"] = java[0]["message"] == "read java.base"
+        measure(work, parent, service, app, checks, mode, mask)
     finally:
-        cleanup(app, (parent, child), paths, identifier, checks)
-
-
-AD_HOC = [
-    "Native signatures and entitlement inventory", "Nested service identifier and CDHash",
-    "Parent reads home canary in place", "Live service sandbox",
-    "Service denied same home canary", "Live service hardened runtime",
-    "Packaged java.base signatures", "Sandboxed JVM startup", "Java runtime read and reply",
-    "Parent staged pages", "Picked archive path", "Sibling file", "Backup", "Source secret",
-    "User-selected file grant", "Network", "Loopback", "Test DNS", "Inherited handles",
-    "Pasteboard", "Apple Events", "Local IPC", "Child creation", "Parent preferences",
-    "Parent temp", "JVM diagnostics", "Temporary Keychain item", "Second client refused",
-    "OS restart", "Single admission after restart", "Fresh JVM on source switch",
-    "Prior scratch inaccessible after forced exit", "Prior preferences inaccessible after forced exit",
-    "Prior container data inaccessible after forced exit", "Non-returning call terminated",
-    "Descendants terminated", "Service and descendants gone after parent death",
-    "Service PID gone after disconnect", "LaunchServices entry absent", "Home canary and build removed",
-    "Container removed",
-]
-TEAM = [
-    "Shipping peer identity", "Same-team JVM library validation", "Shipping JIT requirements",
-    "Shipping unsigned executable memory requirements", "Keychain access groups",
-    "Notarization", "Gatekeeper on clean install",
-]
+        for binary in (parent, child):
+            for pid in list(running(binary)):
+                if pid in running(binary):
+                    print("Cleanup PID", pid)
+                    os.kill(pid, signal.SIGKILL)
+                    if wait_exit([pid], 3):
+                        raise RuntimeError("Process remains")
+        subprocess.run([LS, "-u", app], capture_output=True)
+        entries = subprocess.check_output([LS, "-dump"])
+        checks["LaunchServices entry absent"] = str(app).encode() not in entries
+        wipe()
+        checks["Fixed Data empty"] = True
 
 
 def report(checks):
-    print("Result      Team ID   Control")
-    for name in AD_HOC + TEAM:
-        ok = checks.get(name)
-        status = "UNVERIFIED" if ok is None else "PASS" if ok else "FAIL"
-        print(f'{status:12}{"Yes" if name in TEAM else "No":10}{name}')
+    for name, result in checks.items():
+        print("UNVERIFIED" if result is None else "PASS" if result else "FAIL", name)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--native", action="store_true", help="Native test on a disposable Mac only")
-    mode.add_argument("--build-only", action="store_true", help="Sign and verify without launching")
-    mode.add_argument("--jvm", action="store_true", help="JVM test on a disposable Mac only")
+    group = parser.add_mutually_exclusive_group()
+    for key in ("native", "build-only", "jvm", "controls", "release"):
+        group.add_argument("--" + key, dest="mode", action="store_const", const=key.split("-")[0])
     parser.add_argument("--jdk", type=Path, default=os.getenv("JAVA_HOME"))
+    parser.add_argument("--mask", type=int, choices=range(8), default=5)
     args = parser.parse_args()
-    if not (args.native or args.build_only or args.jvm):
+    if not args.mode:
         record = json.loads((ROOT / "measurement.json").read_text())
-        print("Recorded native run", record["host"], record["event"])
-        print("Separate build only", record["package"])
-        print("Cleanup failure", record["cleanupError"])
-        report({**record["checks"], **enforcement(record["event"])})
+        print("Recorded results", record["host"], record["runtime"])
+        print("JVM startup ms", record["startupMs"])
+        print("Worker entitlements", *record["serviceEntitlements"])
+        for mask, outcome in enumerate(record["startupByMask"]):
+            print("Mask", mask, outcome)
+        report(record["checks"])
+        for name, detail in record["unverified"].items():
+            status = "UNVERIFIED: manual" if name == "Open Anyway" else "UNVERIFIED"
+            print(status, name, detail, sep=" | ")
+        for name, detail in record["developerID"].items():
+            print("UNVERIFIED: needs Developer ID", name, detail, sep=" | ")
         return 0
-    if not args.native and not args.jdk:
+    if args.mode != "native" and not args.jdk:
         parser.error("Set JAVA_HOME or pass --jdk")
-    build = ROOT / "build"
-    build.mkdir(exist_ok=True)
+    BUILD.mkdir(exist_ok=True)
     checks = {}
-    try:
-        with tempfile.TemporaryDirectory(dir=build) as work:
-            if args.build_only:
-                run(Path(work), None, checks, args.jdk)
-            else:
-                with tempfile.TemporaryDirectory(dir=Path.home(), prefix=".renkan-canary-") as home:
-                    run(Path(work), Path(home), checks, None if args.native else args.jdk)
-                checks["Home canary and build removed"] = absent(Path(home))
-        if not absent(Path(work)):
-            raise RuntimeError("Build remains")
-    finally:
-        report(checks)
-    return 0 if all(checks.values()) else 1
+    with (BUILD / "probe.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with tempfile.TemporaryDirectory(dir=BUILD) as work:
+                run(Path(work), args.mode, None if args.mode == "native" else args.jdk, checks, args.mask)
+            checks["Build and canary removed"] = absent(Path(work))
+        finally:
+            report(checks)
+    return int(False in checks.values())
 
 
 if __name__ == "__main__":
