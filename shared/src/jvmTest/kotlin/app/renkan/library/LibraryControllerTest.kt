@@ -89,8 +89,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.take
-import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -394,12 +393,48 @@ class LibraryControllerTest {
         try {
             picker.choose(series())
             val chapter = controller.run { addFolder() }.chapters.first().id
-            val focused = scope.async(start = CoroutineStart.UNDISPATCHED) { controller.focusRequests.take(2).toList() }
+            val focused = MutableStateFlow<List<ReaderHandle>>(emptyList())
+            val collecting = scope.launch(start = CoroutineStart.UNDISPATCHED) { controller.focusRequests.collect { request -> focused.update { it + request } } }
             controller.openChapter(chapter)
-            val handle = controller.readers.first { it.isNotEmpty() }.single()
+            val handle = withTimeout(10_000) { focused.first { it.isNotEmpty() } }.single()
             controller.openChapter(chapter)
-            assertEquals(listOf(handle, handle), withTimeout(10_000) { focused.await() })
+            assertEquals(listOf(handle, handle), withTimeout(10_000) { focused.first { it.size == 2 } })
             assertEquals(listOf(handle), controller.readers.value)
+            collecting.cancel()
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun aFocusRequestNotYetTakenGivesWayToTheNewestOne() = library {
+        val controller = withReaders()
+        try {
+            archive("Series/Ch. 3.cbz", "3-1", "3-2")
+            picker.choose(series())
+            val (one, two, three) = controller.run { addFolder() }.chapters.map { it.id }
+            val paused = CompletableDeferred<Unit>()
+            val taken = MutableStateFlow<List<ReaderHandle>>(emptyList())
+            val collecting = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                controller.focusRequests.collect { request ->
+                    taken.update { it + request }
+                    paused.await()
+                }
+            }
+            val seen = MutableStateFlow(0)
+            val watching = scope.launch(start = CoroutineStart.UNDISPATCHED) { controller.focusRequests.collect { seen.update { it + 1 } } }
+            controller.openChapter(one)
+            val first = withTimeout(10_000) { taken.first { it.isNotEmpty() } }.single()
+            controller.openChapter(two)
+            withTimeout(10_000) { seen.first { it == 2 } }
+            controller.openChapter(three)
+            withTimeout(10_000) { seen.first { it == 3 } }
+            val newest = controller.readers.value.last()
+            watching.cancel()
+            paused.complete(Unit)
+            assertEquals(listOf(first, newest), withTimeout(10_000) { taken.first { it.size == 2 } })
+            assertEquals(three, newest.reader.value?.chapterId)
+            collecting.cancel()
         } finally {
             controller.close()
         }
