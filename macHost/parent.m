@@ -46,6 +46,23 @@ int main(int argc, const char **argv) {
                @"parent": @(sandbox_check(getpid(), NULL, 0)), @"read": @(match),
                @"error": @(xpc_dictionary_get_int64(reply, "error"))});
         close(fd);
+#ifdef WITH_JVM
+        int64_t error = xpc_dictionary_get_int64(reply, "error");
+        if (match && sandbox_check(getpid(), NULL, 0) == 0 && sandbox_check(pid, NULL, 0) == 1 &&
+            (flags & 0x10000) && (error == EPERM || error == EACCES)) {
+            const char *challenge = xpc_dictionary_get_string(reply, "challenge");
+            if (!challenge) return 2;
+            xpc_object_t start = xpc_dictionary_create_empty();
+            xpc_dictionary_set_bool(start, "start", true);
+            xpc_dictionary_set_string(start, "challenge", challenge);
+            xpc_object_t java = sendRequest(peer, start);
+            if (pid != xpc_connection_get_pid(peer) || xpc_dictionary_get_bool(java, "refused")) return 2;
+            emit(@{@"startupNs": @(xpc_dictionary_get_uint64(java, "startupNs")),
+                   @"message": @(xpc_dictionary_get_string(java, "message") ?: ""),
+                   @"loadError": @(xpc_dictionary_get_string(java, "loadError") ?: ""),
+                   @"status": @(xpc_dictionary_get_int64(java, "status"))});
+        }
+#endif
         xpc_connection_cancel(peer);
     }
     return 0;

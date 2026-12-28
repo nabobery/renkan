@@ -30,7 +30,7 @@ def enforcement(event):
     }
 
 
-def bundle(path, name, identifier, parent):
+def bundle(path, name, identifier, parent, jdk):
     contents = path / "Contents"
     binary = contents / "MacOS" / name
     binary.parent.mkdir(parents=True)
@@ -39,9 +39,12 @@ def bundle(path, name, identifier, parent):
     if name == "service":
         info["XPCService"] = dict(ServiceType="Application", RunLoopType="dispatch_main")
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    extra = ["-DWITH_JVM"] if jdk else []
+    if jdk and name == "service":
+        extra += ["-I", jdk / "include", "-I", jdk / "include/darwin", ROOT / "jvm.m"]
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", "-framework", "Foundation", "-mmacosx-version-min=14",
-                    f'-DPARENT_ID="{parent}"', ROOT / f"{name}.m", "-o", binary], check=True)
+                    f'-DPARENT_ID="{parent}"', *extra, ROOT / f"{name}.m", "-o", binary], check=True)
     return binary
 
 
@@ -55,11 +58,42 @@ def sign(path, entitlements, work):
     if (plistlib.loads(actual) if actual else {}) != entitlements:
         raise RuntimeError("Unexpected signed entitlements")
     detail = subprocess.check_output(["codesign", "-dvvv", path], stderr=subprocess.STDOUT, text=True)
-    if "runtime" not in detail or "Signature=adhoc" not in detail:
+    if not re.search(r"flags=0x[0-9a-f]+\(.*runtime.*\)", detail) or "Signature=adhoc" not in detail:
         raise RuntimeError("Expected hardened ad-hoc signature")
     digest = re.search(r"^CDHash=([a-f0-9]+)$", detail, re.M)[1]
-    print(path.name, digest, entitlements, flush=True)
+    print(path.relative_to(work) if path.is_file() else path.name, digest, entitlements, flush=True)
     return digest
+
+
+def package_runtime(work, service, jdk):
+    resources = service / "Contents/Resources"
+    resources.mkdir()
+    runtime = resources / "runtime"
+    version = subprocess.check_output([jdk / "bin/jlink", "--version"], text=True).strip()
+    if not version.startswith("21."):
+        raise ValueError("Expected a JDK 21 home")
+    print("jlink", version)
+    subprocess.run([jdk / "bin/jlink", "--add-modules", "java.base", "--strip-debug",
+                    "--no-header-files", "--no-man-pages", "--strip-native-commands",
+                    "--output", runtime], check=True)
+    subprocess.run([jdk / "bin/javac", "-d", resources, ROOT / "Probe.java"], check=True)
+    if 'MODULES="java.base"' not in (runtime / "release").read_text().splitlines():
+        raise RuntimeError("Unexpected runtime modules")
+    files = []
+    for path in runtime.rglob("*"):
+        if path.is_symlink():
+            path.resolve(strict=True).relative_to(runtime)
+        elif path.is_file():
+            files.append(path)
+    kinds = subprocess.check_output(["file", "-b", *files], text=True).splitlines()
+    if len(kinds) != len(files):
+        raise RuntimeError("Incomplete Mach-O inventory")
+    binaries = [file for file, kind in zip(files, kinds) if "Mach-O" in kind]
+    if runtime / "lib/server/libjvm.dylib" not in binaries:
+        raise RuntimeError("Missing JVM library")
+    for binary in sorted(binaries):
+        sign(binary, {}, work)
+    print("Signed runtime binaries", len(binaries))
 
 
 def absent(path):
@@ -71,7 +105,7 @@ def absent(path):
 
 
 def running(binary):
-    output = subprocess.check_output(["ps", "-axo", "pid=,comm="], text=True)
+    output = subprocess.check_output(["ps", "-ww", "-axo", "pid=,comm="], text=True)
     for line in output.splitlines():
         fields = line.split(None, 1)
         if len(fields) == 2 and fields[1] == str(binary):
@@ -95,9 +129,9 @@ def cleanup(app, binaries, paths, identifier, checks):
         print("lsregister -u returned", result.returncode, "checking registration directly")
     registered = identifier.encode() in subprocess.check_output([LS, "-dump"])
     checks["LaunchServices entry absent"] = not registered
-    checks["Normal service exit"] = not forced
     if any(list(running(binary)) for binary in binaries):
         raise RuntimeError("Probe process remains")
+    checks["Service PID gone after disconnect"] = not forced
     checks["Container removed"] = False
     for path in paths:
         if not absent(path):
@@ -110,17 +144,27 @@ def cleanup(app, binaries, paths, identifier, checks):
     checks["Container removed"] = True
 
 
-def run(work, home, checks):
+def run(work, home, checks, jdk):
     identifier = "app.renkan.test.machost.r" + uuid.uuid4().hex
     print("Run", identifier, flush=True)
     worker = identifier + ".worker"
     app = work / "Probe.app"
     service = app / "Contents/XPCServices" / (worker + ".xpc")
-    parent = bundle(app, "parent", identifier, identifier)
-    child = bundle(service, "service", worker, identifier)
+    parent = bundle(app, "parent", identifier, identifier, jdk)
+    child = bundle(service, "service", worker, identifier, jdk)
+    if jdk:
+        package_runtime(work, service, jdk)
+        checks["Packaged java.base signatures"] = True
     digest = sign(service, {SANDBOX: True}, work)
     sign(app, {}, work)
+    subprocess.run(["codesign", "--verify", "--strict", "--deep", app], check=True)
     checks["Native signatures and entitlement inventory"] = True
+    size = sum(p.stat().st_size for p in work.rglob("*") if p.is_file())
+    print("Build bytes", size)
+    if size > 150_000_000:
+        raise RuntimeError("Build exceeds size budget")
+    if home is None:
+        return
     canary = home / "library.db"
     value = uuid.uuid4().hex
     canary.write_text(value)
@@ -131,10 +175,17 @@ def run(work, home, checks):
     try:
         requirement = f'identifier "{worker}" and cdhash H"{digest}"'
         result = subprocess.check_output([parent, requirement, canary, value], timeout=25, text=True)
-        event = json.loads(result)
+        event, *java = map(json.loads, result.splitlines())
         print(event)
         checks["Nested service identifier and CDHash"] = True
         checks.update(enforcement(event))
+        if jdk and all(checks.values()):
+            if len(java) != 1:
+                raise RuntimeError("Expected one JVM result")
+            print(java[0])
+            checks["Sandboxed JVM startup"] = java[0]["startupNs"] > 0
+            if checks["Sandboxed JVM startup"]:
+                checks["Java runtime read and reply"] = java[0]["message"] == "read java.base"
     finally:
         cleanup(app, (parent, child), paths, identifier, checks)
 
@@ -152,7 +203,7 @@ AD_HOC = [
     "Prior scratch inaccessible after forced exit", "Prior preferences inaccessible after forced exit",
     "Prior container data inaccessible after forced exit", "Non-returning call terminated",
     "Descendants terminated", "Service and descendants gone after parent death",
-    "Normal service exit", "LaunchServices entry absent", "Home canary and build removed",
+    "Service PID gone after disconnect", "LaunchServices entry absent", "Home canary and build removed",
     "Container removed",
 ]
 TEAM = [
@@ -172,21 +223,34 @@ def report(checks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--native", action="store_true", help="Run on a disposable Mac only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_true", help="Native test on a disposable Mac only")
+    mode.add_argument("--build-only", action="store_true", help="Sign and verify without launching")
+    mode.add_argument("--jvm", action="store_true", help="JVM test on a disposable Mac only")
+    parser.add_argument("--jdk", type=Path, default=os.getenv("JAVA_HOME"))
     args = parser.parse_args()
-    if not args.native:
+    if not (args.native or args.build_only or args.jvm):
         record = json.loads((ROOT / "measurement.json").read_text())
-        print("Recorded native run only", record["host"], record["event"])
+        print("Recorded native run", record["host"], record["event"])
+        print("Separate build only", record["package"])
+        print("Cleanup failure", record["cleanupError"])
         report({**record["checks"], **enforcement(record["event"])})
         return 0
+    if not args.native and not args.jdk:
+        parser.error("Set JAVA_HOME or pass --jdk")
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
     checks = {}
     try:
-        with tempfile.TemporaryDirectory(dir=build) as work, \
-                tempfile.TemporaryDirectory(dir=Path.home(), prefix=".renkan-canary-") as home:
-            run(Path(work), Path(home), checks)
-        checks["Home canary and build removed"] = absent(Path(home)) and absent(Path(work))
+        with tempfile.TemporaryDirectory(dir=build) as work:
+            if args.build_only:
+                run(Path(work), None, checks, args.jdk)
+            else:
+                with tempfile.TemporaryDirectory(dir=Path.home(), prefix=".renkan-canary-") as home:
+                    run(Path(work), Path(home), checks, None if args.native else args.jdk)
+                checks["Home canary and build removed"] = absent(Path(home))
+        if not absent(Path(work)):
+            raise RuntimeError("Build remains")
     finally:
         report(checks)
     return 0 if all(checks.values()) else 1
