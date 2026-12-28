@@ -364,6 +364,11 @@ internal fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean
 internal fun QuestionDialog(question: LibraryQuestion) {
     AlertDialog(
         onDismissRequest = { question.answer(false) },
+        modifier = Modifier.onPreviewKeyEvent {
+            if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            question.answer(false)
+            true
+        },
         title = { Text(question.title) },
         text = { Text(question.message) },
         confirmButton = { TextButton(onClick = { question.answer(true) }) { Text(question.confirmLabel) } },

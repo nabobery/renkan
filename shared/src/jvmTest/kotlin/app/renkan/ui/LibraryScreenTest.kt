@@ -2261,6 +2261,40 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun escapeAnswersNoToTheQuestionWithoutLeavingTheOpenEdition() {
+        val answers = mutableListOf<Boolean>()
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Standard").performClick()
+            onNodeWithText("Ch. 43").assertIsDisplayed()
+            library.state.value = library.state.value.copy(
+                activity = LibraryActivity.Relinking,
+                question = LibraryQuestion("Use these pages?", "They don't match.", "Use new pages", "Keep current") { answers += it },
+            )
+            onNodeWithText("Keep current").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Escape) }
+            runOnIdle { assertEquals(listOf(false), answers) }
+            library.state.value = library.state.value.copy(activity = null, question = null)
+            onNodeWithText("Use these pages?").assertDoesNotExist()
+            onNodeWithText("Ch. 43").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun escapeAnswersNoToTheQuestionOverTheLibrary() {
+        val answers = mutableListOf<Boolean>()
+        val question = LibraryQuestion("Use these pages?", "They don't match.", "Use new pages", "Cancel") { answers += it }
+        val library = FakeLibrary(
+            LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Relinking, question = question),
+        )
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Use new pages").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Escape) }
+        }
+        assertEquals(listOf(false), answers)
+    }
+
+    @Test
     fun chapterOpenFromTheLibraryOffersItsRelinkAndRescanAndAsksTheLibrarysQuestionAboveIt() {
         val answers = mutableListOf<Boolean>()
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))

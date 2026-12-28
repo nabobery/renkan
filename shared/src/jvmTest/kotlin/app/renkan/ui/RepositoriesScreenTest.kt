@@ -3,6 +3,9 @@ package app.renkan.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
@@ -67,6 +70,8 @@ import app.renkan.library.storage.RepositoryFailure
 import app.renkan.library.storage.RepositoryId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.time.Duration
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -240,8 +245,48 @@ class RepositoriesScreenTest {
             openRepositories()
             assertShown("From https://one.example")
             assertShown("Last good list: 3 hours ago · 4 extensions, 5 sources")
-            assertShown("Last refresh failed: 5 minutes ago. Renkan couldn't reach the server, or the connection broke off. The last list is still available.")
+            assertShown("Last refresh failed. Renkan couldn't reach the server, or the connection broke off. The last list is still available.")
+            assertShown("Failed: 5 minutes ago")
         }
+    }
+
+    @Test
+    fun aStandingFailureIsAnnouncedOnceWhileItsTimeKeepsTicking() = runComposeUiTest {
+        val start = Instant.parse("2026-03-09T07:30:00Z")
+        val clock = object : Clock {
+            var time = start
+            override fun now() = time
+        }
+        val unreachable = "Last refresh failed. Renkan couldn't reach the server, or the connection broke off. The last list is still available."
+        var repository by mutableStateOf(one.copy(refreshedAt = start - 3.hours, failure = RepositoryFailure(RefreshProblem.Unreachable, start - 5.minutes)))
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(repository)))
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { Duration.ZERO }) {
+                RepositoryCard(repository, repositories, onOpen = null, clock = clock)
+            }
+        }
+        fun announcement() = onNode(polite).fetchSemanticsNode().let { it.id to it.config[SemanticsProperties.Text].joinToString() }
+        val first = announcement()
+        assertEquals(unreachable, first.second)
+        onNodeWithText("Failed: 5 minutes ago").assertIsDisplayed()
+
+        repeat(3) {
+            clock.time += 1.minutes
+            mainClock.advanceTimeBy(60_000)
+        }
+        onNodeWithText("Failed: 8 minutes ago").assertIsDisplayed()
+        assertEquals(first, announcement())
+        onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(1)
+
+        repository = repository.copy(failure = RepositoryFailure(RefreshProblem.Unreachable, clock.time))
+        onNodeWithText("Failed: Just now").assertIsDisplayed()
+        val repeated = announcement()
+        assertNotEquals(first.first, repeated.first)
+        assertEquals(unreachable, repeated.second)
+
+        repository = repository.copy(failure = RepositoryFailure(RefreshProblem.TimedOut, clock.time))
+        assertEquals("Last refresh failed. The server took too long to answer. The last list is still available.", announcement().second)
+        onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(1)
     }
 
     @Test
@@ -256,7 +301,7 @@ class RepositoriesScreenTest {
         }
         openRepositories()
         assertShown("Last good list: Future date · 2999-02-02 ·")
-        assertShown("Last refresh failed: Future date · 2999-02-02.")
+        assertShown("Failed: Future date · 2999-02-02")
     }
 
     @Test
@@ -723,7 +768,8 @@ class RepositoriesScreenTest {
         val off = one.copy(enabled = false, failure = failure)
         ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(off)))) {
             openRepositories()
-            onNode(polite and hasText("Last refresh failed: 5 minutes ago. It needed your approval.")).assertIsDisplayed()
+            onNode(polite and hasText("Last refresh failed. It needed your approval.")).assertIsDisplayed()
+            assertShown("Failed: 5 minutes ago")
             assertAbsent("Refresh to see the question again")
             assertAbsent("The last list is still available")
         }
