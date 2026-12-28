@@ -21,11 +21,14 @@ import androidx.compose.runtime.setValue
 import app.renkan.activation.Extensions
 import app.renkan.backup.BackupExports
 import app.renkan.backup.BackupPreviews
+import app.renkan.backup.BackupState
 import app.renkan.backup.BackupWindows
+import app.renkan.backup.PreviewStep
 import app.renkan.backup.PreviewWork
 import app.renkan.backup.RestoreWindow
 import app.renkan.backup.ScheduledBackups
 import app.renkan.catalog.SourceRepositories
+import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryFilter
 import app.renkan.library.LibraryPublication
 import app.renkan.library.LibraryPublications
@@ -34,6 +37,7 @@ import app.renkan.library.Agreement
 import app.renkan.library.LocalLibrary
 import app.renkan.library.NotificationStatus
 import app.renkan.library.SettingsController
+import app.renkan.library.SetupState
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
@@ -112,6 +116,8 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  *
  * Supplying [settings] adds Settings under More for this device's download and refresh preferences.
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
+ * A launcher that provides [LocalSetupNotifications] shows the first-run welcome before the library, unless a share, an
+ * open chapter, a restore or a picker comes first, as ADR 0037 describes.
  */
 @Composable
 fun RenkanApp(
@@ -279,111 +285,125 @@ fun RenkanApp(
         }
         val closeReader: () -> Unit = { if (current()) library?.closeChapter() }
         backHandler(reader != null, closeReader)
-        if (library != null && reader != null) {
-            val state = library.state.collectAsState().value
-            selection?.let { selected ->
-                if (selected.resolve(state, visibility) == null && !state.updatingPrivacy) SideEffect { selection = null }
-            }
-            // A chapter opened in place of another starts afresh: its view size, input and keyboard focus belong to it.
-            key(reader) {
-                ReaderScreen(
-                    reader,
-                    onBack = closeReader,
-                    library = ReaderLibraryActions(
-                        activity = state.activity,
-                        enabled = state.canStartAction,
-                        onRescan = library::rescan,
-                        onRelink = { library.relink(reader.chapterId) },
-                        onCancel = library::cancel,
-                        onPreviousChapter = state.adjacentChapter(reader.chapterId, forward = false)?.let { { library.openAdjacentChapter(reader.chapterId, forward = false) } },
-                        onNextChapter = state.adjacentChapter(reader.chapterId, forward = true)?.let { { library.openAdjacentChapter(reader.chapterId, forward = true) } },
-                        questionOpen = state.question != null,
-                        onUseNewPages = { library.useNewPages(reader.chapterId) },
-                        onDownloadAgain = { library.downloadAgain(reader.chapterId) },
-                        downloadingAgain = state.downloadAgain?.takeIf { it.chapterId == reader.chapterId }?.pending == true,
-                        downloadAgainOutcome = state.downloadAgain?.takeIf { it.chapterId == reader.chapterId }?.outcome,
-                    ),
-                )
-            }
-            state.question?.let { QuestionDialog(it) }
-        } else if (storage != null && shown == HomeRoute.Storage) {
-            backHandler(true, back)
-            key(storage) { DownloadStorageScreen(storage, onBack = back) }
-        } else if (paired != null && showingBackup) {
-            key(paired, library, visit) {
-                backHandler(true, leaveBackup)
-                BackupScreen(
-                    paired, leaveBackup,
-                    isLeaving = { leavingBackup || endingBackup != null },
-                    library = if (window == null) null else library,
-                    visit = visit,
-                    backLabel = if (shown == HomeRoute.Backup || shown == HomeRoute.More) "Back to More" else "Back to library",
-                )
-            }
-        } else if (settings != null && shown == HomeRoute.Settings) {
-            backHandler(true, back)
-            key(settings) { SettingsScreen(settings, onBack = back) }
-        } else if (exports != null && (shown == HomeRoute.Export || shown == HomeRoute.LibraryExport)) {
-            backHandler(true, back)
-            key(exports) { BackupExportScreen(exports, onBack = back) }
-        } else if (schedule != null && (shown == HomeRoute.Backups || shown == HomeRoute.LibraryBackups)) {
-            backHandler(true, back)
-            key(schedule) {
-                val fromLibrary = shown == HomeRoute.LibraryBackups
-                ScheduledBackupsScreen(
-                    schedule, onBack = back,
-                    backLabel = if (fromLibrary) "Back to library" else "Back to More",
-                    onExport = exports?.let { { navigate(if (fromLibrary) HomeRoute.LibraryExport else HomeRoute.Export) } },
-                )
-            }
-        } else if (downloads != null && shown.isQueue) {
-            backHandler(true, back)
-            key(downloads) {
-                DownloadQueueScreen(
-                    downloads, onBack = back,
-                    notificationStatus = notificationStatus?.collectAsState()?.value ?: NotificationStatus.NotApplicable,
-                    onOpenNotificationSettings = onOpenNotificationSettings,
-                )
-            }
-        } else if (repositories != null && shown == HomeRoute.Repositories) {
-            saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = back, backHandler) }
-        } else if (sources != null && shown.inSources) {
-            saved.SaveableStateProvider("sources") {
-                Sources(
-                    sources, shown, prefilled, { prefilled = null },
-                    isCurrent = current, navigate = navigate, onBack = back, backHandler = backHandler,
-                )
-            }
-        } else {
-            backHandler(shown != HomeRoute.Library, back)
-            HomeScreen(shown, history = library != null, browse, more, navigate) {
-                saved.SaveableStateProvider("library") {
-                    CompositionLocalProvider(LocalRestoreDisplay provides display) {
-                        key(library, paired, lifetime) {
-                            LibraryScreen(
-                                library,
-                                grid = libraryGrid,
-                                selection = selection,
-                                onSelection = { selection = it },
-                                downloads = downloads,
-                                onDownloads = { navigate(HomeRoute.LibraryDownloads) },
-                                historyOnly = shown == HomeRoute.History,
-                                backHandler = backHandler,
-                                onLinkToSource = if (sources == null) null else ({ editionId, hiddenCategory ->
-                                    val listingVersion = published?.rows?.listingVersion ?: 0L
-                                    if (current() && listingVersion > 0) {
-                                        val started = PendingSourceLink(editionId, hiddenCategory, listingVersion, Agreement())
-                                        linkStarted = started
-                                        navigate(HomeRoute.LibrarySources)
-                                        sources.linkToSource(started)
-                                    }
-                                }),
-                                onRefresh = sources?.let { it::refresh },
-                                onCheckBackup = paired?.let { { navigate(HomeRoute.LibraryBackup) } },
-                                onScheduledBackups = schedule?.let { { navigate(HomeRoute.LibraryBackups) } },
-                                backupNotice = schedule?.state?.collectAsState()?.value?.notice,
-                                sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
-                            )
+        val setup = LocalSetupNotifications.current?.setup
+        val setupOpen = setup != null && key(setup) { setup.state.collectAsState().value } != SetupState.Bypassed
+        // Setting setup aside lasts for the launch, so these are only followed until then.
+        val libraryWork = if (setupOpen) key(library) { library?.state?.collectAsState()?.value } else null
+        val backupWork = if (setupOpen) key(paired) { paired?.state?.collectAsState()?.value } else null
+        SetupGate(
+            setup,
+            shared = shared.takeIf { sources != null },
+            readerOpen = reader != null,
+            restoring = showingBackup || leavingBackup || libraryWork?.updatingRestore == true || libraryWork?.savingImport == true,
+            picking = libraryWork?.activity in PICKER_ACTIVITIES || (backupWork as? BackupState.Working)?.step == PreviewStep.Choosing,
+            backHandler = backHandler,
+        ) {
+            if (library != null && reader != null) {
+                val state = library.state.collectAsState().value
+                selection?.let { selected ->
+                    if (selected.resolve(state, visibility) == null && !state.updatingPrivacy) SideEffect { selection = null }
+                }
+                // A chapter opened in place of another starts afresh: its view size, input and keyboard focus belong to it.
+                key(reader) {
+                    ReaderScreen(
+                        reader,
+                        onBack = closeReader,
+                        library = ReaderLibraryActions(
+                            activity = state.activity,
+                            enabled = state.canStartAction,
+                            onRescan = library::rescan,
+                            onRelink = { library.relink(reader.chapterId) },
+                            onCancel = library::cancel,
+                            onPreviousChapter = state.adjacentChapter(reader.chapterId, forward = false)?.let { { library.openAdjacentChapter(reader.chapterId, forward = false) } },
+                            onNextChapter = state.adjacentChapter(reader.chapterId, forward = true)?.let { { library.openAdjacentChapter(reader.chapterId, forward = true) } },
+                            questionOpen = state.question != null,
+                            onUseNewPages = { library.useNewPages(reader.chapterId) },
+                            onDownloadAgain = { library.downloadAgain(reader.chapterId) },
+                            downloadingAgain = state.downloadAgain?.takeIf { it.chapterId == reader.chapterId }?.pending == true,
+                            downloadAgainOutcome = state.downloadAgain?.takeIf { it.chapterId == reader.chapterId }?.outcome,
+                        ),
+                    )
+                }
+                state.question?.let { QuestionDialog(it) }
+            } else if (storage != null && shown == HomeRoute.Storage) {
+                backHandler(true, back)
+                key(storage) { DownloadStorageScreen(storage, onBack = back) }
+            } else if (paired != null && showingBackup) {
+                key(paired, library, visit) {
+                    backHandler(true, leaveBackup)
+                    BackupScreen(
+                        paired, leaveBackup,
+                        isLeaving = { leavingBackup || endingBackup != null },
+                        library = if (window == null) null else library,
+                        visit = visit,
+                        backLabel = if (shown == HomeRoute.Backup || shown == HomeRoute.More) "Back to More" else "Back to library",
+                    )
+                }
+            } else if (settings != null && shown == HomeRoute.Settings) {
+                backHandler(true, back)
+                key(settings) { SettingsScreen(settings, onBack = back) }
+            } else if (exports != null && (shown == HomeRoute.Export || shown == HomeRoute.LibraryExport)) {
+                backHandler(true, back)
+                key(exports) { BackupExportScreen(exports, onBack = back) }
+            } else if (schedule != null && (shown == HomeRoute.Backups || shown == HomeRoute.LibraryBackups)) {
+                backHandler(true, back)
+                key(schedule) {
+                    val fromLibrary = shown == HomeRoute.LibraryBackups
+                    ScheduledBackupsScreen(
+                        schedule, onBack = back,
+                        backLabel = if (fromLibrary) "Back to library" else "Back to More",
+                        onExport = exports?.let { { navigate(if (fromLibrary) HomeRoute.LibraryExport else HomeRoute.Export) } },
+                    )
+                }
+            } else if (downloads != null && shown.isQueue) {
+                backHandler(true, back)
+                key(downloads) {
+                    DownloadQueueScreen(
+                        downloads, onBack = back,
+                        notificationStatus = notificationStatus?.collectAsState()?.value ?: NotificationStatus.NotApplicable,
+                        onOpenNotificationSettings = onOpenNotificationSettings,
+                    )
+                }
+            } else if (repositories != null && shown == HomeRoute.Repositories) {
+                saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = back, backHandler) }
+            } else if (sources != null && shown.inSources) {
+                saved.SaveableStateProvider("sources") {
+                    Sources(
+                        sources, shown, prefilled, { prefilled = null },
+                        isCurrent = current, navigate = navigate, onBack = back, backHandler = backHandler,
+                    )
+                }
+            } else {
+                backHandler(shown != HomeRoute.Library, back)
+                HomeScreen(shown, history = library != null, browse, more, navigate) {
+                    saved.SaveableStateProvider("library") {
+                        CompositionLocalProvider(LocalRestoreDisplay provides display) {
+                            key(library, paired, lifetime) {
+                                LibraryScreen(
+                                    library,
+                                    grid = libraryGrid,
+                                    selection = selection,
+                                    onSelection = { selection = it },
+                                    downloads = downloads,
+                                    onDownloads = { navigate(HomeRoute.LibraryDownloads) },
+                                    historyOnly = shown == HomeRoute.History,
+                                    backHandler = backHandler,
+                                    onLinkToSource = if (sources == null) null else ({ editionId, hiddenCategory ->
+                                        val listingVersion = published?.rows?.listingVersion ?: 0L
+                                        if (current() && listingVersion > 0) {
+                                            val started = PendingSourceLink(editionId, hiddenCategory, listingVersion, Agreement())
+                                            linkStarted = started
+                                            navigate(HomeRoute.LibrarySources)
+                                            sources.linkToSource(started)
+                                        }
+                                    }),
+                                    onRefresh = sources?.let { it::refresh },
+                                    onCheckBackup = paired?.let { { navigate(HomeRoute.LibraryBackup) } },
+                                    onScheduledBackups = schedule?.let { { navigate(HomeRoute.LibraryBackups) } },
+                                    backupNotice = schedule?.state?.collectAsState()?.value?.notice,
+                                    sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
+                                )
+                            }
                         }
                     }
                 }
@@ -391,6 +411,8 @@ fun RenkanApp(
         }
     }
 }
+
+private val PICKER_ACTIVITIES = setOf(LibraryActivity.Adding, LibraryActivity.Relinking, LibraryActivity.Linking)
 
 /** The sources, a search of all of them, what the one being browsed lists, or the chapters of a title chosen there. */
 @Composable
