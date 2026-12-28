@@ -27,6 +27,7 @@ import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineStore
+import app.renkan.library.quitDesktopLibrary
 import app.renkan.library.runDesktopLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -37,6 +38,7 @@ import app.renkan.ui.RenkanLogo
 import java.awt.Desktop
 import java.awt.Dimension
 import java.awt.EventQueue
+import java.awt.GraphicsEnvironment
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.nio.file.Path
@@ -55,6 +57,10 @@ fun main() {
 }
 
 private fun showStartupMessage(message: String) {
+    if (GraphicsEnvironment.isHeadless()) {
+        System.err.println(message)
+        return
+    }
     EventQueue.invokeAndWait {
         JOptionPane.showMessageDialog(null, message, "Renkan", JOptionPane.PLAIN_MESSAGE)
     }
@@ -107,17 +113,16 @@ private fun openLibrary(data: Path) {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
-                    settings.close()
-                    downloads.close()
-                    schedule.close()
-                    exports.close()
-                    backups.end()
-                    library.closeInBackground().join()
-                    try {
-                        offlineStore.close()
-                    } finally {
-                        exitApplication()
-                    }
+                    quitDesktopLibrary(
+                        settings::close,
+                        downloads::close,
+                        schedule::close,
+                        exports::close,
+                        backups::end,
+                        library::close,
+                        offlineStore::close,
+                        exit = { exitApplication() },
+                    )
                 }
             }
         }

@@ -4,8 +4,10 @@ import app.renkan.library.offline.OfflineStore
 import app.renkan.library.storage.withLibrary
 import java.io.Closeable
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.CompletableFuture
@@ -15,6 +17,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -59,19 +62,69 @@ class DesktopLibraryOwnershipTest {
     @Test
     fun refusingAliasesInThisProcessKeepsTheLockAgainstAnotherProcess() {
         Files.createDirectory(data)
+        assumeSymlinks(data)
         val link = Files.createSymbolicLink(directory.resolve("alias"), data)
         runDesktopLibrary(link, { fail(it) }) { real ->
             assertEquals(data.toRealPath(), real)
             assertRefused(data, BUSY)
             assertRefused(data.resolve("../data"), BUSY)
-            Launch(data).use {
-                assertEquals("ready", it.read())
-                it.proceed()
-                assertEquals(BUSY, it.read())
-                it.awaitExit()
-            }
+            assertBusyInAnotherProcess()
         }
         assertCanOpen()
+    }
+
+    @Test
+    fun refusingAHardLinkToTheLockKeepsOtherProcessesOut() {
+        val other = Files.createDirectory(directory.resolve("other"))
+        runDesktopLibrary(data, { fail(it) }) {
+            Files.createLink(other.resolve("library.lock"), lock)
+            assertRefused(other, BUSY)
+            assertBusyInAnotherProcess()
+        }
+    }
+
+    private fun assertBusyInAnotherProcess() {
+        Launch(data).use {
+            assertEquals("ready", it.read())
+            it.proceed()
+            assertEquals(BUSY, it.read())
+            it.awaitExit()
+        }
+    }
+
+    @Test
+    fun anotherChannelInThisProcessIsBusyUntilItCloses() {
+        Files.createDirectory(data)
+        Files.createFile(lock)
+        FileChannel.open(lock, WRITE).use { channel ->
+            channel.lock().use { assertRefused(data, BUSY) }
+        }
+        assertCanOpen()
+    }
+
+    @Test
+    fun aLockFileLinkCannotCreateItsTargetOutsideTheLibrary() {
+        Files.createDirectory(data)
+        val outside = directory.resolve("outside")
+        assumeSymlinks(outside)
+        Files.createSymbolicLink(lock, outside)
+        assertRefused(data, UNAVAILABLE)
+        assertFalse(Files.exists(outside))
+        assertTrue(Files.isSymbolicLink(lock))
+    }
+
+    private fun assumeSymlinks(target: Path) {
+        val trial = directory.resolve("trial")
+        val supported = try {
+            Files.createSymbolicLink(trial, target)
+            true
+        } catch (_: IOException) {
+            false
+        } catch (_: UnsupportedOperationException) {
+            false
+        }
+        assumeTrue("This system must allow symbolic links.", supported)
+        Files.delete(trial)
     }
 
     @Test
