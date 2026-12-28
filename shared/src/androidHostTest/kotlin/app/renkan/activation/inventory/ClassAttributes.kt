@@ -126,6 +126,11 @@ internal class AnnotationReader(
         accept(input.available() == 0, "Trailing annotation bytes")
     }
 
+    fun readDefault() {
+        element(0)
+        accept(input.available() == 0, "Trailing annotation bytes")
+    }
+
     private fun count(): Int {
         val n = input.readUnsignedShort()
         remaining -= n

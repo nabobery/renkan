@@ -14,6 +14,11 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+private class LocalTarget(val value: Int)
+private class LocalCaller {
+    fun make() = LocalTarget(1)
+}
+
 class ExtensionInventoryTest {
     private val fixture = "app/renkan/activation/inventory/LaterPage"
     private val entry = "$fixture.class"
@@ -102,6 +107,18 @@ class ExtensionInventoryTest {
     }
 
     @Test
+    fun aConstructorMissingFromAClassInTheJarIsAMissingMember() {
+        fun compiled(name: String) = "app/renkan/activation/inventory/$name.class" to
+            checkNotNull(javaClass.getResourceAsStream("/app/renkan/activation/inventory/$name.class")).use { it.readBytes() }
+        val caller = compiled("LocalCaller")
+        val (targetEntry, target) = compiled("LocalTarget")
+        val constructor = Reference("app/renkan/activation/inventory/LocalTarget", "<init>(I)V")
+        assertNull(inventory(jar(caller, targetEntry to target))[constructor])
+        val changed = targetEntry to replaceSymbol("(I)V", "(F)V", target)
+        assertEquals("Missing member", inventory(jar(caller, changed))[constructor])
+    }
+
+    @Test
     fun flagsClassLikeConstantsSeparatelyFromStaticReferencesAndRuntimeRegistration() {
         val result = inventory(jar(entry to bytes))
         assertEquals("Possible dynamic lookup", result[Reference("example.optional.Parser")])
@@ -176,13 +193,13 @@ class ExtensionInventoryTest {
         }
     }
 
-    private fun replaceSymbol(original: String, replacement: String): ByteArray {
+    private fun replaceSymbol(original: String, replacement: String, from: ByteArray = bytes): ByteArray {
         assertEquals(original.length, replacement.length)
         val prefix = "\u0001\u0000" + original.length.toChar()
-        val changed = bytes.toString(Charsets.ISO_8859_1)
+        val changed = from.toString(Charsets.ISO_8859_1)
             .replace(prefix + original, prefix + replacement)
             .toByteArray(Charsets.ISO_8859_1)
-        assertTrue(!changed.contentEquals(bytes))
+        assertTrue(!changed.contentEquals(from))
         return changed
     }
 

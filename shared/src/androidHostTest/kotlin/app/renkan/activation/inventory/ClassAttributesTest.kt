@@ -15,6 +15,8 @@ private class AnnotationOnly
 private enum class Choice { One }
 private annotation class Nested(val types: Array<KClass<*>>)
 private annotation class Marker(val choice: Choice, val nested: Nested)
+private class DefaultOnly
+private annotation class WithDefault(val type: KClass<*> = DefaultOnly::class)
 
 private class WithAttributes {
     @JvmField val values: List<GenericOnly>? = null
@@ -43,6 +45,19 @@ class ClassAttributesTest {
         val result = scanCompiled()
         for (name in listOf("AnnotationOnly", "Marker", "Nested", "Choice")) {
             assertEquals("Missing class", result[Reference("$pkg/$name")], name)
+        }
+    }
+
+    @Test
+    fun includesTypesFoundOnlyInAnnotationDefaults() {
+        val result = scanCompiled("$pkg/WithDefault")
+        assertEquals("Missing class", result[Reference("$pkg/DefaultOnly")])
+    }
+
+    @Test
+    fun refusesTypeAnnotationsRatherThanOmittingTheirTypes() {
+        for (name in listOf("RuntimeVisibleTypeAnnotations", "RuntimeInvisibleTypeAnnotations")) {
+            assertFailsWith<InventoryRefusal>(name) { scan(attribute(name) { writeShort(0) }) }
         }
     }
 
@@ -100,7 +115,8 @@ class ClassAttributesTest {
         }
     }
 
-    private fun scanCompiled() = scan(checkNotNull(javaClass.getResourceAsStream("/$compiled.class")).use { it.readBytes() }, compiled)
+    private fun scanCompiled(name: String = compiled) =
+        scan(checkNotNull(javaClass.getResourceAsStream("/$name.class")).use { it.readBytes() }, name)
 
     private fun scan(bytes: ByteArray, name: String = "sample/Fixture"): Map<Reference, String> {
         val archive = ByteArrayOutputStream()

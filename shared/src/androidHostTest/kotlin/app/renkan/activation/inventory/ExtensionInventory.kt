@@ -58,7 +58,8 @@ internal class HostApi {
         while (pending.isNotEmpty()) {
             val type = pending.removeFirst()
             if (!visited.add(type.name)) continue
-            if (type.declares(ref.member, inherited || array || type !== root.type, publicOnly = array)) return root.provider
+            val publicOnly = array || root.type.isInterface && type !== root.type
+            if (type.declares(ref.member, inherited || array || type !== root.type, publicOnly)) return root.provider
             if (ref.member.startsWith("<init>")) break
             for (parent in type.parents) supplied(parent)?.let { pending.add(it.type) }
         }
@@ -79,7 +80,9 @@ internal fun inventory(bytes: ByteArray, names: MutableSet<String> = mutableSetO
         for (ref in type.references) {
             if (ref.owner !in classes) external += ref
             else if (ref.member.isNotEmpty()) {
-                inheritedReference(ref, classes, host)?.let { external += it }
+                val found = inheritedReference(ref, classes, host)
+                if (found == null) continue
+                if (found.owner in classes) results[found] = "Missing member" else external += found
             }
         }
     }

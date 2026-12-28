@@ -17,7 +17,7 @@ private const val ACC_INTERFACE = 0x0200
 internal class ClassFile(
     val name: String,
     val parents: List<String>,
-    private val isInterface: Boolean,
+    val isInterface: Boolean,
     private val members: Map<String, Int>,
     val references: Set<Reference>,
     val strings: Set<String>,
@@ -37,6 +37,9 @@ internal class ClassFile(
         }
     }
 }
+
+// Their target_info and type_path layouts, including the copies inside Code, are not parsed.
+private val typeAnnotations = setOf("RuntimeVisibleTypeAnnotations", "RuntimeInvisibleTypeAnnotations")
 
 private val binaryName = Regex("""[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)+""")
 
@@ -156,6 +159,7 @@ internal fun readClass(bytes: ByteArray, budget: SymbolBudget = SymbolBudget(), 
             }, "Method handle")
             16 -> descriptor(symbol(a), true)
             17, 18 -> accept(tag(b) == 12 && symbol(second[b]).startsWith('(') == (tags[i] == 18), "Dynamic type")
+            1 -> accept(supplied || text[i] !in typeAnnotations, "Type annotations")
             19, 20 -> utf(a)
         }
     }
@@ -179,6 +183,11 @@ internal fun readClass(bytes: ByteArray, budget: SymbolBudget = SymbolBudget(), 
                     accept(!parameters || owner == AttributeOwner.Method, "Parameter annotation location")
                     val body = DataInputStream(input.readNBytes(size).inputStream())
                     AnnotationReader(body, ::tag, ::symbol) { descriptor(it, false) }.read(parameters)
+                }
+                "AnnotationDefault" -> {
+                    accept(owner == AttributeOwner.Method, "Annotation default location")
+                    val body = DataInputStream(input.readNBytes(size).inputStream())
+                    AnnotationReader(body, ::tag, ::symbol) { descriptor(it, false) }.readDefault()
                 }
                 else -> input.skipNBytes(size.toLong())
             }

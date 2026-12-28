@@ -36,4 +36,14 @@ class HostApiTest {
         assertEquals("JDK", host.classify(Reference("java/util/List", factory)))
         assertEquals("JDK", host.classify(Reference("java/io/FilterInputStream", "nullInputStream()Ljava/io/InputStream;")))
     }
+
+    @Test
+    fun interfaceOwnersInheritOnlyPublicObjectMethods() {
+        fun list(member: String) = host.classify(Reference("java/util/List", member))
+        assertEquals("JDK", list("hashCode()I"))
+        assertEquals("JDK", list("getClass()Ljava/lang/Class;"))
+        assertEquals("Missing member", list("clone()Ljava/lang/Object;"))
+        assertEquals("Missing member", list("finalize()V"))
+        assertEquals("JDK", host.classify(Reference("java/util/ArrayList", "clone()Ljava/lang/Object;")))
+    }
 }
