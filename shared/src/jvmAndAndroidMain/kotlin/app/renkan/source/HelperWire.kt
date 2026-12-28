@@ -91,7 +91,7 @@ internal object HelperWire {
     /** How much of an answer either side may send before the other has read it. */
     const val WINDOW = 256 * 1024
 
-    private const val MAX_SETTINGS = 1_000
+    const val MAX_SETTINGS = 1_000
 
     fun call(kind: SourceCall, argument: ByteArray): ByteArray = byteArrayOf(kind.ordinal.toByte()) + argument
 
@@ -100,12 +100,40 @@ internal object HelperWire {
         return kind to payload.copyOfRange(1, payload.size)
     }
 
-    fun open(sourceId: SourceId, settings: Map<String, String>): ByteArray = SourceWire.bytes {
-        writeLong(sourceId.value)
-        each(settings.entries.toList()) { (key, value) ->
-            text(key)
-            text(value)
+    /** The open for [settings], or null when its reader would refuse them or they make more than [MAX_REQUEST] bytes, which is known before any are written. */
+    fun open(sourceId: SourceId, settings: Map<String, String>): ByteArray? {
+        if (settings.size > MAX_SETTINGS) return null
+        var size = Long.SIZE_BYTES + Int.SIZE_BYTES
+        for ((key, value) in settings) {
+            if (key.length > SourceWire.MAX_KEY || value.length > SourceWire.MAX_DESCRIPTION) return null
+            size += 2 * Int.SIZE_BYTES + (utf8Size(key) ?: return null) + (utf8Size(value) ?: return null)
+            if (size > MAX_REQUEST) return null
         }
+        return SourceWire.bytes {
+            writeLong(sourceId.value)
+            each(settings.entries.toList()) { (key, value) ->
+                text(key)
+                text(value)
+            }
+        }
+    }
+
+    /** How many bytes [text] takes in UTF-8, or null when it has half of a pair, which its reader would not get back. */
+    private fun utf8Size(text: String): Int? {
+        var size = 0
+        var at = 0
+        while (at < text.length) {
+            val char = text[at]
+            size += when {
+                char.code < 0x80 -> 1
+                char.code < 0x800 -> 2
+                char.isHighSurrogate() && at + 1 < text.length && text[at + 1].isLowSurrogate() -> 4.also { at++ }
+                char.isSurrogate() -> return null
+                else -> 3
+            }
+            at++
+        }
+        return size
     }
 
     fun open(payload: ByteArray): Pair<SourceId, Map<String, String>>? = SourceWire.whole(payload) { input ->

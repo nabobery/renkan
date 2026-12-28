@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class HelperWireTest {
@@ -32,7 +33,7 @@ class HelperWireTest {
     @Test
     fun eachFrameReadsBackOnTheSideItIsFor() {
         val toHelper = listOf(
-            HelperFrame(HelperFrameType.Open, 0, HelperWire.open(SourceId(-7), mapOf("lang" to "ja"))),
+            HelperFrame(HelperFrameType.Open, 0, HelperWire.open(SourceId(-7), mapOf("lang" to "ja"))!!),
             HelperFrame(HelperFrameType.Call, 3, HelperWire.call(SourceCall.Image, byteArrayOf(9, 8))),
             HelperFrame(HelperFrameType.Cancel, 3),
             HelperFrame(HelperFrameType.AnswerCredit, 3, HelperWire.credit(4096)),
@@ -70,15 +71,37 @@ class HelperWireTest {
         assertNull(HelperWire.call(byteArrayOf(SourceCall.entries.size.toByte())))
         assertNull(HelperWire.call(byteArrayOf(-1)))
 
-        val (source, settings) = HelperWire.open(HelperWire.open(SourceId(42), mapOf("a" to "1", "b" to "")))!!
+        val (source, settings) = HelperWire.open(HelperWire.open(SourceId(42), mapOf("a" to "1", "b" to ""))!!)!!
         assertEquals(SourceId(42), source)
         assertEquals(mapOf("a" to "1", "b" to ""), settings)
-        assertNull(HelperWire.open(HelperWire.open(SourceId(42), emptyMap()) + byteArrayOf(0)))
+        assertNull(HelperWire.open(HelperWire.open(SourceId(42), emptyMap())!! + byteArrayOf(0)))
 
         assertEquals(HelperWire.WINDOW, HelperWire.credit(HelperWire.credit(HelperWire.WINDOW)))
         for (value in listOf(0, -1, HelperWire.WINDOW + 1)) {
             assertNull(HelperWire.credit(ByteArrayOutputStream().also { DataOutputStream(it).writeInt(value) }.toByteArray()))
         }
+    }
+
+    @Test
+    fun anOpenIsWrittenOnlyWithinWhatItsReaderAccepts() {
+        fun roundTrips(settings: Map<String, String>) = assertEquals(settings, HelperWire.open(assertNotNull(HelperWire.open(SourceId(1), settings)))!!.second)
+
+        roundTrips(mapOf("k".repeat(SourceWire.MAX_KEY) to "v".repeat(SourceWire.MAX_DESCRIPTION)))
+        roundTrips(mapOf("連".repeat(SourceWire.MAX_KEY) to ""))
+        assertNull(HelperWire.open(SourceId(1), mapOf("k".repeat(SourceWire.MAX_KEY + 1) to "")))
+        assertNull(HelperWire.open(SourceId(1), mapOf("k" to "v".repeat(SourceWire.MAX_DESCRIPTION + 1))))
+        roundTrips((1..HelperWire.MAX_SETTINGS).associate { "$it" to "" })
+        assertNull(HelperWire.open(SourceId(1), (0..HelperWire.MAX_SETTINGS).associate { "$it" to "" }))
+
+        // Long values filling exactly the most an open carries: the ID, the count, then each length and its bytes.
+        val full = (10..22).associate { "k$it" to "v".repeat(SourceWire.MAX_DESCRIPTION) }
+        val used = Long.SIZE_BYTES + Int.SIZE_BYTES + full.entries.sumOf { 2 * Int.SIZE_BYTES + it.key.length + it.value.length }
+        val last = "v".repeat(HelperWire.MAX_REQUEST - used - 2 * Int.SIZE_BYTES - 3)
+        assertEquals(HelperWire.MAX_REQUEST, assertNotNull(HelperWire.open(SourceId(1), full + ("k99" to last))).size)
+        roundTrips(full + ("k99" to last))
+        assertNull(HelperWire.open(SourceId(1), full + ("k99" to last + "v")))
+        roundTrips(mapOf("pair" to "\uD83D\uDE00"))
+        assertNull(HelperWire.open(SourceId(1), mapOf("half" to "\uD83D")))
     }
 
     @Test
