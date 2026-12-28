@@ -121,6 +121,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -217,9 +218,9 @@ class LibraryController internal constructor(
     private val database = CompletableDeferred<LibraryDatabase>()
 
     /**
-     * An open blocked in file I/O can outlive cancellation. If shutdown already cancelled [database],
-     * the opener closes the file itself. If [scope] is cancelled before the opener starts, cancelling
-     * [database] on completion releases callers waiting for it.
+     * An open blocked in file I/O can outlive cancellation. Shutdown waits for the opener to finish
+     * so it can close the file. If [scope] is cancelled before the opener starts, cancelling [database]
+     * on completion releases callers waiting for it.
      */
     private val databaseOpening = scope.launch(Dispatchers.IO) {
         try {
@@ -289,6 +290,7 @@ class LibraryController internal constructor(
     internal val readers = openReaders.asStateFlow()
 
     private val owners = mutableSetOf<ReaderOwner>()
+    private val stopLookups = CompletableDeferred<Unit>()
     private val importsOpening = mutableSetOf<CompletableDeferred<Unit>>()
     private val openings = mutableSetOf<Opening>()
     private val closings = mutableSetOf<Closing>()
@@ -945,6 +947,12 @@ class LibraryController internal constructor(
     internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String): Boolean =
         openImportedReader(editionId, chapterKey) != null
 
+    // Shutdown can end chapter lookups while accepted edits still need the database to open.
+    private suspend fun databaseForLookup(): LibraryDatabase? = select {
+        stopLookups.onAwait { null }
+        database.onAwait { it }
+    }
+
     /** The source or import key must be resolved before there is a chapter id to reserve. */
     internal suspend fun openImportedReader(editionId: EditionId, chapterKey: String): ReaderHandle? {
         val resolving = CompletableDeferred<Unit>()
@@ -954,7 +962,7 @@ class LibraryController internal constructor(
         }
         try {
             val chapter = try {
-                database.await().read { reader ->
+                databaseForLookup()?.read { reader ->
                     reader.remote.remoteChapters(editionId).firstOrNull { it.key == chapterKey }?.chapterId
                         ?: reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId
                 }
@@ -1130,7 +1138,7 @@ class LibraryController internal constructor(
         val chapterId = opening.chapter
         val outsideIds = outsideIds()
         val (edition, listed) = try {
-            database.await().read { reader ->
+            databaseForLookup()?.read { reader ->
                 val editionId = reader.remote.remoteEditionOf(chapterId)
                     ?: reader.outsideImportedEdition(chapterId)
                     ?: return@read null
@@ -1339,6 +1347,7 @@ class LibraryController internal constructor(
     }
 
     private suspend fun closeReaders() {
+        stopLookups.complete(Unit)
         val active = synchronized(sessions) { owners.toList() }
         active.forEach { it.close() }
         downloadJobs.cancelAndJoin()
@@ -1607,11 +1616,6 @@ class LibraryController internal constructor(
         }
         scope.launch(start = CoroutineStart.ATOMIC) {
             withContext(NonCancellable) {
-                // Chapter lookups must stop waiting for the database before closeReaders joins them.
-                if (!database.isCompleted) {
-                    databaseOpening.cancel()
-                    database.cancel()
-                }
                 closeReaders()
                 running?.cancelAndJoin()
                 edits.close()

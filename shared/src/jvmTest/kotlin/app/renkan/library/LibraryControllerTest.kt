@@ -2108,7 +2108,7 @@ class LibraryControllerTest {
     }
 
     @Test
-    fun closingCancelsADatabaseOpenBeforeWaitingForAChapterLookup() = library {
+    fun closingEndsAChapterLookupAndClosesADatabaseReturnedAfterCancellation() = library {
         val opened = CompletableDeferred<LibraryDatabase>()
         val release = CompletableDeferred<Unit>()
         val controller = withReaders { path ->
