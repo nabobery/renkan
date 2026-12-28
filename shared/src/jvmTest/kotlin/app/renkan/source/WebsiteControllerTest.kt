@@ -386,6 +386,18 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun websiteWhoseKeyStoreIsLockedSaysSoAndIsNotShownSignedOut() = websiteTest {
+        secrets.locked = KeyStoreProblem.Locked
+        approve()
+        sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
+        source { it.standing == SourceStanding.KeyStoreUnavailable }
+
+        secrets.locked = null
+        publish()
+        source { it.standing == SourceStanding.Ready }
+    }
+
+    @Test
     fun signInThatCannotBeStoredSaysSoAndLeavesThePersonSignedOut() = websiteTest {
         val source = setUp()
         secrets.keeping = { throw IOException("full") }

@@ -316,6 +316,7 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.Ready -> null
     SourceStanding.Off -> "Off. Renkan doesn't ask it for anything. What you added from it stays."
     SourceStanding.KeyMissing -> "Enter its key again. Renkan can't read the one it kept on this device."
+    SourceStanding.KeyStoreUnavailable -> "This device's key store is locked or refused Renkan, so Renkan can't read how you sign in to it. Unlock the key store, then restart Renkan. Nothing it kept was removed."
     SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again."
     SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again. What you added from it stays."
     SourceStanding.ExtensionDamaged -> "The file of its extension is damaged or missing. Install the extension again under Extension repositories."
@@ -331,6 +332,7 @@ internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
     SourceStanding.Off -> "$name is off. Turn it on under Sources."
     SourceStanding.OffWithoutExtension -> "$name is off, and its extension isn't installed or its repository is off or removed. See what to do under Sources."
     SourceStanding.KeyMissing -> "Renkan can't read the key for $name. Enter it again under Sources."
+    SourceStanding.KeyStoreUnavailable -> "This device's key store is locked or refused Renkan, so Renkan can't ask $name. Unlock it, then restart Renkan."
     SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."
     SourceStanding.ExtensionDamaged -> "The extension for $name is damaged or missing. See what to do under Sources."
     SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the extension for $name. See what to do under Sources."

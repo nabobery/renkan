@@ -47,7 +47,7 @@ class WebsiteGatewayTest {
     private val images = SiteOrigin.of("https://img.manga.example")!!
     private val title = ListedTitle("/series/1", "Seed")
 
-    private inner class Fixture(val db: LibraryDatabase, scope: CoroutineScope) {
+    private inner class Fixture(val db: LibraryDatabase, val scope: CoroutineScope) {
         val server = ScriptedServer().apply {
             titles = { _, _ -> request(site); ListedTitles(listOf(title), hasMore = false) }
             chapters = { request(site); ListedChapters("Seed", listOf(ListedChapter("/1", "One", 1f))) }
@@ -119,6 +119,25 @@ class WebsiteGatewayTest {
         assertEquals(setOf(site), access.origins)
         assertNull(access.session.header(site))
         assertEquals(emptyMap(), runner.started.single().start.settings)
+    }
+
+    @Test
+    fun lockedKeyStoreIsNoSignInAndKeepsTheCookies() = websiteTest {
+        val source = source()
+        gateway.signIn(source, connection(source), cookies("one"))
+        val kept = secrets.kept.getValue(source)
+        // A gateway that starts while the store is locked has read none of it yet.
+        val fresh = SourceGateway({ db }, SourceSessions(runner, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+        secrets.locked = KeyStoreProblem.Denied
+        val failure = assertFailsWith<SourceFailure> { fresh.titles(source, SourceQuery.Popular, 1) }
+        assertEquals(SourceProblem.Unavailable, failure.problem)
+        assertEquals(KeyStoreProblem.Denied, failure.keyStoreProblem())
+        assertEquals(KeyStoreProblem.Denied, assertFailsWith<IOException> { fresh.isSignedIn(source) }.keyStoreProblem())
+        assertEquals(kept, secrets.kept[source])
+
+        secrets.locked = null
+        assertEquals(listOf(title), fresh.titles(source, SourceQuery.Popular, 1).titles)
+        assertEquals("session=one", access.session.header(site))
     }
 
     @Test

@@ -515,6 +515,8 @@ class SourceGateway(
                 val session = siteSessions.open(source)
                 CurrentAccount(session.token, session.isTokenUnsaved, session)
             }
+        } catch (failure: SourceSecretsUnavailableException) {
+            throw keyStoreFailure(failure)
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.Unavailable, cause = failure)
         }
@@ -992,15 +994,25 @@ class SourceGateway(
 
     private suspend fun secret(source: SourceInstanceId): String = try {
         secrets.read(source)
+    } catch (failure: SourceSecretsUnavailableException) {
+        throw keyStoreFailure(failure)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }?.let(ServerKey::decode)?.key ?: throw SourceFailure(SourceProblem.SignInNeeded)
 
     private suspend fun siteSession(source: SourceInstanceId): SiteSession = try {
         siteSessions.open(source)
+    } catch (failure: SourceSecretsUnavailableException) {
+        throw keyStoreFailure(failure)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }
+
+    /**
+     * A key store that could not answer keeps what the person signed in with, so it is no reason to sign in again. The
+     * source can't be used until the store answers, and nothing kept is deleted or replaced meanwhile.
+     */
+    private fun keyStoreFailure(failure: SourceSecretsUnavailableException) = SourceFailure(SourceProblem.Unavailable, failure.message, failure)
 
     /** The sites [source] may use with [session], which the source that starts now gets in place of the one before. */
     private suspend fun website(source: SourceInstanceId, session: SiteSession): SourceAccess.Sites {

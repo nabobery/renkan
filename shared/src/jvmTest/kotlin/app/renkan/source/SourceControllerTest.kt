@@ -1191,6 +1191,37 @@ class SourceControllerTest {
     }
 
     @Test
+    fun lockedKeyStoreSaysSoAndKeepsTheKey() = sourcesTest {
+        val source = setUp()
+        val kept = secrets.kept.getValue(source.id)
+        secrets.locked = KeyStoreProblem.Locked
+        extensionsChanged()
+        until { it.sources.single().standing == SourceStanding.KeyStoreUnavailable }
+
+        sources.changeKey(source.id, "new-key")
+        val shown = until { it.notice != null }
+        assertTrue("key store" in shown.notice!! && "Unlock" in shown.notice, shown.notice)
+        assertEquals(SourceStanding.KeyStoreUnavailable, shown.sources.single().standing)
+        assertEquals(kept, secrets.kept[source.id])
+
+        secrets.locked = null
+        extensionsChanged()
+        until { it.sources.single().standing == SourceStanding.Ready }
+        assertEquals("the-key", secrets.key(source.id))
+    }
+
+    @Test
+    fun sourceSetUpWhileTheKeyStoreIsLockedSaysSo() = sourcesTest {
+        approve()
+        val offer = until { it.offers.size == 2 }.offers[0]
+        secrets.locked = KeyStoreProblem.Locked
+        sources.setUp(offer, "https://library.example", "the-key")
+        val shown = until { it.notice != null && it.sources.singleOrNull()?.standing == SourceStanding.KeyStoreUnavailable }
+        assertTrue("key store" in shown.notice!! && "Unlock" in shown.notice, shown.notice)
+        assertEquals(emptyMap(), secrets.kept.toMap())
+    }
+
+    @Test
     fun checkAnsweredForTheKeyBeforeStoresNothingWhileThatKeyIsChanged() = sourcesTest {
         val source = setUp()
         sources.open(ListedTitle("/s/1", "Title 1"))

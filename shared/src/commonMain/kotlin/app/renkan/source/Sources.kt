@@ -207,6 +207,9 @@ sealed interface SourceStanding {
     /** This device has no key for it. */
     data object KeyMissing : SourceStanding
 
+    /** This device's key store is locked or refused Renkan, so how the person signs in to it can't be read now. It is kept. */
+    data object KeyStoreUnavailable : SourceStanding
+
     /** The extension it was set up with is not installed, or its repository is off. */
     data object ExtensionMissing : SourceStanding
 

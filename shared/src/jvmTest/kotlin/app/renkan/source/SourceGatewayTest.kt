@@ -26,6 +26,7 @@ import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.SnapshotLimits
 import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
@@ -244,6 +245,29 @@ class SourceGatewayTest {
         val unknown = source(packageName = "app.example.unknown")
         assertProblem(SourceProblem.Unsupported) { gateway.titles(unknown, SourceQuery.Popular, 1) }
         assertEquals(0, runner.started.size)
+    }
+
+    @Test
+    fun lockedKeyStoreIsNoSignInAndKeepsTheKey() = gatewayTest {
+        val source = source()
+        secrets.locked = KeyStoreProblem.Locked
+        val failure = assertFailsWith<SourceFailure> { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertEquals(SourceProblem.Unavailable, failure.problem)
+        assertEquals(KeyStoreProblem.Locked, failure.keyStoreProblem())
+        assertEquals("This device's key store is locked.", failure.detail)
+        assertEquals(0, runner.started.size)
+
+        assertEquals(KeyStoreProblem.Locked, assertFailsWith<IOException> { gateway.changeSecret(source, "other") }.keyStoreProblem())
+        val instance = db.read { it.remote.source(source)!! }
+        val connection = db.read { it.remote.sourceTicket(source).connection }
+        val reconnected = assertFailsWith<IOException> { gateway.reconnect(source, connection, SourceOrigin(instance.repositoryId!!, instance.signer)) }
+        assertEquals(KeyStoreProblem.Locked, reconnected.keyStoreProblem())
+        assertEquals(connection, db.read { it.remote.sourceTicket(source).connection })
+        assertEquals("key-0", secrets.kept[source])
+
+        secrets.locked = null
+        gateway.titles(source, SourceQuery.Popular, 1)
+        assertEquals("key-0", runner.started.single().start.access.secret)
     }
 
     @Test

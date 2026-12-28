@@ -77,6 +77,9 @@ internal class FakeSecrets : SourceSecrets {
     /** Sources whose kept secret can no longer be read, as after the device lost its key. */
     val unreadable: MutableSet<SourceInstanceId> = ConcurrentHashMap.newKeySet()
 
+    /** What the key store answers while it is set: reads and writes fail with it, and deletions still work. */
+    @Volatile var locked: KeyStoreProblem? = null
+
     /** Run before and after a secret is kept. One that throws fails the write. */
     @Volatile var keeping: suspend () -> Unit = {}
     @Volatile var keptOne: suspend () -> Unit = {}
@@ -85,12 +88,16 @@ internal class FakeSecrets : SourceSecrets {
     @Volatile var deleting: suspend () -> Unit = {}
     @Volatile var deletedOne: suspend () -> Unit = {}
 
-    override suspend fun read(id: SourceInstanceId): String? = kept[id]?.takeIf { id !in unreadable }
+    override suspend fun read(id: SourceInstanceId): String? {
+        locked?.let { throw SourceSecretsUnavailableException(it) }
+        return kept[id]?.takeIf { id !in unreadable }
+    }
 
     /** The server key kept for [id], without the account it is kept with. */
     fun key(id: SourceInstanceId): String? = kept[id]?.let { ServerKey.decode(it)?.key }
 
     override suspend fun write(id: SourceInstanceId, secret: String) {
+        locked?.let { throw SourceSecretsUnavailableException(it) }
         keeping()
         kept[id] = secret
         unreadable -= id
