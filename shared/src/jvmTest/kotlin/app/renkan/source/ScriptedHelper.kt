@@ -28,6 +28,9 @@ import kotlin.system.exitProcess
  * - `unknown-call` says hello, then answers its first call on an ID 100 higher.
  * - `hello-late` sends part of an answer before its hello.
  * - `fetch-backwards <address>` answers the open, then fetches at the address as fetch 5 and then fetch 3.
+ * - `close-output` says hello, closes its output and runs on.
+ * - `cut-frame` says hello, then ends within the frame that answers its first call.
+ * - `dribble` behaves as `echo` for its first call, with its answer one byte at a time.
  * - `credit-overflow <address>` answers the open, fetches at the address, then gives credit for it before reading anything.
  */
 internal object ScriptedHelper {
@@ -83,6 +86,31 @@ internal object ScriptedHelper {
                 send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", SourceWire.pages(argument)!!.single().url, emptyList(), null).toBytes()))
             }
             "wrong-type" -> raw(99, firstCall().id, 0)
+            "close-output" -> output.close()
+            "cut-frame" -> {
+                raw(HelperFrameType.Answer.code, firstCall().id, 100)
+                output.write(ByteArray(10))
+                output.flush()
+                exitProcess(1)
+            }
+            "dribble" -> {
+                val call = firstCall()
+                val (_, argument) = HelperWire.call(call.payload)!!
+                val bytes = java.io.ByteArrayOutputStream().also { out ->
+                    HelperFrameWriter(out).run {
+                        write(HelperFrame(HelperFrameType.Answer, call.id, framed(argument)))
+                        write(HelperFrame(HelperFrameType.AnswerEnd, call.id))
+                    }
+                }.toByteArray()
+                for (byte in bytes) {
+                    output.write(byte.toInt())
+                    output.flush()
+                    Thread.sleep(2)
+                }
+                // Closing comes as it does to any helper.
+                while (reader.next()?.type.let { it != null && it != HelperFrameType.Close }) Unit
+                exitProcess(0)
+            }
             "unknown-call" -> send(HelperFrame(HelperFrameType.Answer, firstCall().id + 100, byteArrayOf(1)))
             "fetch-backwards" -> {
                 answerOpen()

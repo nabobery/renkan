@@ -66,6 +66,8 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
             }
             HelperEpoch(++epochs, process).also { current = it }
         }
+        // Only now is the epoch whole, and able to hear that its connection was lost.
+        epoch.connection.start()
         val cause = try {
             withTimeoutOrNull(limits.connect) { epoch.connection.awaitHello() }?.let { return DesktopGuest(epoch) }
             HelperProtocolException("The helper did not say hello within ${limits.connect}.")

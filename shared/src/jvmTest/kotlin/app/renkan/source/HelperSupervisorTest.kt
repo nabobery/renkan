@@ -2,6 +2,7 @@ package app.renkan.source
 
 import app.renkan.catalog.SourceId
 import java.io.ByteArrayInputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -21,6 +22,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -44,15 +46,22 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         ).start().also { pids += it.pid }
     }
 
-    /** A helper that is no process: it says hello unless told not to, and the system confirms its end only if [confirms]. */
-    private class FakeProcess(private val confirms: Boolean, hello: Boolean = true) : HelperProcess {
+    /**
+     * A helper that is no process. It says hello unless told not to, then waits to be ended, or [ends]
+     * its output at once. The system confirms its end only if [confirms].
+     */
+    private class FakeProcess(private val confirms: Boolean, hello: Boolean = true, private val ends: Boolean = false) : HelperProcess {
         val killed = CountDownLatch(1)
+        val reading = CompletableDeferred<Unit>()
         override val pid = 4242L
         override val input: InputStream = object : InputStream() {
             private val greeting = ByteArrayInputStream(if (hello) java.io.ByteArrayOutputStream().also { HelperFrameWriter(it).write(HelperFrame(HelperFrameType.Hello, 0)) }.toByteArray() else ByteArray(0))
-            override fun read(): Int = greeting.read().takeIf { it != -1 } ?: run {
-                killed.await()
-                -1
+            override fun read(): Int {
+                reading.complete(Unit)
+                return greeting.read().takeIf { it != -1 } ?: run {
+                    if (!ends) killed.await()
+                    -1
+                }
             }
         }
         override val output: OutputStream = OutputStream.nullOutputStream()
@@ -200,18 +209,94 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     @Test
     fun aFrameThatBreaksTheProtocolEndsTheEpochAndItsHelper() = test {
-        for (mode in listOf("wrong-type", "malformed-length", "oversize-length", "duplicate", "flood")) {
+        val broken = mapOf(
+            "wrong-type" to "Type 99 is unknown.", "malformed-length" to "Answer cannot carry -1 bytes.",
+            "oversize-length" to "Answer cannot carry ${HelperWire.MAX_DATA + 1} bytes.", "duplicate" to "Call 1 had its answer ended already.",
+            "flood" to "Call 1 sent more than its credit.",
+        )
+        for ((mode, saying) in broken) {
             val guest = HelperSupervisor(Scripted(mode), limits).start()
             val line = guest.call(1, SourceCall.Popular, byteArrayOf(7))
-            if (mode == "duplicate") {
-                // The first end completes the answer. The second breaks the protocol.
-                assertContentEquals(byteArrayOf(7), FramedInput(line.input).readAtMost(16))
-            } else {
-                assertFailsWith<IOException>(mode) { line.input.readBytes() }
-            }
-            assertEndedAndGone(guest)
+            // The first end completes the answer. The second breaks the protocol.
+            if (mode == "duplicate") assertContentEquals(byteArrayOf(7), FramedInput(line.input).readAtMost(16))
+            // Nothing else is read, so only the helper's frames can end the epoch, and no credit lets a flood go on.
+            assertBrokeTheProtocol(guest, saying)
             assertTrue(guest.usage.bufferedBytes <= HelperWire.WINDOW, mode)
         }
+    }
+
+    @Test
+    fun callsReachTheHelperInAnyOrderOfTheirNumbers() = test {
+        val guest = HelperSupervisor(Scripted("echo"), limits).start()
+        val second = guest.call(2, SourceCall.Popular, byteArrayOf(2))
+        val first = guest.call(1, SourceCall.Popular, byteArrayOf(1))
+        assertContentEquals(byteArrayOf(1), first.use { FramedInput(it.input).readAtMost(16) })
+        assertContentEquals(byteArrayOf(2), second.use { FramedInput(it.input).readAtMost(16) })
+        assertFalse(guest.died)
+        guest.end()
+        assertEndedAndGone(guest)
+    }
+
+    @Test
+    fun aHelperThatEndsBeforeItsHelloEndsItsEpochCleanly() = test {
+        val process = FakeProcess(confirms = true, hello = false, ends = true)
+        val supervisor = HelperSupervisor({ process }, limits)
+        val failure = assertFailsWith<SourceFailure> { supervisor.start() }
+        assertEquals(SourceProblem.Unavailable, failure.problem)
+        assertIs<EOFException>(failure.cause)
+        assertEquals(0, process.killed.count)
+        assertNull(supervisor.unconfirmedHelper)
+    }
+
+    @Test
+    fun aHelperThatEndsJustAfterItsHelloEndsItsEpochCleanly() = test {
+        val process = FakeProcess(confirms = true, ends = true)
+        val guest = HelperSupervisor({ process }, limits).start()
+        assertTrue(withTimeout(15.seconds) { guest.awaitExit() })
+        assertTrue(guest.died)
+        assertIs<EOFException>(guest.endedBecause)
+        assertEquals(0, process.killed.count)
+    }
+
+    @Test
+    fun aHelperThatClosesItsOutputButRunsOnIsEnded() = test {
+        val guest = HelperSupervisor(Scripted("close-output"), limits).start()
+        withTimeout(15.seconds) { assertEndedAndGone(guest) }
+        assertIs<EOFException>(guest.endedBecause)
+    }
+
+    @Test
+    fun aHelperThatDiesWithinAFrameIsEnded() = test {
+        val guest = HelperSupervisor(Scripted("cut-frame"), limits).start()
+        val line = guest.call(1, SourceCall.Popular, byteArrayOf(1))
+        withTimeout(15.seconds) { assertEndedAndGone(guest) }
+        assertIs<EOFException>(guest.endedBecause)
+        assertFailsWith<IOException> { line.input.read() }
+    }
+
+    @Test
+    fun framesThatArriveAByteAtATimeAreReadWhole() = test {
+        val guest = HelperSupervisor(Scripted("dribble"), limits).start()
+        assertContentEquals(byteArrayOf(1, 2, 3), guest.echo(1, byteArrayOf(1, 2, 3)))
+        assertFalse(guest.died)
+        guest.end()
+        assertEndedAndGone(guest)
+    }
+
+    @Test
+    fun cancellingAStartEndsItsHelperAndLetsTheNextOneStart() = test {
+        val stuck = FakeProcess(confirms = true, hello = false)
+        val next = FakeProcess(confirms = true)
+        val processes = ArrayDeque(listOf(stuck, next))
+        val supervisor = HelperSupervisor({ processes.removeFirst() }, limits)
+        val starting = async { supervisor.start() }
+        stuck.reading.await()
+        starting.cancelAndJoin()
+        val guest = supervisor.start()
+        assertEquals(0, stuck.killed.count)
+        assertFalse(guest.died)
+        guest.end()
+        assertTrue(guest.awaitExit())
     }
 
     @Test
@@ -287,7 +372,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
             val sizes = (1..16).map { 1_000 + it * 40_000 + round }
             val images = sizes.map { size -> async { relay.image(page(size)).use { it.bytes.readBytes() } } }.awaitAll()
             sizes.zip(images).forEach { (size, bytes) -> assertContentEquals(body(size), bytes, "$size") }
-            until { guest.usage == HelperUsage(calls = 0, fetches = 0, bufferedBytes = 0, queuedBytes = 0, fetchCredit = 0) }
+            until { guest.usage == HelperUsage(calls = 0, fetches = 0, bufferedBytes = 0, queuedRequestBytes = 0, queuedFetchBytes = 0, fetchCredit = 0) }
         }
         assertFalse(relay.ended)
         relay.end()

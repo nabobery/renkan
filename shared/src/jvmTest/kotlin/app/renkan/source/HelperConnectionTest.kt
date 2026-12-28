@@ -1,0 +1,193 @@
+package app.renkan.source
+
+import app.renkan.catalog.SourceId
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+internal class HelperConnectionTest {
+    /** What a helper sends, frame by frame as the test decides. */
+    private class Feed : InputStream() {
+        private val chunks = LinkedBlockingQueue<ByteArray>()
+        private var current = ByteArray(0)
+        private var at = 0
+
+        fun send(vararg frames: HelperFrame) {
+            chunks.put(ByteArrayOutputStream().also { out -> HelperFrameWriter(out).let { writer -> frames.forEach(writer::write) } }.toByteArray())
+        }
+
+        fun end() = chunks.put(END)
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) == -1) -1 else one[0].toInt() and 0xFF
+        }
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            if (at == current.size) {
+                current = chunks.take()
+                at = 0
+                if (current === END) {
+                    chunks.put(END)
+                    return -1
+                }
+            }
+            val count = minOf(length, current.size - at)
+            current.copyInto(bytes, offset, at, at + count)
+            at += count
+            return count
+        }
+
+        private companion object {
+            val END = ByteArray(0)
+        }
+    }
+
+    /** A pipe the helper stopped reading: the first write blocks until [release]. */
+    private class Stalled : OutputStream() {
+        val stalled = CountDownLatch(1)
+        private val released = CountDownLatch(1)
+
+        fun release() = released.countDown()
+
+        override fun write(byte: Int) = write(byteArrayOf(byte.toByte()), 0, 1)
+
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            stalled.countDown()
+            released.await()
+        }
+    }
+
+    private val lost = CompletableDeferred<IOException>()
+    private val feed = Feed()
+
+    private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking { withTimeout(30.seconds) { block() } }
+
+    private fun framed(bytes: ByteArray) = ByteArrayOutputStream().also { FramedOutput(it).run { write(bytes); finish() } }.toByteArray()
+
+    private suspend fun until(condition: () -> Boolean) {
+        while (!condition()) delay(10)
+    }
+
+    private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000) =
+        HelperConnection(feed, output, lost = { lost.complete(it) }, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes)
+
+    @Test
+    fun nothingIsReadBeforeTheConnectionStarts() = test {
+        feed.end()
+        val connection = connection()
+        // Whoever owns it may not be ready to hear that it was lost.
+        delay(200)
+        assertFalse(lost.isCompleted)
+        connection.start()
+        assertIs<EOFException>(lost.await())
+    }
+
+    @Test
+    fun callsMayArriveInAnyOrderOfTheirNumbers() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        val second = connection.call(2, SourceCall.Popular, byteArrayOf(2))
+        val first = connection.call(1, SourceCall.Popular, byteArrayOf(1))
+        assertFailsWith<IllegalArgumentException> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
+        feed.send(
+            HelperFrame(HelperFrameType.Answer, 1, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 1),
+            HelperFrame(HelperFrameType.Answer, 2, framed(byteArrayOf(2))), HelperFrame(HelperFrameType.AnswerEnd, 2),
+        )
+        assertContentEquals(byteArrayOf(1), FramedInput(first.input).readAtMost(16))
+        assertContentEquals(byteArrayOf(2), FramedInput(second.input).readAtMost(16))
+        assertFailsWith<IllegalArgumentException> { connection.call(2, SourceCall.Popular, byteArrayOf(2)) }
+        assertFalse(lost.isCompleted)
+
+        feed.send(HelperFrame(HelperFrameType.AnswerEnd, 1))
+        assertEquals("Call 1 had its answer ended already.", assertIs<HelperProtocolException>(lost.await()).message)
+    }
+
+    @Test
+    fun anAnswerForANumberNeverCalledIsNoCallEvenAboveOneThatWas() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        connection.call(5, SourceCall.Popular, byteArrayOf(5))
+        feed.send(HelperFrame(HelperFrameType.AnswerEnd, 3))
+        assertEquals("There is no call 3.", assertIs<HelperProtocolException>(lost.await()).message)
+    }
+
+    @Test
+    fun queuedRequestsStayWithinTheirAllowanceWhateverWasAnswered() = test {
+        val output = Stalled()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection(output, maxQueuedRequestBytes = 1_000_000).apply { start() }
+        try {
+            val argument = ByteArray(200_000)
+            connection.call(1, SourceCall.Search, argument)
+            // The writer took the first call, and stays in the pipe with it.
+            output.stalled.await()
+            (2..5).forEach { connection.call(it, SourceCall.Search, argument) }
+            assertFailsWith<SourceFailure> { connection.call(6, SourceCall.Search, argument) }
+            assertEquals(4 * (argument.size + 1), connection.usage.queuedRequestBytes)
+
+            // A helper may end answers whose calls it never read. Their frames still wait.
+            feed.send(*(2..5).map { HelperFrame(HelperFrameType.AnswerEnd, it) }.toTypedArray())
+            until { connection.usage.calls == 1 }
+            assertFailsWith<SourceFailure> { connection.call(7, SourceCall.Search, argument) }
+            assertTrue(connection.usage.queuedRequestBytes <= 1_000_000)
+            assertFalse(lost.isCompleted)
+        } finally {
+            connection.shutdown(IOException("The test ended."))
+            output.release()
+        }
+    }
+
+    @Test
+    fun queuedFetchDataStopsAtItsAllowanceBetweenChunks() = test {
+        val output = Stalled()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection(output, maxQueuedFetchBytes = 100_000).apply { start() }
+        val line = CompletableDeferred<SourceLine>()
+        val fetches = object : HelperFetches {
+            override fun fetch(number: Int, request: ByteArray, line: SourceLine) = taken(line)
+            override fun abort(number: Int) = Unit
+            private fun taken(fetch: SourceLine) {
+                line.complete(fetch)
+            }
+        }
+        try {
+            connection.open(SourceId(1), emptyMap(), fetches)
+            output.stalled.await()
+            feed.send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.org/", emptyList(), null).toBytes()))
+            val fetch = line.await()
+            val writing = thread(isDaemon = true) {
+                runCatching {
+                    fetch.output.write(ByteArray(200_000))
+                    fetch.output.flush()
+                }
+            }
+            until { connection.usage.queuedFetchBytes == 100_000 }
+            // It waits for room rather than going past it.
+            delay(200)
+            assertEquals(100_000, connection.usage.queuedFetchBytes)
+            assertTrue(writing.isAlive)
+        } finally {
+            connection.shutdown(IOException("The test ended."))
+            output.release()
+        }
+    }
+}

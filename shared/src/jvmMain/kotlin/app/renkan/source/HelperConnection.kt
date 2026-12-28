@@ -16,7 +16,7 @@ internal interface HelperFetches {
 }
 
 /** What a connection holds at a moment, so tests can see every allowance return. */
-internal data class HelperUsage(val calls: Int, val fetches: Int, val bufferedBytes: Int, val queuedBytes: Int, val fetchCredit: Int)
+internal data class HelperUsage(val calls: Int, val fetches: Int, val bufferedBytes: Int, val queuedRequestBytes: Int, val queuedFetchBytes: Int, val fetchCredit: Int)
 
 /**
  * One use of a helper's two streams, which carry every call and fetch of one start of a source.
@@ -34,13 +34,19 @@ internal class HelperConnection(
     private val lost: (IOException) -> Unit,
     /** Hears each call whose answer ended, outside every lock here. */
     private val answered: (Int) -> Unit = {},
+    private val maxQueuedRequestBytes: Int = MAX_QUEUED_REQUEST_BYTES,
+    private val maxQueuedFetchBytes: Int = MAX_QUEUED_FETCH_BYTES,
 ) {
     private val lock = Object()
 
     /** Calls whose answer has not ended, including those Renkan closed early. Guarded by [lock], as is everything below. */
     private val calls = HashMap<Int, CallStream>()
     private val fetchStreams = HashMap<Int, FetchStream>()
-    private var lastCall = -1
+    private var opened = false
+
+    /** Every call ID up to this one was used. Those above it that were are in [usedAbove], which stays small as IDs are used in about the order they are taken. */
+    private var usedUpTo = 0
+    private val usedAbove = HashSet<Int>()
     private var lastFetch = 0
     private var greeted = false
     private var fetches: HelperFetches? = null
@@ -49,11 +55,19 @@ internal class HelperConnection(
     /** A [HelperFrameType.Close] is queued, after which nothing else is. */
     private var closing = false
     private val outgoing = ArrayDeque<HelperFrame>()
-    private var queuedBytes = 0
+    private var queuedRequestBytes = 0
+    private var queuedFetchBytes = 0
 
     private val hello = CompletableDeferred<Unit>()
 
-    init {
+    private var started = false
+
+    /** Starts reading and writing. Until then nothing is read, so [lost] and [answered] are never heard before whoever owns this is ready. */
+    fun start() {
+        synchronized(lock) {
+            check(!started) { "The connection was started already." }
+            started = true
+        }
         thread(isDaemon = true, name = "Renkan helper reader") { readAll() }
         thread(isDaemon = true, name = "Renkan helper writer") { writeAll() }
     }
@@ -63,17 +77,17 @@ internal class HelperConnection(
 
     val usage: HelperUsage
         get() = synchronized(lock) {
-            HelperUsage(calls.size, fetchStreams.size, calls.values.sumOf { it.buffered }, queuedBytes, fetchStreams.values.sumOf { it.credit })
+            HelperUsage(calls.size, fetchStreams.size, calls.values.sumOf { it.buffered }, queuedRequestBytes, queuedFetchBytes, fetchStreams.values.sumOf { it.credit })
         }
 
     /** Starts the source. Its answer comes on the line returned, and its fetches go to [fetches] from now on. */
     fun open(sourceId: SourceId, settings: Map<String, String>, fetches: HelperFetches): SourceLine = synchronized(lock) {
-        check(lastCall == -1) { "The source was opened already." }
-        val payload = HelperWire.open(sourceId, settings)
-        if (payload.size > HelperWire.MAX_REQUEST) throw SourceFailure(SourceProblem.TooLarge, "Its settings are too large.")
+        check(!opened) { "The source was opened already." }
+        val payload = HelperWire.open(sourceId, settings) ?: throw SourceFailure(SourceProblem.TooLarge, "Its settings are too large.")
         usable()
+        roomFor(payload)
         this.fetches = fetches
-        lastCall = 0
+        opened = true
         CallStream(0).also {
             calls[0] = it
             queue(HelperFrame(HelperFrameType.Open, 0, payload))
@@ -81,14 +95,17 @@ internal class HelperConnection(
     }
 
     fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine = synchronized(lock) {
-        require(number > lastCall) { "Call $number comes after ${lastCall}." }
+        require(number > 0 && !used(number)) { "Call $number was made already." }
+        // Used even when refused, so no ID is left behind that [usedAbove] would have to keep.
+        use(number)
         if (argument.size >= HelperWire.MAX_REQUEST) throw SourceFailure(SourceProblem.TooLarge)
         usable()
         if (calls.size >= MAX_CALLS) throw SourceFailure(SourceProblem.Failed, "The extension has too many calls open.")
-        lastCall = number
+        val payload = HelperWire.call(kind, argument)
+        roomFor(payload)
         CallStream(number).also {
             calls[number] = it
-            queue(HelperFrame(HelperFrameType.Call, number, HelperWire.call(kind, argument)))
+            queue(HelperFrame(HelperFrameType.Call, number, payload))
         }
     }
 
@@ -110,6 +127,19 @@ internal class HelperConnection(
     /** Ends the connection for [cause]. It does not close the streams, which a blocked thread may hold. */
     fun shutdown(cause: IOException) = fail(cause)
 
+    /** Called holding [lock]. Whether call [id] was made, the open being call 0. */
+    private fun used(id: Int): Boolean = if (id == 0) opened else id <= usedUpTo || id in usedAbove
+
+    private fun use(id: Int) {
+        usedAbove += id
+        while (usedUpTo + 1 in usedAbove) usedAbove -= ++usedUpTo
+    }
+
+    /** Called holding [lock]. A helper that lets this much wait has stopped reading, so a call does not wait for it. */
+    private fun roomFor(request: ByteArray) {
+        if (queuedRequestBytes + request.size > maxQueuedRequestBytes) throw SourceFailure(SourceProblem.Failed, "The extension does not read what Renkan sends.")
+    }
+
     private fun usable() {
         failure?.let { throw SourceFailure(SourceProblem.Failed, "The extension ended unexpectedly.", it) }
         if (closing) throw SourceFailure(SourceProblem.Failed, "The extension has ended.")
@@ -119,9 +149,18 @@ internal class HelperConnection(
     private fun queue(frame: HelperFrame) {
         if (failure != null || closing) return
         outgoing.addLast(frame)
-        queuedBytes += frame.payload.size
+        account(frame, 1)
         lock.notifyAll()
         if (outgoing.size > MAX_QUEUED_FRAMES) fail(HelperProtocolException("The helper does not read what Renkan sends."))
+    }
+
+    /** Called holding [lock]. */
+    private fun account(frame: HelperFrame, sign: Int) {
+        when (frame.type) {
+            HelperFrameType.Open, HelperFrameType.Call -> queuedRequestBytes += sign * frame.payload.size
+            HelperFrameType.FetchData -> queuedFetchBytes += sign * frame.payload.size
+            else -> Unit
+        }
     }
 
     private fun fail(cause: IOException) {
@@ -129,7 +168,8 @@ internal class HelperConnection(
             if (failure != null) return
             failure = cause
             outgoing.clear()
-            queuedBytes = 0
+            queuedRequestBytes = 0
+            queuedFetchBytes = 0
             lock.notifyAll()
         }
         hello.completeExceptionally(cause)
@@ -176,7 +216,7 @@ internal class HelperConnection(
     }
 
     /** Called holding [lock]. Every frame for a call the helper ended already breaks the protocol. */
-    private fun answer(id: Int): CallStream = calls[id] ?: throw HelperProtocolException(if (id <= lastCall) "Call $id had its answer ended already." else "There is no call $id.")
+    private fun answer(id: Int): CallStream = calls[id] ?: throw HelperProtocolException(if (used(id)) "Call $id had its answer ended already." else "There is no call $id.")
 
     /** Called holding [lock]. A fetch that ended is still mentioned, since its end and the helper's frames cross. */
     private fun fetch(id: Int): FetchStream? = fetchStreams[id] ?: if (id <= lastFetch) null else throw HelperProtocolException("There is no fetch $id.")
@@ -204,7 +244,7 @@ internal class HelperConnection(
                     while (outgoing.isEmpty() && failure == null) lock.wait()
                     if (failure != null) return
                     frame = outgoing.removeFirst()
-                    queuedBytes -= frame.payload.size
+                    account(frame, -1)
                     last = outgoing.isEmpty()
                     lock.notifyAll()
                 }
@@ -360,11 +400,11 @@ internal class HelperConnection(
         /** Called holding [lock]. Queues what is pending, waiting for credit and room as needed. */
         private fun send() {
             while (pendingSize > 0) {
-                while (credit == 0 || queuedBytes >= MAX_QUEUED_BYTES) {
+                while (credit == 0 || queuedFetchBytes >= maxQueuedFetchBytes) {
                     await()
                     open()
                 }
-                val count = minOf(pendingSize, credit)
+                val count = minOf(pendingSize, credit, maxQueuedFetchBytes - queuedFetchBytes)
                 val payload = pending.copyOf(count)
                 pending.copyInto(pending, 0, count, pendingSize)
                 pendingSize -= count
@@ -388,7 +428,8 @@ internal class HelperConnection(
 
         /** Twice what [SourceRelay] admits, since it can admit another fetch before the line of one that ended closes. */
         const val MAX_FETCH_STREAMS = 32
-        const val MAX_QUEUED_BYTES = 1024 * 1024
+        const val MAX_QUEUED_REQUEST_BYTES = 2 * 1024 * 1024
+        const val MAX_QUEUED_FETCH_BYTES = 1024 * 1024
         const val MAX_QUEUED_FRAMES = 4_096
         private const val CREDIT_STEP = HelperWire.WINDOW / 4
     }
