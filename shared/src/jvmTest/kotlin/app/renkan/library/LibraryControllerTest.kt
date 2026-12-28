@@ -8,6 +8,7 @@ import app.renkan.activation.PackageApproval
 import app.renkan.activation.Sha256
 import app.renkan.backup.CountingDispatcher
 import app.renkan.backup.RestoreDriver
+import app.renkan.backup.privateField
 import app.renkan.backup.until
 import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterAvailability.Changed
@@ -16,6 +17,7 @@ import app.renkan.library.ChapterAvailability.Unavailable
 import app.renkan.library.ChapterAvailability.Unresolved
 import app.renkan.library.ChapterAvailability.Unverified
 import app.renkan.library.LibraryActivity.Adding
+import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.FolderChildren
 import app.renkan.library.access.GrantStore
@@ -38,6 +40,7 @@ import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineStore
 import app.renkan.library.offline.OfflineStoreBusyException
 import app.renkan.library.offline.QueueFixture
+import app.renkan.library.offline.ReaderAdmission
 import app.renkan.library.offline.queueFixture
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
@@ -54,6 +57,11 @@ import app.renkan.library.storage.rows
 import app.renkan.library.storage.withRawConnection
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
+import app.renkan.reader.ReaderView
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -65,6 +73,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -87,6 +96,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -348,6 +358,92 @@ class LibraryControllerTest {
     private val LibraryState.chapters get() = editions.flatMap { it.chapters }
 
     private suspend fun Library.contents(): List<String> = withLibrary(databasePath) { it.contents() }
+
+    private fun Library.withReaders(
+        readerScope: CoroutineScope = scope,
+        open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it, PackageFormat.Apk) },
+    ): LibraryController {
+        val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        return LibraryController(
+            databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, readerScope, LocalChapterIndexer(), {},
+            PageReading(resources, DesktopPageImaging()), multipleReaders = true, open = open,
+        )
+    }
+
+    @Test
+    fun refusedRestoreAllowsAnOpenBeforeTheListingIsReleased() = library {
+        val controller = withReaders()
+        val listing = controller.RestoreListing()
+        try {
+            picker.choose(series())
+            val rows = controller.run { addFolder() }
+            assertNull(listing.write(rows.listingVersion - 1, {}, { true }) { true })
+            val chapter = rows.chapters.first().id
+            assertEquals(chapter, controller.openReader(chapter)?.reader?.value?.chapterId)
+        } finally {
+            listing.release()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun closingAReaderDuringResetNotificationSkipsItAndStillNotifiesTheNextReader() = library {
+        val dispatcher = PausableDispatcher()
+        val controller = withReaders(CoroutineScope(scope.coroutineContext + dispatcher))
+        try {
+            archive("Series/Ch. 3.cbz", "3-1", "3-2")
+            picker.choose(series())
+            val chapters = controller.run { addFolder() }.chapters
+            val handles = chapters.map { assertNotNull(controller.openReader(it.id)) }
+            val (first, middle, last) = handles.map { handle ->
+                assertNotNull(handle.reader.value).also { reader ->
+                    reader.setViewport(400, 600)
+                    reader.view.first { it is ReaderView.Showing }
+                }
+            }
+            controller.openDatabase().write { writer ->
+                chapters.forEach { writer.resetReading(it.id, writer.readingProgress(it.id).generation) }
+            }
+            // Detach on the first notice, keeping the background close queued until the checks finish.
+            dispatcher.paused = true
+            val closed = scope.launch(Dispatchers.Unconfined) {
+                first.view.first { it is ReaderView.Showing && it.notice?.contains("reset") == true }
+                handles[1].close()
+            }
+            controller.showStored(null)
+            closed.join()
+            assertNull(handles[1].reader.value)
+            assertNull((middle.view.value as ReaderView.Showing).notice)
+            assertTrue("reset" in assertNotNull((last.view.value as ReaderView.Showing).notice))
+        } finally {
+            dispatcher.resume()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun aLookupDuringTheFinalMergeProbeReservesItsChapterUntilCancellation() = library {
+        val controller = withReaders()
+        val listing = controller.RestoreListing()
+        try {
+            val version = controller.idle().listingVersion
+            val sessions = controller.privateField("sessions") as ReaderAdmission
+            val chapter = ChapterId("outside")
+            lateinit var opening: Job
+            val accepted = listing.claim(version, probe = {
+                opening = scope.launch(start = CoroutineStart.UNDISPATCHED) { controller.openWhileWanted(chapter) }
+                assertEquals(setOf(chapter), sessions.open())
+            }, promote = { true }) { true }
+            assertNull(accepted)
+            opening.cancel()
+            opening.join()
+            assertTrue(sessions.open().isEmpty())
+            assertTrue(controller.readers.value.isEmpty())
+        } finally {
+            listing.release()
+            controller.close()
+        }
+    }
 
     @Test
     fun closingStopsReaderRequestsBeforeTheLibraryCloses() = library {
@@ -1982,6 +2078,67 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun closingWhileTheDatabaseOpensEndsLookupsButSavesAcceptedEdits() = library {
+        val opening = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val controller = withReaders { path ->
+            opening.complete(Unit)
+            release.await()
+            LibraryDatabase.open(path, PackageFormat.Apk)
+        }
+        try {
+            opening.await()
+            controller.createCategory("Later")
+            val lookup = scope.async(start = CoroutineStart.UNDISPATCHED) {
+                controller.openImportedReader(EditionId("outside"), "/1")
+            }
+            assertFalse(lookup.isCompleted)
+            val closing = controller.closeInBackground()
+            withTimeout(5_000) { lookup.join() }
+            release.complete(Unit)
+            withTimeout(5_000) { closing.join() }
+
+            val names = withLibrary(databasePath) { db -> db.read { reader -> reader.categories().map { it.name } } }
+            assertEquals(listOf("Later"), names)
+            assertNull(lookup.await())
+        } finally {
+            release.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun closingEndsAChapterLookupAndClosesADatabaseReturnedAfterCancellation() = library {
+        val opened = CompletableDeferred<LibraryDatabase>()
+        val release = CompletableDeferred<Unit>()
+        val controller = withReaders { path ->
+            val database = LibraryDatabase.open(path, PackageFormat.Apk)
+            opened.complete(database)
+            try {
+                release.await()
+            } catch (_: CancellationException) {
+                // The file already opened. Return it even if shutdown cancelled the open.
+            }
+            database
+        }
+        val database = opened.await()
+        try {
+            val chapter = ChapterId("outside")
+            controller.openChapter(chapter)
+            val sessions = controller.privateField("sessions") as ReaderAdmission
+            assertEquals(setOf(chapter), sessions.open())
+            val closing = controller.closeInBackground()
+            withTimeout(5_000) { closing.join() }
+            assertFalse(closing.isCancelled)
+            assertTrue(sessions.open().isEmpty())
+        } finally {
+            release.complete(Unit)
+            controller.close()
+        }
+        assertFailsWith<IllegalStateException> { database.read { Unit } }
+    }
+
+    @Test
     fun closingWhileTheDatabaseOpensWaitsUntilItsFileIsClosed() = library {
         val opening = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -2003,18 +2160,23 @@ class LibraryControllerTest {
                 }
             }
         }
-        val controller = open(database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
+        val controller = withReaders { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) }
         try {
             check(opening.await(10, SECONDS))
+            val chapter = ChapterId("outside")
+            controller.openChapter(chapter)
+            val sessions = controller.privateField("sessions") as ReaderAdmission
+            assertEquals(setOf(chapter), sessions.open())
             val closing = controller.closeInBackground()
-            delay(500)
-            assertFalse(closing.isCompleted, "Closing ended while the database was still opening")
+            withTimeout(5_000) { until { sessions.open().isEmpty() } }
+            assertNull(withTimeoutOrNull(500) { closing.join() }, "Closing ended while the database was still opening")
             release.countDown()
             closing.join()
             assertEquals(1, opened.get())
             assertEquals(0, connections.get())
         } finally {
             release.countDown()
+            controller.close()
         }
     }
 
