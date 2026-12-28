@@ -483,4 +483,56 @@ Each pull request and each push to `main` run these workflows:
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
 
-The Apple and Windows workflows can also be started manually from the Actions tab.
+The Apple and Windows workflows can also be started manually from the Actions tab. A pushed `v*` tag runs the Desktop release workflow, described under [Releases](#releases).
+
+## Releases
+
+The Desktop release workflow builds the desktop installers and drafts a GitHub Release. See [ADR 0045](adr/0045-desktop-distribution-through-github-releases.md) for why releases ship this way.
+
+| File | Built on | Signing |
+| --- | --- | --- |
+| `Renkan-<version>-macos-arm64.dmg` | macOS on Apple silicon | Ad-hoc, not notarized |
+| `Renkan-<version>-macos-x86_64.dmg` | macOS on Intel | Ad-hoc, not notarized |
+| `Renkan-<version>-windows-x64.msi` | Windows | None |
+| `SHA256SUMS` | Linux, from the three files above | None |
+
+### Cutting a release
+
+1. Pick a commit on `main` whose checks passed.
+2. Tag it `vMAJOR.MINOR.PATCH` and push the tag, for example `git tag v1.2.0 <commit>` and `git push origin v1.2.0`. The workflow passes the version without the `v` to Compose's `packageVersion`. MAJOR must be 1 to 255, MINOR 0 to 255 and PATCH 0 to 65535, because DMG and MSI packaging accept no other versions. The workflow stops before building for any other tag.
+3. When the workflow finishes, open the draft release, check that it has the three installers and `SHA256SUMS`, write the release notes and publish it.
+
+Starting the workflow manually from the Actions tab builds the same files and attaches them to the run as artifacts. It creates no release. From a branch, the files are named `dev-<commit>` and keep the build's default version, 1.0.0.
+
+To package a version locally, pass the same property: `./gradlew -Prenkan.packageVersion=1.2.0 :desktopApp:packageDmg`.
+
+### Checking a download
+
+Download `SHA256SUMS` with the installer into the same folder.
+
+On macOS, run this in that folder. It checks every listed file it finds and prints `OK` for each:
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing
+```
+
+On Windows, print the installer's hash in PowerShell and compare it with the installer's line in `SHA256SUMS`:
+
+```powershell
+(Get-FileHash .\Renkan-1.2.0-windows-x64.msi -Algorithm SHA256).Hash
+Get-Content .\SHA256SUMS
+```
+
+`Get-FileHash` prints the hash in capitals and `SHA256SUMS` lists it in lower case. The two values must match apart from case.
+
+### Opening the app
+
+The macOS app is ad-hoc signed and not notarized, so macOS refuses to open it the first time. Drag Renkan from the DMG to Applications and open it once. When macOS says it cannot check the app, open System Settings → Privacy & Security, scroll to Security and choose Open Anyway for Renkan, then confirm. Later launches open normally.
+
+The Windows installer is not signed. SmartScreen shows "Windows protected your PC" with an unknown publisher. Choose More info, then Run anyway.
+
+### Not done yet
+
+- A Developer ID certificate for the macOS app.
+- Notarization by Apple, which needs a Developer ID signature.
+- Authenticode signing of the Windows installer.
