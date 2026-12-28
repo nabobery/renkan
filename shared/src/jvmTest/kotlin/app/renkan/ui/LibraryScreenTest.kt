@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
@@ -28,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ComposeUiTest
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -866,6 +868,60 @@ class LibraryScreenTest {
             .requestFocus().performKeyInput { pressKey(Key.Enter) }
         onNodeWithText("Cancel").assertIsDisplayed().performClick()
         assertEquals(listOf("create Travel"), library.calls)
+    }
+
+    private val travel = LibraryCategory(CategoryId("travel"), "Fixture Travel", hidden = false)
+
+    private fun categoryNames(body: ComposeUiTest.(FakeLibrary) -> Unit) = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, categories = listOf(reading, travel)))
+        setContent { Box(Modifier.size(360.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+        onNodeWithContentDescription("Library menu").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Categories").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        body(library)
+    }
+
+    /** Opens the name dialog from [opener] with the keyboard, then closes it by Cancel, Escape or [save]. */
+    private fun ComposeUiTest.closeNameDialogEachWay(opener: () -> SemanticsNodeInteraction, save: () -> Unit) {
+        for (close in listOf("Cancel", "Escape", "Save")) {
+            opener().requestFocus().performKeyInput { pressKey(Key.Enter) }
+            val name = onNode(hasSetTextAction()).assertIsFocused()
+            when (close) {
+                "Cancel" -> onNodeWithText("Cancel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+                "Escape" -> name.performKeyInput { pressKey(Key.Escape) }
+                else -> save()
+            }
+            onNode(hasSetTextAction()).assertDoesNotExist()
+            opener().assertIsDisplayed().assertIsFocused()
+        }
+    }
+
+    @Test
+    fun closingTheAddCategoryDialogReturnsFocusToAddCategory() = categoryNames { library ->
+        closeNameDialogEachWay({ onNodeWithText("Add category") }) {
+            onNode(hasSetTextAction()).performTextInput("Comics")
+            onNodeWithText("Add").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(listOf("create Comics"), library.calls)
+    }
+
+    @Test
+    fun closingTheRenameDialogReturnsFocusToItsRenameButton() = categoryNames { library ->
+        closeNameDialogEachWay({ onNodeWithContentDescription("Rename Fixture Travel") }) {
+            onNode(hasSetTextAction()).performTextReplacement("Trips")
+            onNodeWithText("Rename").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    @Test
+    fun aCategoryRemovedWhileBeingRenamedReturnsFocusToAddCategory() = categoryNames { library ->
+        onNodeWithContentDescription("Rename Fixture Travel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).assertIsFocused()
+        library.state.value = library.state.value.copy(categories = listOf(reading))
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        onNodeWithContentDescription("Rename Fixture Travel").assertDoesNotExist()
+        onNodeWithText("Add category").assertIsDisplayed().assertIsFocused()
+        assertEquals(emptyList(), library.calls)
     }
 
     @Test

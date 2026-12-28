@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +43,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -57,18 +64,41 @@ internal val LibraryActionSize = Modifier.heightIn(min = 48.dp)
 
 @Composable
 internal fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
-    var creating by remember { mutableStateOf(false) }
-    if (creating) {
-        CategoryNameDialog(null, categories, library) { creating = false }
+    var naming by remember { mutableStateOf<Naming?>(null) }
+    var returnTo by remember { mutableStateOf<Naming?>(null) }
+    val list = rememberLazyListState()
+    val open = naming
+    val renamed = (open as? Naming.Rename)?.let { rename -> categories.firstOrNull { it.id == rename.categoryId } }
+    if (open == Naming.Add || renamed != null) {
+        CategoryNameDialog(renamed, categories, library) {
+            naming = null
+            returnTo = open
+        }
         return
+    }
+    if (open != null) SideEffect {
+        naming = null
+        returnTo = Naming.Add
+    }
+    val focusTarget = returnTo?.let { target ->
+        if (target is Naming.Rename && categories.none { it.id == target.categoryId }) Naming.Add else target
+    }
+    val renameIndex = (focusTarget as? Naming.Rename)?.let { target -> categories.indexOfFirst { it.id == target.categoryId } }
+    if (renameIndex != null) LaunchedEffect(renameIndex, list) {
+        if (list.layoutInfo.visibleItemsInfo.none { it.index == renameIndex }) list.scrollToItem(renameIndex)
     }
     AlertDialog(
         onDismissRequest = { onDialog(null) },
         title = { Text("Categories") },
         text = {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories, key = { it.id.value }) { category ->
-                    CategoryRow(category, library, onDialog)
+                    CategoryRow(
+                        category, library, onDialog,
+                        returnFocus = focusTarget == Naming.Rename(category.id),
+                        onFocused = { returnTo = null },
+                        onRename = { naming = Naming.Rename(category.id) },
+                    )
                 }
                 item {
                     Text(
@@ -81,14 +111,40 @@ internal fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: 
             }
         },
         confirmButton = { TextButton(modifier = LibraryActionSize, onClick = { onDialog(null) }) { Text("Done") } },
-        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = { creating = true }) { Text("Add category") } },
+        dismissButton = {
+            val focus = remember { FocusRequester() }
+            if (focusTarget == Naming.Add) LaunchedEffect(focus) {
+                focus.requestFocus()
+                returnTo = null
+            }
+            TextButton(modifier = LibraryActionSize.focusRequester(focus), onClick = { naming = Naming.Add }) { Text("Add category") }
+        },
     )
+}
+
+/** The button that opened the name dialog, which takes focus back when the dialog closes. */
+private sealed interface Naming {
+    data object Add : Naming
+
+    data class Rename(val categoryId: CategoryId) : Naming
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
+private fun CategoryRow(
+    category: LibraryCategory,
+    library: LocalLibrary,
+    onDialog: (LibraryDialog?) -> Unit,
+    returnFocus: Boolean,
+    onFocused: () -> Unit,
+    onRename: () -> Unit,
+) {
     val visibility = if (category.hidden) "Unhide" else "Hide"
+    val renameFocus = remember { FocusRequester() }
+    if (returnFocus) LaunchedEffect(renameFocus) {
+        renameFocus.requestFocus()
+        onFocused()
+    }
     ElevatedCard(Modifier.fillMaxWidth()) {
         Text(
             category.name,
@@ -99,8 +155,8 @@ private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDial
         )
         FlowRow {
             TextButton(
-                onClick = { onDialog(LibraryDialog.RenameCategory(category.id)) },
-                modifier = LibraryActionSize.semantics { contentDescription = "Rename ${category.name}" },
+                onClick = onRename,
+                modifier = LibraryActionSize.focusRequester(renameFocus).semantics { contentDescription = "Rename ${category.name}" },
             ) { Text("Rename") }
             TextButton(
                 onClick = {
@@ -132,6 +188,11 @@ internal fun CategoryNameDialog(category: LibraryCategory?, categories: List<Lib
     }
     AlertDialog(
         onDismissRequest = onDone,
+        modifier = Modifier.onPreviewKeyEvent {
+            if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            onDone()
+            true
+        },
         title = { Text("$action category") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {

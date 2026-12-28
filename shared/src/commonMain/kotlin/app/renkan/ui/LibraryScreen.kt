@@ -139,8 +139,6 @@ internal sealed interface LibraryDialog {
 
     data class EditionCategories(val editionId: EditionId) : LibraryDialog
 
-    data class RenameCategory(val categoryId: CategoryId) : LibraryDialog
-
     data object Outside : LibraryDialog
 
     data class ChangeCategory(val categoryId: CategoryId, val delete: Boolean) : LibraryDialog
@@ -1123,14 +1121,6 @@ private fun LibraryDialogs(
         LibraryDialog.ManageCategories -> ManageCategoriesDialog(state.categories, library, onDialog)
         is LibraryDialog.EditionCategories -> {
             if (detail != null) EditionCategoriesDialog(detail, state.categories, library) { onDialog(null) }
-        }
-        is LibraryDialog.RenameCategory -> {
-            val category = state.categories.firstOrNull { it.id == dialog.categoryId }
-            if (category == null) {
-                SideEffect { onDialog(LibraryDialog.ManageCategories) }
-            } else {
-                CategoryNameDialog(category, state.categories, library) { onDialog(LibraryDialog.ManageCategories) }
-            }
         }
         is LibraryDialog.ChangeCategory -> CategoryChangeDialog(dialog.categoryId, dialog.delete, library) {
             onDialog(LibraryDialog.ManageCategories)
