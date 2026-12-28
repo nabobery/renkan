@@ -18,7 +18,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(23, connection.long("PRAGMA user_version"))
+            assertEquals(24, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -27,7 +27,7 @@ class LibrarySchemaTest {
                     "disconnected_imported_edition_text", "disconnected_imported_saved_search", "disconnected_imported_source",
                     "disconnected_remote_chapter", "disconnected_remote_chapter_group", "disconnected_remote_edition", "disconnected_saved_search",
                     "disconnected_saved_search_filter", "disconnected_saved_search_filter_step", "disconnected_series",
-                    "download_request", "download_rule", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
+                    "download_request", "download_rule", "edition", "edition_category", "edition_reading_layout", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
                     "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt",
@@ -717,16 +717,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 24")
+        rawExecute(path, "PRAGMA user_version = 25")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path, PackageFormat.Apk) }
 
-        assertEquals("The library uses schema version 24. This build supports version 23.", failure.message)
+        assertEquals("The library uses schema version 25. This build supports version 24.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(24, connection.long("PRAGMA user_version"))
+            assertEquals(25, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 23")
+        rawExecute(path, "PRAGMA user_version = 24")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -929,6 +929,57 @@ class LibrarySchemaTest {
             connection.execSQL("DELETE FROM edition WHERE id = 'g'")
             connection.execSQL("DELETE FROM download_rule WHERE edition_id = 'f'")
             connection.execSQL("DELETE FROM edition WHERE id = 'f'")
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun schemaRejectsReadingLayoutsThatBreakTheirRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val valid = listOf(
+            "INSERT INTO series (id, title) VALUES ('s', 'Series')",
+            "INSERT INTO edition (id, series_id) VALUES ('e', 's'), ('f', 's'), ('g', 's'), ('h', 's'), ('i', 's'), ('j', 's'), ('k', 's'), ('m', 's')",
+            "INSERT INTO edition_reading_layout VALUES ('e', 'continuous', 'top_to_bottom')",
+            "INSERT INTO edition_reading_layout VALUES ('f', 'single_page', 'left_to_right')",
+            "INSERT INTO edition_reading_layout VALUES ('g', 'single_page', 'right_to_left')",
+            "INSERT INTO edition_reading_layout VALUES ('h', 'single_page', 'top_to_bottom')",
+            "INSERT INTO edition_reading_layout VALUES ('i', 'two_pages', 'left_to_right')",
+            "INSERT INTO edition_reading_layout VALUES ('j', 'two_pages', 'right_to_left')",
+            "INSERT INTO edition_reading_layout VALUES ('k', 'two_pages', 'top_to_bottom')",
+        )
+        val invalid = mapOf(
+            "second layout for one edition" to "INSERT INTO edition_reading_layout VALUES ('e', 'single_page', 'left_to_right')",
+            "missing edition" to "INSERT INTO edition_reading_layout VALUES ('missing', 'single_page', 'left_to_right')",
+            "no edition" to "INSERT INTO edition_reading_layout VALUES (NULL, 'single_page', 'left_to_right')",
+            "blob as edition" to "INSERT INTO edition_reading_layout VALUES (x'6d', 'single_page', 'left_to_right')",
+            "missing mode" to "INSERT INTO edition_reading_layout VALUES ('m', NULL, 'left_to_right')",
+            "missing direction" to "INSERT INTO edition_reading_layout VALUES ('m', 'single_page', NULL)",
+            "continuous left to right" to "INSERT INTO edition_reading_layout VALUES ('m', 'continuous', 'left_to_right')",
+            "continuous right to left" to "INSERT INTO edition_reading_layout VALUES ('m', 'continuous', 'right_to_left')",
+            "unknown mode" to "INSERT INTO edition_reading_layout VALUES ('m', 'webtoon', 'top_to_bottom')",
+            "empty mode" to "INSERT INTO edition_reading_layout VALUES ('m', '', 'top_to_bottom')",
+            "unknown direction for single page" to "INSERT INTO edition_reading_layout VALUES ('m', 'single_page', 'bottom_to_top')",
+            "unknown direction for two pages" to "INSERT INTO edition_reading_layout VALUES ('m', 'two_pages', '')",
+            "integer as mode" to "INSERT INTO edition_reading_layout VALUES ('m', 1, 'top_to_bottom')",
+            "updated into a continuous pair it refuses" to "UPDATE edition_reading_layout SET mode = 'continuous' WHERE edition_id = 'f'",
+            "edition deleted under its layout" to "DELETE FROM edition WHERE id = 'e'",
+        )
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            valid.forEach(connection::execSQL)
+            for ((case, sql) in invalid) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                val message = failure.message.orEmpty()
+                assertTrue(listOf("constraint failed", "cannot store").any { it in message }, "$case: $message")
+            }
+            assertEquals(7, connection.long("SELECT count(*) FROM edition_reading_layout"))
+            assertEquals("single_page|left_to_right", connection.rows("SELECT mode, direction FROM edition_reading_layout WHERE edition_id = 'f'").single())
+            connection.execSQL("UPDATE edition SET removed_at = 5 WHERE id = 'e'")
+            assertEquals(1, connection.long("SELECT count(*) FROM edition_reading_layout WHERE edition_id = 'e'"))
+            connection.execSQL("DELETE FROM edition WHERE id = 'm'")
+            connection.execSQL("DELETE FROM edition_reading_layout WHERE edition_id = 'f'")
+            connection.execSQL("DELETE FROM edition WHERE id = 'f'")
+            assertEquals(6, connection.long("SELECT count(*) FROM edition_reading_layout"))
         }
         assertEquals(emptyList(), integrityProblems(path))
     }

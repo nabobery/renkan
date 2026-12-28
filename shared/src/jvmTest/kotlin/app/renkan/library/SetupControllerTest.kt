@@ -74,6 +74,7 @@ class SetupControllerTest {
         withLibrary(path) {}
         rawExecute(
             path,
+            "DROP TABLE edition_reading_layout",
             "ALTER TABLE offline_copy DROP COLUMN eligible_since",
             "ALTER TABLE chapter_completion DROP COLUMN rereading",
             "PRAGMA user_version = 22",

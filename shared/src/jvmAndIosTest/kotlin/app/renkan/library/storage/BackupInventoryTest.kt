@@ -14,6 +14,7 @@ class BackupInventoryTest {
         "download_request" to "id chapter_id manifest_revision_id position sequence state reason attempts next_attempt_at origin requested_at",
         "device_setting" to "key value",
         "download_rule" to "edition_id only_unmetered new_chapters",
+        "edition_reading_layout" to "edition_id mode direction",
         "refresh_run" to "id trigger started_at finished_at notified",
         "refresh_result" to "run_id edition_id outcome new_chapters",
         "refresh_exclusion" to "edition_id",
