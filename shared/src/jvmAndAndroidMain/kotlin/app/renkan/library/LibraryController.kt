@@ -1596,12 +1596,13 @@ class LibraryController internal constructor(
     /**
      * Starts closing the library on its own scope, the first time it is called, and returns that
      * closing. From then on no chapter opens, no action starts, and no restore write or merge is
-     * accepted. Closing waits for an action admitted before it to end, for every chapter to close,
-     * including one whose closing started just before, so its last settled place is saved before the
-     * library closes, and for every change to the library's organization asked for before it started.
-     * It cancels and joins reader download requests. Before closing the database it waits for any
-     * restore write or merge accepted before then to finish. It cancels a database that is still
-     * opening and waits for that open to stop, closing the file if it opened anyway.
+     * accepted. Closing waits for every chapter to close, including one whose closing started just
+     * before, so its last settled place is saved before the library closes, and for every change to
+     * the library's organization asked for before it started, even when the database opens only
+     * meanwhile. It cancels and joins reader download requests, and cancels an action admitted before
+     * it. Once those changes and any restore write or merge accepted before then are saved, it cancels
+     * a database that is still opening and waits for that open to stop, then for the cancelled action
+     * to end, and closes the file if it opened anyway.
      * Later calls return the same job, so an application can quit once it completes without
      * waiting on its interface thread or closing twice.
      */
@@ -1617,12 +1618,15 @@ class LibraryController internal constructor(
         scope.launch(start = CoroutineStart.ATOMIC) {
             withContext(NonCancellable) {
                 closeReaders()
-                running?.cancelAndJoin()
+                // The action's cleanup waits for the database, so it is joined only once the open ended.
+                val action = running
+                action?.cancel()
                 edits.close()
                 editor.join()
                 synchronized(admission) { claim ?: activeRestoreWrite }?.await()
+                databaseOpening.cancelAndJoin()
+                action?.join()
                 serial.withLock {
-                    databaseOpening.cancelAndJoin()
                     retention?.close()
                     database.cancel()
                     if (!database.isCancelled) runCatching { database.await().close() }
