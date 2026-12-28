@@ -58,12 +58,15 @@ import app.renkan.library.storage.RepositoryId
 private val ExtensionStatus.hasMessage: Boolean
     get() = step != null || question != null || problem != null
 
-internal fun Sequence<ExtensionStatus>.firstAnnouncedPackage(): String? = firstOrNull {
-    it.hasMessage || (it.active != null && when (it.standing) {
+private val ExtensionStatus.hasStandingFailure: Boolean
+    get() = active != null && when (standing) {
         Standing.Damaged, Standing.Unreadable, Standing.Revoked -> true
         Standing.Usable, Standing.TurnedOff -> false
-    })
-}?.packageName
+    }
+
+/** A step, question or problem on any package goes before a standing failure, which stays on screen until it is resolved. */
+internal fun Sequence<ExtensionStatus>.firstAnnouncedPackage(): String? =
+    (firstOrNull { it.hasMessage } ?: firstOrNull { it.hasStandingFailure })?.packageName
 
 /** One of the person's extensions by its package name, whether or not a repository still lists it. */
 @Composable

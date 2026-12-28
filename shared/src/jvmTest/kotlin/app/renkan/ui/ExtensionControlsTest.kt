@@ -359,10 +359,15 @@ class ExtensionControlsTest {
         val question = ExtensionQuestion.Approve(id, "One", next, version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null)
         extensions.show(ExtensionStatus("app.Alpha", active = version(20), question = question))
         catalogOf(next) {
+            fun assertNoChangeRows() = listOf("Added:", "Removed:").forEach {
+                assertEquals(0, onAllNodesWithText(it, substring = true).fetchSemanticsNodes().size, it)
+            }
             assertShown("The previous source list is unavailable.")
             assertShown("Name 1 (en, ID 1)")
+            assertNoChangeRows()
             click("Next sources")
             assertShown("Name 7 (en, ID 7)")
+            assertNoChangeRows()
             click("Previous sources")
             assertShown("Name 1 (en, ID 1)")
             assertEquals(emptyList(), extensions.calls)

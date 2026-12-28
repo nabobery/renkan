@@ -827,6 +827,19 @@ class RepositoriesScreenTest {
     }
 
     @Test
+    fun aMessageOnALaterExtensionTakesTheAnnouncementFromAnEarlierStandingFailure() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true))
+        val revoked = ExtensionStatus("app.One", active = active.copy(packageName = "app.One"), standing = Standing.Revoked)
+        val failed = ExtensionStatus("app.Two", problem = ExtensionProblem.NotSaved)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(revoked, failed)))
+        ui(repositories, extensions) {
+            openRepositories()
+            assertShown("Its repository was removed")
+            assertOnlyAnnouncement("Renkan couldn't save that change.")
+        }
+    }
+
+    @Test
     fun yourExtensionsAnnouncesOnlyTheFirstProblemAndYieldsToANotice() {
         val repositories = FakeRepositories(RepositoriesState(loaded = true))
         val first = ExtensionStatus("app.One", problem = ExtensionProblem.NotSaved)
