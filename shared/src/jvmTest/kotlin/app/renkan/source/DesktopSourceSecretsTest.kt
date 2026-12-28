@@ -33,6 +33,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 class DesktopSourceSecretsTest {
     private val directory: Path = Files.createTempDirectory("source-secrets").resolve("secrets")
@@ -229,6 +230,7 @@ class DesktopSourceSecretsTest {
         store.lose()
 
         assertNull(secrets().read(one))
+        assertEquals(1, store.saves.get(), "A read never makes a key.")
         secrets().write(one, "again")
         assertEquals("again", secrets().read(one))
         assertNull(secrets().read(two))
@@ -299,8 +301,51 @@ class DesktopSourceSecretsTest {
         assertFailsWith<IOException> { secrets().write(one, "x".repeat(DesktopSourceSecrets.MAX_SECRET_BYTES + 1)) }
         assertEquals(emptyList(), files())
         assertEquals(0, store.loads.get())
+        assertFailsWith<IOException> { secrets().write(one, "\u00e9".repeat(DesktopSourceSecrets.MAX_SECRET_BYTES / 2 + 1)) }
+        assertEquals(emptyList(), files(), "Fewer characters than bytes are counted as bytes.")
         secrets().write(one, "x".repeat(DesktopSourceSecrets.MAX_SECRET_BYTES))
         assertEquals(DesktopSourceSecrets.MAX_SECRET_BYTES, secrets().read(one)?.length)
+    }
+
+    @Test
+    fun aSecretWithTooManyCharactersIsRefusedBeforeItWaitsOrIsEncoded() = runBlocking {
+        val secrets = secrets()
+        val loading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        store.loading = {
+            loading.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        val held = launch(Dispatchers.Default) { secrets.write(one, "secret") }
+        try {
+            assertTrue(loading.await(10, TimeUnit.SECONDS))
+            val tooLong = "x".repeat(DesktopSourceSecrets.MAX_SECRET_BYTES + 1)
+            val refused = withTimeoutOrNull(5_000) { runCatching { secrets.write(two, tooLong) }.exceptionOrNull() }
+            assertIs<IOException>(refused, "Counting characters needs neither the lock nor an encoded copy.")
+        } finally {
+            store.loading = {}
+            release.countDown()
+            held.join()
+        }
+        assertEquals("secret", secrets.read(one))
+        assertNull(secrets.read(two))
+    }
+
+    @Test
+    fun theLargestCookieJarALibraryCanHoldFitsExactly() = runBlocking {
+        val longestHost = { site: Int -> "s${site.toString().padStart(3, '0')}${"a".repeat(59)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}" }
+        assertEquals(253, longestHost(0).length)
+        assertNull(SiteOrigin.of("https://e${longestHost(0)}:65535"), "No host is longer.")
+        val names = ('!'..'~').filter { it !in "=;," }
+        val sites = (0 until SiteCookies.MAX_CHARS / names.size + 1).map { SiteOrigin.of("https://${longestHost(it)}:65535")!! }
+        assertTrue(sites.all { it.address.length == 267 })
+        val cookies = SiteCookies.signedIn(sites.associateWith { names.joinToString("; ") { "$it=" } })
+        val encoded = cookies.encode(AccountToken.random())
+        assertEquals(SiteCookies.MAX_CHARS, encoded.count { it == '\n' } - 2, "Every character a source may keep is its own cookie.")
+        assertEquals(DesktopSourceSecrets.MAX_SECRET_BYTES, encoded.encodeToByteArray().size)
+
+        secrets().write(one, encoded)
+        assertEquals(cookies, SiteCookies.decode(secrets().read(one)!!))
     }
 
     @Test

@@ -25,15 +25,25 @@ The file is named by the SHA-256 of the source's ID in lowercase hexadecimal, wi
 | 12 | A random nonce |
 | rest | The secret as UTF-8, encrypted, followed by the 16-byte tag |
 
-A secret may take up to 1 MiB as UTF-8. A larger write fails with an `IOException` before the store is asked or anything is written. A larger file is refused before it is read.
+A secret may take up to `MAX_SECRET_BYTES`, 4,440,115 bytes as UTF-8, which is the most `SiteCookies.encode` can write for cookies a library can hold:
+
+| Part | Bound | Characters |
+| --- | --- | --- |
+| Cookies | Names and values together take at most `SiteCookies.MAX_CHARS`, 16,384, and a name takes at least one, so there are at most 16,384 cookies. | 16,384 |
+| Each cookie's line | The site's address, two tabs and a newline. The longest address is `https://`, a host of 253 characters, the most `SourceServer` reads, and `:65535`: 267 characters. | 16,384 × 270 = 4,423,680 |
+| Frame | `site cookies 2` and a newline, a token of at most 32 characters and a newline, and `end` | 51 |
+
+Every one of these characters is ASCII, so the bytes equal the characters. `DesktopSourceSecretsTest` builds that largest jar and checks that it encodes to exactly the cap and comes back whole. A server key has no bound in the shared code, so on the desktop it gets this cap, a limit Android doesn't have; Android keeps a key of any length.
+
+A write with more characters than the cap fails with an `IOException` before the secret is encoded, the lock is awaited or the store is asked. One that has fewer characters but more bytes fails once encoded, before the store is asked or anything is written. A larger file is refused before it is read.
 
 ### Binding
 
-The additional authenticated data is the 5-byte header, the purpose `source sign-in` and the source's ID as UTF-8, each of the last two after its length as four bytes. A file copied or moved to another source's name, a header changed to another version, or a key made for another purpose fails the tag and reads as no secret. An ID that is blank or holds half of a surrogate pair is refused, since two such IDs could encode alike.
+The additional authenticated data is the 5-byte header, the purpose `source sign-in` and the source's ID as UTF-8, each of the last two after its length as four bytes. A file copied or moved to another source's name, a header changed to another version, or a key made for another purpose fails the tag and reads as no secret. An ID is checked with `requireIdentity`: one that is blank, holds a NUL character or holds half of a surrogate pair is refused, since such IDs could encode alike or be read back as another.
 
 ### Writing and access
 
-A write goes to `<name>.new`, which is synced and then moved over the file in one atomic step, and then the folder is synced where the system allows it. A save cut short leaves the secret before it, and the next write or deletion removes the leftover file. The folder is made with permissions `rwx------` and each file `rw-------` where the file system has POSIX permissions. One mutex serializes reads, writes and deletions, so a renewal and a sign-out never interleave, and each runs on `Dispatchers.IO`. Deleting needs no key, so signing out works while the store is locked. The key is asked for only when a file exists or a secret is written, and an instance keeps it in memory once read, so a run asks the store once.
+A write goes to `<name>.new`, which is synced and then moved over the file in one atomic step, and then the folder is synced where the system allows it. A save cut short leaves the secret before it, and the next write or deletion removes the leftover file. The folder is made with permissions `rwx------` and each file `rw-------` where the file system has POSIX permissions. Exactly one instance owns a folder. Its mutex serializes its reads, writes and deletions, so a renewal and a sign-out never interleave, and each runs on `Dispatchers.IO`. The mutex and the key it read belong to the instance, so a second instance on the same folder could interleave with the first. Deleting needs no key, so signing out works while the store is locked. The key is asked for only when a file exists or a secret is written, and an instance keeps it in memory once read, so a run asks the store once. A key removed from the store during a run keeps working for that instance until the next start.
 
 ### Missing versus locked
 

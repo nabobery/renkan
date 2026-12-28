@@ -39,6 +39,9 @@ import kotlinx.coroutines.withContext
  * A file that is damaged, of a format this version does not know, or encrypted with a key the store no longer holds
  * reads as no secret, so the person signs in again. A store that cannot answer now fails with
  * [SourceSecretsUnavailableException] and changes nothing. There is no fallback that keeps a secret any other way.
+ *
+ * Exactly one instance owns [directory]: the lock that serializes access and the key read from the store belong to the
+ * instance, so a second one on the same folder could interleave with it.
  */
 class DesktopSourceSecrets(private val directory: Path, private val keys: WrappingKeyStore) : SourceSecrets {
     private val files = Mutex()
@@ -52,18 +55,29 @@ class DesktopSourceSecrets(private val directory: Path, private val keys: Wrappi
         if (stored.size < HEADER.size + IV_BYTES + TAG_BITS / 8 || !stored.startsWith(HEADER)) return@access null
         val key = keptKey() ?: return@access null
         val cipher = cipher(id) { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, stored, HEADER.size, IV_BYTES)) }
-        try {
-            cipher.doFinal(stored, HEADER.size + IV_BYTES, stored.size - HEADER.size - IV_BYTES).decodeToString()
+        val plain = try {
+            cipher.doFinal(stored, HEADER.size + IV_BYTES, stored.size - HEADER.size - IV_BYTES)
         } catch (_: AEADBadTagException) {
             // Damaged, another source's, or encrypted with a key the store lost.
-            null
+            return@access null
+        }
+        try {
+            plain.decodeToString()
+        } finally {
+            plain.fill(0)
         }
     }
 
-    override suspend fun write(id: SourceInstanceId, secret: String) = access(id) { name ->
+    override suspend fun write(id: SourceInstanceId, secret: String) {
+        // Each character takes a byte or more, so this refuses before anything is encoded or waits for the lock.
+        if (secret.length > MAX_SECRET_BYTES) throw tooLarge()
+        writeEncoded(id, secret)
+    }
+
+    private suspend fun writeEncoded(id: SourceInstanceId, secret: String) = access(id) { name ->
         val plain = secret.encodeToByteArray()
         try {
-            if (plain.size > MAX_SECRET_BYTES) throw IOException("The secret is too large to keep.")
+            if (plain.size > MAX_SECRET_BYTES) throw tooLarge()
             val key = keptKey() ?: newKey()
             val iv = ByteArray(IV_BYTES).also(random::nextBytes)
             val sealed = cipher(id) { init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv)) }.doFinal(plain)
@@ -87,7 +101,13 @@ class DesktopSourceSecrets(private val directory: Path, private val keys: Wrappi
             return null
         }
         if (!attributes.isRegularFile || attributes.size() > MAX_FILE_BYTES) return null
-        return Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readNBytes(MAX_FILE_BYTES + 1) }.takeIf { it.size <= MAX_FILE_BYTES }
+        val bytes = try {
+            Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readNBytes(MAX_FILE_BYTES + 1) }
+        } catch (_: NoSuchFileException) {
+            // Deleted since its attributes were read.
+            return null
+        }
+        return bytes.takeIf { it.size <= MAX_FILE_BYTES }
     }
 
     /** Writes [content] beside the file [name] and moves it in place, so a save cut short leaves the one before. */
@@ -162,8 +182,19 @@ class DesktopSourceSecrets(private val directory: Path, private val keys: Wrappi
     }
 
     companion object {
-        /** The most bytes of one secret, as UTF-8. */
-        const val MAX_SECRET_BYTES = 1 shl 20
+        /** `https://`, a host of 253 characters, which is the longest `SourceServer` reads, and `:65535`. */
+        private const val LONGEST_SITE_ADDRESS = 8 + 253 + 6
+
+        /** `site cookies 2` and a newline, a token of 32 characters and a newline, and `end`. */
+        private const val COOKIE_FRAME_CHARS = 15 + 33 + 3
+
+        /**
+         * The most bytes of one secret, as UTF-8: what [SiteCookies.encode] writes at most. Each of its
+         * [SiteCookies.MAX_CHARS] characters may be a cookie of its own, on a line with the longest site address, two
+         * tabs and a newline. The header, the longest token and the footer come on top. A server key has no bound of
+         * its own and gets this one on the desktop only.
+         */
+        const val MAX_SECRET_BYTES = SiteCookies.MAX_CHARS * (LONGEST_SITE_ADDRESS + 3) + SiteCookies.MAX_CHARS + COOKIE_FRAME_CHARS
 
         private const val IV_BYTES = 12
         private const val TAG_BITS = 128
@@ -188,6 +219,8 @@ class DesktopSourceSecrets(private val directory: Path, private val keys: Wrappi
 
         private fun ownerOnly(directory: Path, permissions: String): Array<FileAttribute<*>> =
             if ("posix" in directory.fileSystem.supportedFileAttributeViews()) arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(permissions))) else emptyArray()
+
+        private fun tooLarge() = IOException("The secret is too large to keep.")
 
         private fun ByteArray.startsWith(prefix: ByteArray) = size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
     }
