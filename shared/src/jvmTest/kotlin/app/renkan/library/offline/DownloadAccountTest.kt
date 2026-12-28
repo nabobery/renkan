@@ -18,6 +18,7 @@ import app.renkan.source.AccountChangedException
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.FakeSecrets
+import app.renkan.source.KeyStoreProblem
 import app.renkan.source.ScriptedBody
 import app.renkan.source.SiteCookies
 import app.renkan.source.SourceAccess
@@ -316,6 +317,31 @@ class DownloadAccountTest {
 
                 untilDownloaded(chapter)
                 assertEquals(listOf(0, 1, 2), kept(chapter), "the person was asked once")
+            }
+        }
+    }
+
+    @Test
+    fun aDownloadAfterAStartWaitsForALockedKeyStoreWithoutSpendingAnAttempt() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val chapter = withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                val (chapter) = chapters(source())
+                enqueue(chapter)
+                chapter
+            }
+        }
+        secrets.locked = KeyStoreProblem.Locked
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                start()
+                untilStatus(chapter, DownloadStatus.Waiting(DownloadWait.SourceUnavailable))
+                assertEquals(0, request(chapter)!!.attempts)
+                assertEquals(emptyList(), requested)
+
+                secrets.locked = null
+                queue.sourcesHaveChanged()
+                untilDownloaded(chapter)
             }
         }
     }

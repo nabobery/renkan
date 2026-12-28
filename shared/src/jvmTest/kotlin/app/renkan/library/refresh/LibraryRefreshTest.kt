@@ -489,6 +489,29 @@ class LibraryRefreshTest {
     }
 
     @Test
+    fun aScheduledRefreshAfterAStartAsksALockedKeyStoreOncePerSourceAndGoesOnOnceItIsUnlocked() = refreshTest {
+        val instances = listOf(source(0), source(1))
+        val titles = instances.flatMap { source -> listOf(title(source, "/a"), title(source, "/b"), title(source, "/c")) }
+        // As after a start: nothing runs, and no account was read yet.
+        sessions.end { true }
+        val started = SourceGateway({ db }, SourceSessions(runner, scope, idle = 50.milliseconds), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets) {}
+        val scheduled = LibraryRefresh({ db }, started, network, batteryLow, scope, clock) {}
+        secrets.locked = KeyStoreProblem.Locked
+        val before = secrets.storeReads.get()
+        listen()
+
+        val locked = assertIs<RefreshEnd.Finished>(scheduled.refresh(RefreshTrigger.Scheduled))
+
+        assertEquals(order(titles).map { RefreshResult(it, RefreshOutcome.SourceUnavailable) }, results(locked.run))
+        assertEquals(instances.size, secrets.storeReads.get() - before)
+        assertEquals(emptyList(), asked)
+
+        secrets.locked = null
+        val unlocked = assertIs<RefreshEnd.Finished>(scheduled.refresh(RefreshTrigger.Manual))
+        assertEquals(order(titles).map { RefreshResult(it, RefreshOutcome.Refreshed, 1) }, results(unlocked.run))
+    }
+
+    @Test
     fun aTitleTheForegroundInterruptedIsAskedAgainAndRecordedOnce() = refreshTest {
         val (background, foreground) = listOf(source(0), source(1))
         val edition = title(background, "/a")
