@@ -32,6 +32,11 @@ Renkan changed the headings, source rows and actions to show availability and in
 
 The Apache License 2.0 is at https://www.apache.org/licenses/LICENSE-2.0.
 
+Renkan's Android and desktop apps include:
+
+- OkHttp 5.5.0 (https://github.com/lysine-dev/okhttp). Apache License 2.0.
+- Okio 3.18.1 (https://github.com/lysine-dev/okio). Apache License 2.0.
+
 Renkan's Android app includes this library, which extensions share:
 
 - jsoup 1.22.2 (https://jsoup.org). MIT License. Copyright (c) 2009-2026 Jonathan Hedley <https://jsoup.org/>.
