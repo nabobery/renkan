@@ -44,9 +44,16 @@ internal class HelperConnection(
     private val fetchStreams = HashMap<Int, FetchStream>()
     private var opened = false
 
-    /** Every call ID up to this one was used. Those above it that were are in [usedAbove], which stays small as IDs are used in about the order they are taken. */
+    /**
+     * Every call ID up to this one counts as used. Those above it that were are in [usedAbove], which
+     * stays small as IDs are used in about the order they are taken. An ID taken but never used would
+     * keep it growing, so past [MAX_REMEMBERED_CALLS] the floor moves up and such IDs are refused.
+     */
     private var usedUpTo = 0
     private val usedAbove = HashSet<Int>()
+
+    /** How many call IDs above the floor are kept, for tests. */
+    val rememberedCalls: Int get() = synchronized(lock) { usedAbove.size }
     private var lastFetch = 0
     private var greeted = false
     private var fetches: HelperFetches? = null
@@ -83,6 +90,7 @@ internal class HelperConnection(
     /** Starts the source. Its answer comes on the line returned, and its fetches go to [fetches] from now on. */
     fun open(sourceId: SourceId, settings: Map<String, String>, fetches: HelperFetches): SourceLine = synchronized(lock) {
         check(!opened) { "The source was opened already." }
+        check(usedUpTo == 0 && usedAbove.isEmpty()) { "The source must be opened before any call." }
         val payload = HelperWire.open(sourceId, settings) ?: throw SourceFailure(SourceProblem.TooLarge, "Its settings are too large.")
         usable()
         roomFor(payload)
@@ -95,7 +103,7 @@ internal class HelperConnection(
     }
 
     fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine = synchronized(lock) {
-        require(number > 0 && !used(number)) { "Call $number was made already." }
+        if (number <= 0 || used(number)) throw SourceFailure(SourceProblem.Failed, "Call $number was made already, or came too late.")
         // Used even when refused, so no ID is left behind that [usedAbove] would have to keep.
         use(number)
         if (argument.size >= HelperWire.MAX_REQUEST) throw SourceFailure(SourceProblem.TooLarge)
@@ -132,7 +140,11 @@ internal class HelperConnection(
 
     private fun use(id: Int) {
         usedAbove += id
-        while (usedUpTo + 1 in usedAbove) usedAbove -= ++usedUpTo
+        while (true) {
+            while (usedUpTo + 1 in usedAbove) usedAbove -= ++usedUpTo
+            if (usedAbove.size <= MAX_REMEMBERED_CALLS) return
+            usedUpTo = usedAbove.min() - 1
+        }
     }
 
     /** Called holding [lock]. A helper that lets this much wait has stopped reading, so a call does not wait for it. */
@@ -425,6 +437,9 @@ internal class HelperConnection(
     companion object {
         /** Calls whose answer has not ended, those given up included. */
         const val MAX_CALLS = 32
+
+        /** Call IDs kept above the lowest unused one. Past them, IDs not yet used count as used. */
+        const val MAX_REMEMBERED_CALLS = 4 * MAX_CALLS
 
         /** Twice what [SourceRelay] admits, since it can admit another fetch before the line of one that ended closes. */
         const val MAX_FETCH_STREAMS = 32

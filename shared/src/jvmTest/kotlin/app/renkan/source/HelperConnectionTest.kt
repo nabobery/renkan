@@ -61,9 +61,9 @@ internal class HelperConnectionTest {
         }
     }
 
-    /** A pipe the helper stopped reading: the first write blocks until [release]. */
+    /** A pipe the helper stopped reading: the first write blocks the writer thread until [release]. */
     private class Stalled : OutputStream() {
-        val stalled = CountDownLatch(1)
+        val stalled = CompletableDeferred<Unit>()
         private val released = CountDownLatch(1)
 
         fun release() = released.countDown()
@@ -71,7 +71,7 @@ internal class HelperConnectionTest {
         override fun write(byte: Int) = write(byteArrayOf(byte.toByte()), 0, 1)
 
         override fun write(bytes: ByteArray, offset: Int, length: Int) {
-            stalled.countDown()
+            stalled.complete(Unit)
             released.await()
         }
     }
@@ -107,18 +107,51 @@ internal class HelperConnectionTest {
         val connection = connection().apply { start() }
         val second = connection.call(2, SourceCall.Popular, byteArrayOf(2))
         val first = connection.call(1, SourceCall.Popular, byteArrayOf(1))
-        assertFailsWith<IllegalArgumentException> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
+        assertFailsWith<SourceFailure> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
         feed.send(
             HelperFrame(HelperFrameType.Answer, 1, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 1),
             HelperFrame(HelperFrameType.Answer, 2, framed(byteArrayOf(2))), HelperFrame(HelperFrameType.AnswerEnd, 2),
         )
         assertContentEquals(byteArrayOf(1), FramedInput(first.input).readAtMost(16))
         assertContentEquals(byteArrayOf(2), FramedInput(second.input).readAtMost(16))
-        assertFailsWith<IllegalArgumentException> { connection.call(2, SourceCall.Popular, byteArrayOf(2)) }
+        assertFailsWith<SourceFailure> { connection.call(2, SourceCall.Popular, byteArrayOf(2)) }
         assertFalse(lost.isCompleted)
 
         feed.send(HelperFrame(HelperFrameType.AnswerEnd, 1))
         assertEquals("Call 1 had its answer ended already.", assertIs<HelperProtocolException>(lost.await()).message)
+    }
+
+    @Test
+    fun aCallNumberHeldBackForeverLeavesABoundedHistory() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        // Number 1 is taken but never called, as by a caller cancelled in between.
+        val last = HelperConnection.MAX_REMEMBERED_CALLS + 10
+        for (number in 2..last) {
+            connection.call(number, SourceCall.Popular, byteArrayOf(1))
+            feed.send(HelperFrame(HelperFrameType.AnswerEnd, number))
+            until { connection.usage.calls == 0 }
+            assertTrue(connection.rememberedCalls <= HelperConnection.MAX_REMEMBERED_CALLS, "$number")
+        }
+        // The history moved past it, so it is refused now, as is every number used again.
+        assertFailsWith<SourceFailure> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
+        assertFailsWith<SourceFailure> { connection.call(2, SourceCall.Popular, byteArrayOf(1)) }
+        assertFailsWith<SourceFailure> { connection.call(last, SourceCall.Popular, byteArrayOf(1)) }
+        connection.call(last + 1, SourceCall.Popular, byteArrayOf(1))
+        assertFalse(lost.isCompleted)
+    }
+
+    @Test
+    fun anOpenAfterACallIsRefused() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        repeat(HelperConnection.MAX_CALLS) { connection.call(it + 1, SourceCall.Popular, byteArrayOf(1)) }
+        val fetches = object : HelperFetches {
+            override fun fetch(number: Int, request: ByteArray, line: SourceLine) = line.close()
+            override fun abort(number: Int) = Unit
+        }
+        assertFailsWith<IllegalStateException> { connection.open(SourceId(1), emptyMap(), fetches) }
+        assertEquals(HelperConnection.MAX_CALLS, connection.usage.calls)
     }
 
     @Test
@@ -152,6 +185,7 @@ internal class HelperConnectionTest {
             assertFalse(lost.isCompleted)
         } finally {
             connection.shutdown(IOException("The test ended."))
+            feed.end()
             output.release()
         }
     }
@@ -174,19 +208,26 @@ internal class HelperConnectionTest {
             output.stalled.await()
             feed.send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.org/", emptyList(), null).toBytes()))
             val fetch = line.await()
-            val writing = thread(isDaemon = true) {
-                runCatching {
-                    fetch.output.write(ByteArray(200_000))
-                    fetch.output.flush()
-                }
+            val ended = CompletableDeferred<Result<Unit>>()
+            thread(isDaemon = true) {
+                ended.complete(
+                    runCatching {
+                        fetch.output.write(ByteArray(200_000))
+                        fetch.output.flush()
+                    },
+                )
             }
             until { connection.usage.queuedFetchBytes == 100_000 }
             // It waits for room rather than going past it.
             delay(200)
             assertEquals(100_000, connection.usage.queuedFetchBytes)
-            assertTrue(writing.isAlive)
+            assertFalse(ended.isCompleted)
+
+            connection.shutdown(IOException("The test ended."))
+            assertIs<IOException>(ended.await().exceptionOrNull())
         } finally {
             connection.shutdown(IOException("The test ended."))
+            feed.end()
             output.release()
         }
     }

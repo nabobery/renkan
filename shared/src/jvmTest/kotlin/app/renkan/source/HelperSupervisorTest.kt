@@ -303,8 +303,8 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     fun aCallAfterAnEpochEndedNeverReachesTheNextHelper() = test {
         val supervisor = HelperSupervisor(Scripted("flood", "echo"), limits)
         val stale = supervisor.start()
-        assertFailsWith<IOException> { stale.call(1, SourceCall.Popular, byteArrayOf(1)).input.readBytes() }
-        assertTrue(stale.awaitExit())
+        stale.call(1, SourceCall.Popular, byteArrayOf(1))
+        assertBrokeTheProtocol(stale, "Call 1 sent more than its credit.")
 
         val guest = supervisor.start()
         assertEquals(stale.epochNumber + 1, guest.epochNumber)
