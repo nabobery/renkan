@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
@@ -97,7 +98,7 @@ class DesktopEncryptedBackupsTest {
         store: SecretStore = keys,
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
+        val library = LibraryController(databasePath, PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope)

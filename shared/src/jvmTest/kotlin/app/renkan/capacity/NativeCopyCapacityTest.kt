@@ -17,6 +17,7 @@ import app.renkan.backup.forget
 import app.renkan.backup.keep
 import app.renkan.backup.loadOrNull
 import app.renkan.backup.platformSecretStore
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -122,12 +123,12 @@ internal object NativeCopyTrial {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val driver = SnapshotDriver()
         val library = LibraryController(
-            path, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {},
+            path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {},
             PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), 16 * MIB)), DesktopPageImaging()),
-            open = { LibraryDatabase.open(it, driver) },
+            open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
         )
         val target = root.resolve("target.db")
-        val destination = LibraryController(target.toString(), PathDocuments(), picker, NoGrants, scope)
+        val destination = LibraryController(target.toString(), PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope)
         val folder = Files.createDirectory(root.resolve("copies"))
         val probe = DesktopProbe()
         val sampler = Sampler(probe, target, folder)

@@ -9,6 +9,7 @@ import app.renkan.activation.Standing
 import app.renkan.catalog.CatalogDecoder
 import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchState
 import app.renkan.library.Agreement
@@ -89,7 +90,7 @@ class WebsiteControllerTest {
         @Volatile var whenChecked: suspend () -> Unit = {}
         val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
         private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
-        val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
+        val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
         @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
         val installed = MutableStateFlow(ExtensionsState(loaded = true))
         val sources = SourceController(
@@ -163,7 +164,7 @@ class WebsiteControllerTest {
 
     private fun LibraryWriter.approveSite(versionCode: Long = 1) {
         val id = listSite(versionCode)
-        val version = PackageApproval(id, packageName, SourceFixture.signer, versionCode, SourceFixture.digest(versionCode))
+        val version = PackageApproval(id, packageName, SourceFixture.signer, versionCode, SourceFixture.digest(versionCode), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
         activation.activate(version)
     }

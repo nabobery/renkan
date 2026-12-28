@@ -8,6 +8,7 @@ import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.TreeAccess
 import app.renkan.library.access.TreeJournal
 import app.renkan.library.index.withBlockingCalls
@@ -136,7 +137,7 @@ class TreeScheduleDeviceTest {
     }
 
     private suspend fun <T> database(file: File, block: suspend (LibraryDatabase) -> T): T {
-        val db = LibraryDatabase.open(file.path)
+        val db = LibraryDatabase.open(file.path, PackageFormat.Apk)
         try {
             return block(db)
         } finally {

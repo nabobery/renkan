@@ -9,6 +9,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterPages
@@ -763,7 +764,7 @@ class ReaderSessionTest {
     fun furthestPlaceSettledWhileASaveWaitsIsStoredWithTheLatestPlace() = runBlocking {
         val path = directory.resolve("library.db").toString()
         val chapter = LocalChapterImport("local/Strip.cbz", "1", null, listOf(LocalPageImport("1.png", 0, "a".repeat(64), size = PageSize(800, 10_000, 100))), kind = ChapterKind.Archive)
-        val (id, revision) = LibraryDatabase.open(path).let { db ->
+        val (id, revision) = LibraryDatabase.open(path, PackageFormat.Apk).let { db ->
             try {
                 val imported = db.write { it.importEdition(LocalEditionImport("Strip", null, null, listOf(chapter))) }.chapters.single()
                 imported.chapterId to db.read { it.manifestRevisions(imported.chapterId).last() }
@@ -771,7 +772,7 @@ class ReaderSessionTest {
                 db.close()
             }
         }
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         val saving = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
         val session = ReaderSession(
@@ -804,7 +805,7 @@ class ReaderSessionTest {
             db.close()
         }
 
-        val stored = LibraryDatabase.open(path).let { reopened ->
+        val stored = LibraryDatabase.open(path, PackageFormat.Apk).let { reopened ->
             try {
                 reopened.read { it.readingProgress(id) }
             } finally {

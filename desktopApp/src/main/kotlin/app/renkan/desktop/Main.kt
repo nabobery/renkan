@@ -17,6 +17,7 @@ import androidx.compose.ui.window.rememberWindowState
 import app.renkan.backup.DesktopBackupExports
 import app.renkan.backup.DesktopRestores
 import app.renkan.backup.DesktopScheduledBackups
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
@@ -83,6 +84,7 @@ private fun openLibrary(data: Path) {
     )
     library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
+        packageFormat = PackageFormat.Jar,
         documents = PathDocuments(),
         picker = picker,
         grants = NoGrants,

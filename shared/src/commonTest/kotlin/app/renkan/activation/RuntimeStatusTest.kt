@@ -1,12 +1,13 @@
 package app.renkan.activation
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.RepositoryId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class RuntimeStatusTest {
 
-    private val version = PackageApproval(RepositoryId("r"), RuntimePackage.NAME, Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)))
+    private val version = PackageApproval(RepositoryId("r"), RuntimePackage.NAME, Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)), PackageFormat.Apk)
     private val offers = listOf(RuntimeOffer(RepositoryId("r"), "One"))
 
     private fun status(

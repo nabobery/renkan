@@ -7,6 +7,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import app.renkan.backup.admitted
 import app.renkan.backup.generatedSearch
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.ImportFixture.attempt
 import app.renkan.library.storage.ImportFixture.chapter
 import app.renkan.library.storage.ImportFixture.restore
@@ -600,7 +601,7 @@ class ImportStorageTest {
         val driver = object : SQLiteDriver {
             override fun open(fileName: String): SQLiteConnection = BundledSQLiteDriver().open(fileName).also { connection = it }
         }
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             connection.prepare("PRAGMA max_page_count = ${connection.long("PRAGMA page_count") + 2}").use { it.step() }
             val large = restore(
                 listOf(title("/large", chapters = (1..2_000).map { chapter("/$it") })), storedCounts(ImportRecord.Title to 1, ImportRecord.Chapter to 2_000), emptyList(),

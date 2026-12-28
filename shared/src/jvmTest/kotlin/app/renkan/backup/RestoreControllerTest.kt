@@ -1,6 +1,7 @@
 package app.renkan.backup
 
 import androidx.sqlite.SQLiteException
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.proto
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
@@ -130,11 +131,11 @@ internal class RestoreFixture(
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val libraryScope = libraryDispatcher?.let { CoroutineScope(SupervisorJob() + it) } ?: scope
     var pickArchive: suspend () -> app.renkan.library.access.LocalDocument? = { error("Unexpected archive") }
-    val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
+    val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
         override suspend fun pickArchive() = pickArchive.invoke()
         override suspend fun pickFolder() = error("Unexpected folder")
     }, NoGrants, libraryScope, app.renkan.library.index.LocalChapterIndexer(), {}, reading,
-        open = { app.renkan.library.storage.LibraryDatabase.open(it, driver) })
+        open = { app.renkan.library.storage.LibraryDatabase.open(it, driver, PackageFormat.Apk) })
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
     var scratch = 1024L
@@ -1212,7 +1213,7 @@ class RestoreControllerTest {
     }
 
     private fun RestoreFixture.opening(open: suspend () -> app.renkan.library.storage.LibraryDatabase) =
-        LibraryController("$path.other", PathDocuments(), object : ChapterPicker {
+        LibraryController("$path.other", PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope, app.renkan.library.index.LocalChapterIndexer(), {}, open = { open() })

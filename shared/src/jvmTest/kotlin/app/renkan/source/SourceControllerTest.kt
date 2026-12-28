@@ -14,6 +14,7 @@ import app.renkan.activation.Standing
 import app.renkan.backup.CountingDispatcher
 import app.renkan.backup.RestoreDriver
 import app.renkan.backup.privateField
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
@@ -142,9 +143,9 @@ class SourceControllerTest {
         private val reading = PageReading(resources, DesktopPageImaging())
         val databasePath: String = root.resolve("library.db").toString()
         val library: LibraryController = LibraryController(
-            databasePath, PathDocuments(), NoPicker, NoGrants, scope,
+            databasePath, PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope,
             LocalChapterIndexer(), {}, reading, gateway, links = links?.invoke(this) ?: gateway,
-            open = { LibraryDatabase.open(it, driver) },
+            open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
         )
         val installed = MutableStateFlow(extensions)
         val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, CoroutineScope(scope.coroutineContext + dispatcher))

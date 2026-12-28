@@ -5,6 +5,7 @@ import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.activation.ActivePackages
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
@@ -126,6 +127,7 @@ class LinkSourceTest {
 
         val library: LibraryController = LibraryController(
             databasePath = databasePath,
+            packageFormat = PackageFormat.Apk,
             documents = PathDocuments(),
             picker = NoPicker,
             grants = NoGrants,
@@ -133,7 +135,7 @@ class LinkSourceTest {
             indexer = LocalChapterIndexer(),
             afterCommit = {},
             links = links?.invoke(this) ?: gateway,
-            open = { LibraryDatabase.open(it, driver) },
+            open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
         )
 
         /** A configured source whose ID the imported title's source key states, and its edition. */

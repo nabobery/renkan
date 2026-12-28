@@ -12,6 +12,7 @@ import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
 import app.renkan.catalog.CatalogFixtures.source
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceId
 import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
@@ -48,7 +49,7 @@ class RemoteLibraryTest {
     }
 
     private fun LibraryWriter.approve(id: RepositoryId, signer: Sha256 = key, versionCode: Long = 1): SourceOrigin {
-        val version = PackageApproval(id, packageName, signer, versionCode, Sha256(versionCode.toString().padStart(64, '0')))
+        val version = PackageApproval(id, packageName, signer, versionCode, Sha256(versionCode.toString().padStart(64, '0')), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
         activation.activate(version)
         return SourceOrigin(id, signer)
@@ -67,7 +68,7 @@ class RemoteLibraryTest {
         val id = catalog.repositories().firstOrNull { it.address == address }?.id ?: catalog.addRepository(address).also { added ->
             publish(added, otherKey, RuntimePackage.NAME, listOf(SourceId(1)))
         }
-        val version = PackageApproval(id, RuntimePackage.NAME, otherKey, versionCode, Sha256("f$versionCode".padStart(64, '0')))
+        val version = PackageApproval(id, RuntimePackage.NAME, otherKey, versionCode, Sha256("f$versionCode".padStart(64, '0')), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
         activation.activate(version)
         return id
@@ -801,7 +802,7 @@ class RemoteLibraryTest {
             val source = db.addSource()
             val ticket = db.read { it.remote.sourceTicket(source) }
             val candidate = PackageApproval(
-                checkNotNull(db.read { it.remote.source(source) }?.repositoryId), packageName, key, 2, Sha256("2".padStart(64, '0')),
+                checkNotNull(db.read { it.remote.source(source) }?.repositoryId), packageName, key, 2, Sha256("2".padStart(64, '0')), PackageFormat.Apk,
             )
             db.write { it.activation.startProbe(candidate, snapshot = 1) }
             db.write { it.activation.abandonProbe(candidate) }
@@ -957,7 +958,7 @@ class RemoteLibraryTest {
             val driver = object : SQLiteDriver {
                 override fun open(fileName: String): SQLiteConnection = BundledSQLiteDriver().open(fileName).also { connection = it }
             }
-            LibraryDatabase.open(path, driver).useThenClose { db ->
+            LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
                 assertFailsWith<IllegalStateException> {
                     db.write { writer ->
                         connection.execSQL("ROLLBACK")

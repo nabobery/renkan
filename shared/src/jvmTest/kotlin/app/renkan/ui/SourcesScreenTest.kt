@@ -44,6 +44,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
@@ -580,16 +581,39 @@ class SourcesScreenTest {
     }
 
     @Test
-    fun aTitleNoticeAndRefusedSitesShareOneLiveRegion() {
+    fun refusedSitesScrollAwayWhileTheTitleNoticeStaysPinnedAndAnnounced() {
         val website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!))
         val source = ready.copy(server = "", website = website)
         afterFailedRead(source) { sources ->
             val chapters = (1..50).map { RemoteChapterListing("/$it", "Chapter $it") }
             sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, chapters))) }
-            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Chapter 50"))
             val refused = website.copy(asked = listOf(SiteOrigin.of("https://images.example")!!))
             sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
-            assertAnnouncedWithReadFailure("It asked for 1 site you haven't allowed.")
+            val message = "It asked for 1 site you haven't allowed."
+            onAllNodes(polite).assertCountEquals(1)
+            onNode(polite and hasText(message)).assertDoesNotExist()
+            val sites = onNodeWithText(message).assertIsDisplayed()
+            assertTrue(sites.getUnclippedBoundsInRoot().bottom <= onNodeWithText("Home").getUnclippedBoundsInRoot().top)
+
+            onNodeWithText("Dismiss").requestFocus()
+            onRoot().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithContentDescription("Back to the list").assertIsFocused()
+            onRoot().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("Sites…").assertIsFocused().assertIsDisplayed()
+            onRoot().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("Add to library").assertIsFocused()
+            onNodeWithText("Dismiss").requestFocus()
+
+            val list = onNode(hasScrollToNodeAction())
+            list.performScrollToNode(hasText("Chapter 50"))
+            onNodeWithText("Chapter 50").assertIsDisplayed()
+            sites.assertDoesNotExist()
+            onNodeWithText("Sites…").assertDoesNotExist()
+            onNode(polite and hasText(readFailure)).assertIsDisplayed()
+            onNodeWithText("Dismiss").performClick()
+            list.performScrollToIndex(0)
+            onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(0)
+            sites.assertIsDisplayed()
             onNodeWithText("Sites…").assertIsDisplayed()
         }
     }

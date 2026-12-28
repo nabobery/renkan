@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -36,8 +37,10 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.ApprovalReason
+import app.renkan.activation.ExtensionProblem
 import app.renkan.activation.ExtensionQuestion
 import app.renkan.activation.ExtensionStatus
+import app.renkan.activation.ExtensionStep
 import app.renkan.activation.Extensions
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
@@ -51,6 +54,8 @@ import app.renkan.catalog.ContentKind
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.OpenedCatalog
 import app.renkan.catalog.OriginUse
+import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageHost
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryQuestion
 import app.renkan.catalog.SourceCatalog
@@ -72,7 +77,11 @@ import kotlinx.coroutines.flow.update
 @OptIn(ExperimentalTestApi::class)
 class RepositoriesScreenTest {
 
-    internal class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
+    internal class FakeRepositories(
+        state: RepositoriesState,
+        private val catalog: SourceCatalog? = null,
+        override val host: PackageHost = PackageHost.Android,
+    ) : SourceRepositories {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
         val answers = mutableListOf<Pair<RepositoryId, RepositoryQuestion>>()
@@ -124,7 +133,10 @@ class RepositoriesScreenTest {
     private class FakeExtensions(initial: ExtensionsState) : Extensions {
         override val state = MutableStateFlow(initial)
         override fun install(repositoryId: RepositoryId, packageName: String) = error("Unexpected install")
-        override fun answer(packageName: String, question: ExtensionQuestion, allow: Boolean) = error("Unexpected answer")
+        val answers = mutableListOf<Pair<ExtensionQuestion, Boolean>>()
+        override fun answer(packageName: String, question: ExtensionQuestion, allow: Boolean) {
+            answers += question to allow
+        }
         override fun check(packageName: String) = error("Unexpected check")
         override fun cancel(packageName: String) = error("Unexpected cancellation")
         override fun remove(packageName: String) = error("Unexpected removal")
@@ -532,6 +544,37 @@ class RepositoriesScreenTest {
     }
 
     @Test
+    fun onlyTheHostsArtifactIsGroupedUnderExtensions() {
+        val apk = extension("Phone", source(1, "phone", "en"))
+        val jar = extension("Computer", source(2, "computer", "en")).copy(apkUrl = "", jarUrl = "https://one.example/a.jar")
+        for ((host, supported, unsupported) in listOf(
+            Triple(PackageHost.Android, apk, jar),
+            Triple(PackageHost.Desktop, jar, apk),
+        )) {
+            val list = catalog.copy(packages = listOf(unsupported, supported))
+            val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list, host)
+            ui(repositories) {
+                openRepositories()
+                click("Show extensions")
+                scrollTo("Unsupported extensions")
+                val rows = listOf("Extensions", supported.name, "Unsupported extensions", unsupported.name)
+                val positions = rows.map { onNode(heading and hasText(it)).fetchSemanticsNode().positionInRoot.y }
+                assertEquals(positions.sorted(), positions, host.name)
+            }
+        }
+    }
+
+    @Test
+    fun refreshingTheListingHidesThePendingConsentBeforeExtensionStateCatchesUp() = withCatalogActions { repositories ->
+        repositories.state.update { state ->
+            val refreshed = checkNotNull(state.opened).copy(snapshot = 2)
+            state.copy(repositories = listOf(one.copy(snapshot = 2)), opened = refreshed)
+        }
+        assertShown("Package: app.Pending")
+        assertAbsent("Approve and try")
+    }
+
+    @Test
     fun unsupportedListingsKeepAllReasonsAndSourceDetails() {
         val unsupported = extension("Future", source(0, "reserved", "en"), library = "1.7").copy(apkUrl = "")
         val list = catalog.copy(packages = listOf(unsupported))
@@ -709,8 +752,113 @@ class RepositoriesScreenTest {
         }
     }
 
-    private val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)))
+    private val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)), PackageFormat.Apk)
     private val installed = ExtensionStatus(active.packageName, active = active)
+
+    private fun ComposeUiTest.assertOnlyAnnouncement(text: String) {
+        assertShown(text)
+        onNode(polite and hasText(text, substring = true)).assertIsDisplayed()
+        onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(1)
+    }
+
+    @Test
+    fun onlyPackagesInTheFilteredCatalogCanAnnounceProblems() {
+        val state = RepositoriesState(loaded = true, repositories = listOf(one), choices = ContentChoices(languages = setOf("en")))
+        val repositories = FakeRepositories(state, catalog)
+        val shown = ExtensionStatus("app.Future", problem = ExtensionProblem.NotSaved)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(shown)))
+        ui(repositories, extensions) {
+            openRepositories()
+            click("Show extensions")
+            for (name in listOf("app.Nihongo", "app.Grown", "app.Elsewhere")) {
+                val hidden = ExtensionStatus(name, problem = ExtensionProblem.NotOffered)
+                extensions.state.update { it.copy(extensions = listOf(hidden, shown)) }
+                assertOnlyAnnouncement("Renkan couldn't save that change.")
+            }
+        }
+    }
+
+    @Test
+    fun suppressedCatalogQuestionsDoNotTakeTheAnnouncement() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val question = ExtensionQuestion.ContactOrigin(one.id, "One", OriginUse.Package, "https://files.example", one.snapshot)
+        val problem = installed.copy(problem = ExtensionProblem.NotSaved)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(problem)))
+        ui(repositories, extensions) {
+            openRepositories()
+            click("Show extensions")
+            for (stale in listOf(question.copy(snapshot = 0), question.copy(repositoryId = RepositoryId("other")))) {
+                val asked = ExtensionStatus("app.Alpha", question = stale)
+                extensions.state.update { it.copy(extensions = listOf(asked, problem)) }
+                assertOnlyAnnouncement("Renkan couldn't save that change.")
+                extensions.state.update { it.copy(extensions = listOf(asked.copy(problem = ExtensionProblem.NotOffered), problem)) }
+                assertOnlyAnnouncement("The repository changed meanwhile.")
+            }
+        }
+    }
+
+    @Test
+    fun theCatalogAnnouncesStandingFailuresUnlessTheCardHasAHigherPriorityMessage() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true))
+        ui(repositories, extensions) {
+            openRepositories()
+            click("Show extensions")
+            fun show(status: ExtensionStatus) = extensions.state.update { it.copy(extensions = listOf(status)) }
+            show(installed.copy(standing = Standing.TurnedOff))
+            assertShown("Its repository is turned off")
+            onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(0)
+            val damaged = installed.copy(standing = Standing.Damaged)
+            show(damaged)
+            assertOnlyAnnouncement("Its file is damaged or missing")
+            show(installed.copy(standing = Standing.Unreadable))
+            assertOnlyAnnouncement("Renkan couldn't read its file when it started")
+            show(installed.copy(standing = Standing.Revoked))
+            assertOnlyAnnouncement("Its repository was removed")
+            val failed = damaged.copy(problem = ExtensionProblem.NotSaved)
+            show(failed)
+            assertOnlyAnnouncement("Renkan couldn't save that change.")
+            val asked = failed.copy(question = ExtensionQuestion.ContactOrigin(one.id, "One", OriginUse.Package, "https://files.example", one.snapshot))
+            show(asked)
+            assertOnlyAnnouncement("One keeps its extensions on another server")
+            show(asked.copy(step = ExtensionStep.Downloading))
+            assertOnlyAnnouncement("Downloading and checking…")
+        }
+    }
+
+    @Test
+    fun aMessageOnALaterExtensionTakesTheAnnouncementFromAnEarlierStandingFailure() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true))
+        val revoked = ExtensionStatus("app.One", active = active.copy(packageName = "app.One"), standing = Standing.Revoked)
+        val failed = ExtensionStatus("app.Two", problem = ExtensionProblem.NotSaved)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(revoked, failed)))
+        ui(repositories, extensions) {
+            openRepositories()
+            assertShown("Its repository was removed")
+            assertOnlyAnnouncement("Renkan couldn't save that change.")
+        }
+    }
+
+    @Test
+    fun yourExtensionsAnnouncesOnlyTheFirstProblemAndYieldsToANotice() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true))
+        val first = ExtensionStatus("app.One", problem = ExtensionProblem.NotSaved)
+        val second = ExtensionStatus("app.Two", problem = ExtensionProblem.NotOffered)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(first)))
+        ui(repositories, extensions) {
+            openRepositories()
+            assertOnlyAnnouncement("Renkan couldn't save that change.")
+            extensions.state.update { it.copy(extensions = listOf(first, second)) }
+            assertShown("The repository changed meanwhile.")
+            assertOnlyAnnouncement("Renkan couldn't save that change.")
+            repositories.state.update { it.copy(notice = "Check the repository address.") }
+            onNode(polite and hasText("Check the repository address.")).assertIsDisplayed()
+            onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(1)
+            repositories.dismissNotice()
+            extensions.state.update { it.copy(extensions = listOf(second, first)) }
+            assertOnlyAnnouncement("The repository changed meanwhile.")
+        }
+    }
 
     @Test
     fun turningOffARepositoryKeepsTheInstalledCardBeforeExtensionStatusUpdates() {
@@ -776,7 +924,7 @@ class RepositoriesScreenTest {
         val list = catalog.copy(packages = catalog.packages + pending)
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)
         val question = ExtensionQuestion.Approve(
-            one.id, published.name, pending, active.copy(packageName = pending.packageName), listOf(ApprovalReason.NotYetApproved),
+            one.id, published.name, pending, active.copy(packageName = pending.packageName), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null,
         )
         val asked = ExtensionStatus(pending.packageName, question = question)
         val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed, asked)))
@@ -828,6 +976,32 @@ class RepositoriesScreenTest {
         for (label in listOf("All languages", "en", "ja")) {
             onNodeWithText(label).assertHeightIsAtLeast(48.dp)
         }
+    }
+
+    @Test
+    fun consentAndCancellationAreReachableAtLargeTextSize() = runComposeUiTest {
+        val pending = catalog.packages.last()
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val question = ExtensionQuestion.Approve(one.id, published.name, pending, active, listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null)
+        val asked = ExtensionStatus(pending.packageName, question = question)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(asked)))
+        repositories.open(one.id)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                RenkanTheme(darkTheme = true) {
+                    RepositoryCatalogScreen(one.id, repositories, onBack = {}, modifier = Modifier.size(360.dp, 640.dp), extensions = extensions)
+                }
+            }
+        }
+        assertShown("Signing key: ${active.signer}")
+        assertShown("Package format: APK")
+        onAllNodes(polite).assertCountEquals(1)
+        for (label in listOf("Cancel", "Approve and try")) {
+            scrollTo(label)
+            onNodeWithText(label).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+                .requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(listOf<Pair<ExtensionQuestion, Boolean>>(question to false, question to true), extensions.answers)
     }
 
     @Test

@@ -75,18 +75,24 @@ data class CatalogPackage(
     val contentWarning: ContentWarning,
     val sources: List<CatalogSource>,
 ) {
-    /** Whether an Android host could consider this package at all. Trust and loading are decided later. */
-    val support: PackageSupport
-        get() {
-            val reasons = buildList {
-                if (extensionLibrary !in SUPPORTED_LIBRARIES) add(UnsupportedReason.ExtensionLibrary(extensionLibrary))
-                if (apkUrl.isBlank()) add(UnsupportedReason.NoAndroidPackage)
-                if (contentWarning is ContentWarning.Unrecognized) add(UnsupportedReason.UnrecognizedContentWarning(contentWarning.code))
-                if (sources.isEmpty()) add(UnsupportedReason.NoSources)
-                sources.filter { it.id == UnsupportedReason.ReservedSourceId.ID }.forEach { add(UnsupportedReason.ReservedSourceId(it.id)) }
-            }
-            return if (reasons.isEmpty()) PackageSupport.Supported else PackageSupport.Unsupported(reasons)
+    fun offer(host: PackageHost): PackageOffer? = when (host) {
+        PackageHost.Android -> PackageOffer(PackageFormat.Apk, apkUrl)
+        PackageHost.Desktop -> PackageOffer(PackageFormat.Jar, jarUrl)
+        PackageHost.Other -> null
+    }?.takeIf { it.url.isNotBlank() }
+
+    fun support(host: PackageHost): PackageSupport {
+        val missing = offer(host) == null
+        val reasons = buildList {
+            if (extensionLibrary !in SUPPORTED_LIBRARIES) add(UnsupportedReason.ExtensionLibrary(extensionLibrary))
+            if (missing && host == PackageHost.Android) add(UnsupportedReason.NoAndroidPackage)
+            if (contentWarning is ContentWarning.Unrecognized) add(UnsupportedReason.UnrecognizedContentWarning(contentWarning.code))
+            if (sources.isEmpty()) add(UnsupportedReason.NoSources)
+            sources.filter { it.id == UnsupportedReason.ReservedSourceId.ID }.forEach { add(UnsupportedReason.ReservedSourceId(it.id)) }
         }
+        if (missing && host != PackageHost.Android) return PackageSupport.Unsupported(reasons, missingFor = host)
+        return if (reasons.isEmpty()) PackageSupport.Supported else PackageSupport.Unsupported(reasons)
+    }
 
     companion object {
         /** Library versions the reference Android loader accepts, compared as exact text. */
@@ -139,11 +145,20 @@ sealed interface ContentWarning {
     }
 }
 
+enum class PackageHost { Android, Desktop, Other }
+
+enum class PackageFormat(val host: PackageHost) {
+    Apk(PackageHost.Android),
+    Jar(PackageHost.Desktop),
+}
+
+data class PackageOffer(val format: PackageFormat, val url: String)
+
 sealed interface PackageSupport {
     data object Supported : PackageSupport
 
     /** The package stays listed so it can be shown with [reasons], in a fixed order. */
-    data class Unsupported(val reasons: List<UnsupportedReason>) : PackageSupport
+    data class Unsupported(val reasons: List<UnsupportedReason>, val missingFor: PackageHost? = null) : PackageSupport
 }
 
 sealed interface UnsupportedReason {

@@ -15,6 +15,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.ExtensionsState
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.RepositoriesState
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
@@ -105,7 +106,7 @@ class LinkSourceScreenTest {
             { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
         )
         library = LibraryController(
-            path, PathDocuments(),
+            path, PackageFormat.Apk, PathDocuments(),
             object : app.renkan.library.access.ChapterPicker {
                 override suspend fun pickArchive(): app.renkan.library.access.LocalDocument? = null
                 override suspend fun pickFolder(): app.renkan.library.access.LocalDocument? = null

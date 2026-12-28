@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
@@ -592,7 +593,7 @@ class ImportedLibraryScreenTest {
             override suspend fun pickArchive(): LocalDocument = archive?.let { PathDocuments.describe(it) } ?: error("Unexpected file request")
             override suspend fun pickFolder() = error("Unexpected folder request")
         }
-        val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope)
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope)
         try {
             block(library)
         } finally {

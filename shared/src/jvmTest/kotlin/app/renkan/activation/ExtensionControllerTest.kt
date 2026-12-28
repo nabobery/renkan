@@ -12,6 +12,8 @@ import app.renkan.catalog.CatalogResponse
 import app.renkan.catalog.CatalogTransport
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.OriginUse
+import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageHost
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryController
 import app.renkan.catalog.RepositoryFetcher
@@ -77,7 +79,7 @@ class ExtensionControllerTest {
     private fun MessageDigest.result(bytes: ByteArray): Sha256 = apply { update(bytes) }.result()
 
     private fun version(repository: RepositoryId?, code: Long, packageName: String = name) =
-        PackageApproval(repository, packageName, if (packageName == RuntimePackage.NAME) runtimeKey else key, code, digest(bytes(code, packageName)))
+        PackageApproval(repository, packageName, if (packageName == RuntimePackage.NAME) runtimeKey else key, code, digest(bytes(code, packageName)), PackageFormat.Apk)
 
     /** The source the repository lists for [packageName]. */
     private fun sourceOf(packageName: String = name) = ProvidedSource(SourceId(packageName.hashCode().toLong()), "Source", "en")
@@ -107,12 +109,15 @@ class ExtensionControllerTest {
     @Volatile
     private var inspecting: suspend () -> Boolean = { true }
 
+    @Volatile
+    private var warning: ContentWarning = ContentWarning.Safe
+
     private val inspector = PackageInspector { file ->
         inspections.incrementAndGet()
         if (!inspecting()) return@PackageInspector null
         val (packageName, code) = Files.readAllBytes(file).decodeToString().split(' ')
         if (packageName == unreadable) throw IOException("unreadable")
-        InspectedPackage(packageName, code.toLong(), "1.6", setOf(if (packageName == RuntimePackage.NAME) runtimeKey else key), digestOf(file), ContentWarning.Safe, listOf("$packageName.Main"), usesRuntime = packageName == dependent || (packageName to code.toLong()) in runtimeVersions)
+        InspectedPackage(packageName, code.toLong(), "1.6", setOf(if (packageName == RuntimePackage.NAME) runtimeKey else key), digestOf(file), warning, listOf("$packageName.Main"), usesRuntime = packageName == dependent || (packageName to code.toLong()) in runtimeVersions, format = PackageFormat.Apk)
     }
 
     /** Serves the packages in version [listed], each from [packageOrigin], and the Runtime in version [runtimeListed] from its own repository. */
@@ -122,6 +127,9 @@ class ExtensionControllerTest {
 
         @Volatile
         var runtimeListed = 1L
+
+        @Volatile
+        var runtimeApk = true
 
         @Volatile
         var packageOrigin = "https://one.example"
@@ -139,7 +147,7 @@ class ExtensionControllerTest {
                     val runtime = RuntimePackage.NAME
                     gzip(
                         CatalogFixtures.store(
-                            listOf(extension(runtime, listOf(source(7)), apkUrl = "https://runtime.example/$runtime-$runtimeListed", versionCode = runtimeListed)),
+                            listOf(extension(runtime, listOf(source(7)), apkUrl = if (runtimeApk) "https://runtime.example/$runtime-$runtimeListed" else "", versionCode = runtimeListed)),
                             signingKey = runtimeKey.hex,
                             name = "Runtime repository",
                         ),
@@ -213,11 +221,11 @@ class ExtensionControllerTest {
         trial: Trial = Trial(),
         driver: SQLiteDriver = BundledSQLiteDriver(),
         body: suspend App.() -> Unit,
-    ) = LibraryDatabase.open(path, driver).useThenClose { db ->
+    ) = LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val fetcher = RepositoryFetcher(network)
-        val repositories = RepositoryController({ db }, scope, fetcher)
-        val extensions = ExtensionController({ if (libraryFails) throw IOException("library") else db }, repositories.state, scope, PackageFiles(directory, 1_000), fetcher, inspector, trial)
+        val repositories = RepositoryController({ db }, scope, fetcher, PackageHost.Android)
+        val extensions = ExtensionController({ if (libraryFails) throw IOException("library") else db }, repositories.state, scope, PackageFiles.android(directory, 1_000), fetcher, inspector, trial)
         try {
             App(db, repositories, extensions, network, trial).run {
                 until { it.loaded }
@@ -287,6 +295,53 @@ class ExtensionControllerTest {
     }
 
     @Test
+    fun anAnswerCannotCrossARefreshEvenWhenTheNewListingLooksIdentical() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            extensions.install(id, name)
+            val old = status(name) { it.question != null }.question!!
+            refresh(id)
+            until { it.of(name) == null }
+            extensions.install(id, name)
+            val current = status(name) { it.question != null }.question!!
+            extensions.answer(name, old, allow = true)
+            assertEquals(current, extensions.state.value.of(name)?.question)
+            assertEquals(ActivationRecord(), record(name))
+            assertEquals(emptyList(), trial.runs.toList())
+        }
+    }
+
+    @Test
+    fun aJarOnlyRuntimeIsNotOfferedToAnAndroidExtension() = libraryTest { path ->
+        app(path) {
+            network.runtimeApk = false
+            addRepository(runtimeIndex)
+            install(addRepository(index), dependent)
+            assertEquals(RuntimeStatus.Missing(emptyList()), extensions.state.value.of(dependent)?.runtime)
+        }
+    }
+
+    @Test
+    fun theQuestionComparesWarningsFromInspectedFilesAfterARestart() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, name)
+        }
+        app(path) {
+            val repository = db.read { it.catalog.repositories().single().id }
+            warning = ContentWarning.Nsfw
+            network.listed = 21
+            refresh(repository)
+            extensions.install(repository, name)
+            val question = assertIs<ExtensionQuestion.Approve>(status(name) { it.question != null }.question)
+            assertEquals(ContentWarning.Safe, question.previousWarning)
+            assertEquals(ContentWarning.Nsfw, question.contentWarning)
+            assertEquals(listOf<ApprovalReason>(ApprovalReason.ContentUnderstated(ContentWarning.Safe, ContentWarning.Nsfw)), question.reasons)
+            assertEquals(emptyList(), trial.runs.toList())
+        }
+    }
+
+    @Test
     fun aFailedUpdateLeavesTheWorkingVersionAsItWas() = libraryTest { path ->
         app(path) {
             val id = addRepository(index)
@@ -319,7 +374,7 @@ class ExtensionControllerTest {
             val id = addRepository(index)
             extensions.install(id, name)
             val question = status(name) { it.question != null && it.step == null }.question!!
-            assertEquals(ExtensionQuestion.ContactOrigin(id, "Example", OriginUse.Package, "https://files.example"), question)
+            assertEquals(ExtensionQuestion.ContactOrigin(id, "Example", OriginUse.Package, "https://files.example", snapshot = 1), question)
             assertEquals(listOf(index), network.requests.toList())
 
             extensions.answer(name, question, allow = true)
@@ -342,9 +397,12 @@ class ExtensionControllerTest {
             network.packageOrigin = "https://files.example"
             refresh(id)
             extensions.install(id, name)
-            assertEquals(question, status(name) { it.question != null && it.step == null }.question)
-            db.write { it.catalog.activateCatalog(it.catalog.beginRefresh(id), checkNotNull(it.catalog.catalog(id)), Instant.fromEpochSeconds(1)) }
+            val current = assertIs<ExtensionQuestion.ContactOrigin>(status(name) { it.question != null && it.step == null }.question)
+            assertEquals(assertIs<ExtensionQuestion.ContactOrigin>(question).copy(snapshot = 3), current)
             extensions.answer(name, question, allow = true)
+            assertEquals(current, extensions.state.value.of(name)?.question)
+            db.write { it.catalog.activateCatalog(it.catalog.beginRefresh(id), checkNotNull(it.catalog.catalog(id)), Instant.fromEpochSeconds(1)) }
+            extensions.answer(name, current, allow = true)
             assertEquals(ExtensionProblem.NotOffered, status(name) { it.step == null && it.problem != null }.problem)
             assertEquals(emptySet(), db.read { it.catalog.approvedOrigins(id) })
         }
@@ -457,7 +515,7 @@ class ExtensionControllerTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val opened = AtomicInteger()
             val once = suspend { if (opened.getAndIncrement() == 0) db else error("unreadable") }
-            val extensions = ExtensionController(once, MutableStateFlow(RepositoriesState()), scope, PackageFiles(directory, 1_000), RepositoryFetcher(Network()), inspector, Trial())
+            val extensions = ExtensionController(once, MutableStateFlow(RepositoriesState()), scope, PackageFiles.android(directory, 1_000), RepositoryFetcher(Network()), inspector, Trial())
             val state = withTimeout(30.seconds) { extensions.state.first { it.loaded } }
             assertEquals(listOf(ExtensionStatus(name, active = version(id, 20))), state.extensions)
             extensions.close()
@@ -513,7 +571,7 @@ class ExtensionControllerTest {
         app(path) {
             id = addRepository(index)
             install(id, name)
-            PackageFiles(directory, 1_000).add { bytes(21).inputStream() }
+            PackageFiles.android(directory, 1_000).add { bytes(21).inputStream() }
             db.write { it.activation.startProbe(version(id, 21), snapshot = 1) }
         }
         val trial = Trial()
@@ -1001,7 +1059,7 @@ class ExtensionControllerTest {
             install(runtimeId, RuntimePackage.NAME)
             val activated = ConcurrentLinkedQueue<ActivationRecord>()
             driver.committed = { connection ->
-                val stored = SqlActivationReader(connection) {}
+                val stored = SqlActivationReader(connection, PackageFormat.Apk) {}
                 if (stored.record(dependent).active != null) activated += stored.record(RuntimePackage.NAME)
             }
             install(id, dependent)
@@ -1017,7 +1075,7 @@ class ExtensionControllerTest {
             install(id, name)
             network.listed = 21
             refresh(id)
-            driver.committed = { connection -> if (SqlActivationReader(connection) {}.record(name).active == version(id, 21)) driver.refusesReads = true }
+            driver.committed = { connection -> if (SqlActivationReader(connection, PackageFormat.Apk) {}.record(name).active == version(id, 21)) driver.refusesReads = true }
             extensions.install(id, name)
             val runs = listOf("$name 20 $name.Main", "$name 21 $name.Main")
             withTimeout(30.seconds) { extensions.state.first { trial.runs.toList() == runs && it.of(name)?.step == null } }
@@ -1188,7 +1246,7 @@ class ExtensionControllerTest {
             runtimeId = addRepository(runtimeIndex)
             install(runtimeId, runtime)
             install(addRepository(index), dependent)
-            PackageFiles(directory, 1_000).add { bytes(2, runtime).inputStream() }
+            PackageFiles.android(directory, 1_000).add { bytes(2, runtime).inputStream() }
             db.write { it.activation.startProbe(version(runtimeId, 2, runtime), snapshot = 1) }
         }
         app(path) {
@@ -1450,8 +1508,8 @@ class ExtensionControllerTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val network = Network()
         val fetcher = RepositoryFetcher(network)
-        val repositories = RepositoryController({ error("closed") }, scope, fetcher)
-        val extensions = ExtensionController({ error("closed") }, repositories.state, scope, PackageFiles(directory, 1_000), fetcher, inspector, Trial())
+        val repositories = RepositoryController({ error("closed") }, scope, fetcher, PackageHost.Android)
+        val extensions = ExtensionController({ error("closed") }, repositories.state, scope, PackageFiles.android(directory, 1_000), fetcher, inspector, Trial())
         val state = withTimeout(30.seconds) { extensions.state.first { it.loaded } }
         assertEquals(ExtensionsState(loaded = true, available = false), state)
         extensions.install(RepositoryId("any"), name)

@@ -26,7 +26,7 @@ class PackageFilesTest {
 
     private val root: Path = Files.createTempDirectory("renkan-packages")
     private val directory = root.resolve("packages")
-    private val files = PackageFiles(directory, maxBytes = 8)
+    private val files = PackageFiles.android(directory, maxBytes = 8)
     private val first = byteArrayOf(1, 2, 3)
     private val second = byteArrayOf(4, 5, 6, 7)
 
@@ -45,6 +45,23 @@ class PackageFilesTest {
     private fun change(file: Path, bytes: ByteArray) {
         file.toFile().setWritable(true)
         Files.write(file, bytes)
+    }
+
+    @Test
+    fun desktopKeepsOnlyItsOwnJarsAndRechecksTheirBytes() = runBlocking {
+        val desktop = PackageFiles.desktop(root)
+        val digest = add(first)
+        assertNull(desktop.find(digest))
+        assertEquals(digest, desktop.add { first.inputStream() })
+        val jar = assertNotNull(desktop.find(digest))
+        assertEquals(root.resolve("desktop-jars/$digest.jar"), jar)
+        assertEquals(directory.resolve("$digest.apk"), files.find(digest))
+        change(jar, second)
+        assertNull(desktop.find(digest))
+        desktop.keepOnly(emptySet())
+        assertFalse(Files.exists(jar))
+        assertNotNull(files.find(digest))
+        Unit
     }
 
     @Test

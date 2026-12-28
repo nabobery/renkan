@@ -27,6 +27,7 @@ import app.renkan.backup.RestoreStep
 import app.renkan.backup.RestoreTarget
 import app.renkan.backup.RestoreUsage
 import app.renkan.backup.RestoreWindow
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
 import app.renkan.library.access.ChapterPicker
@@ -543,7 +544,7 @@ private class CapacityRun(
 
     /** The library, opened on its own path with the driver that times its import. */
     private suspend fun open(): LibraryController = LibraryController(
-        config.databasePath.toAbsolutePath().toString(),
+        config.databasePath.toAbsolutePath().toString(), PackageFormat.Apk,
         documents,
         picker,
         NoGrantsKept,
@@ -553,7 +554,7 @@ private class CapacityRun(
         reading = null,
         remoteChapters = null,
         beforeReading = { {} },
-    ) { path -> LibraryDatabase.open(path, driver) }.also { library = it }
+    ) { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) }.also { library = it }
 
     private fun restoreController(library: LibraryController, deny: Boolean = false): RestoreController {
         val recorder = RecordingCapacity(report, sampler, config, deny)
@@ -824,8 +825,8 @@ private class CapacityRun(
     private suspend fun controlRescan(): Long {
         val path = config.databasePath.toAbsolutePath().resolveSibling("control.db")
         val other = LibraryController(
-            path.toString(), documents, picker, NoGrantsKept, scope, LocalChapterIndexer(), {}, reading = null, remoteChapters = null, beforeReading = { {} },
-        ) { name -> LibraryDatabase.open(name, BundledSQLiteDriver()) }
+            path.toString(), PackageFormat.Apk, documents, picker, NoGrantsKept, scope, LocalChapterIndexer(), {}, reading = null, remoteChapters = null, beforeReading = { {} },
+        ) { name -> LibraryDatabase.open(name, BundledSQLiteDriver(), PackageFormat.Apk) }
         try {
             val setup = timed {
                 other.state.first { it.loaded && it.categoriesCurrent }

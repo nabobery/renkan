@@ -4,6 +4,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.os.Build
+import app.renkan.catalog.PackageFormat
 import java.nio.file.Path
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
@@ -19,7 +20,7 @@ class AndroidPackageInspector(private val packages: PackageManager) : PackageIns
     override suspend fun inspect(file: Path): InspectedPackage? = withContext(Dispatchers.IO) {
         if (!PackageArchive.mayBeParsed(file)) return@withContext null
         val info = packages.getPackageArchiveInfo(file.toString(), FLAGS) ?: return@withContext null
-        info.manifest().describe(info.signers().mapTo(mutableSetOf()) { it.digest() }, digestOf(file))
+        info.manifest().describe(info.signers().mapTo(mutableSetOf()) { it.digest() }, digestOf(file), PackageFormat.Apk)
             ?.let { it.copy(usesRuntime = it.packageName != RuntimePackage.NAME && PackageArchive.codeContains(file, RuntimePackage.REGISTRATION)) }
     }
 

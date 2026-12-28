@@ -127,8 +127,8 @@ class RepositoryControllerTest {
         body: suspend App.() -> Unit,
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val library = LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope)
-        val repositories = RepositoryController(library::openDatabase, scope, RepositoryFetcher(transport), clock, deadline)
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope)
+        val repositories = RepositoryController(library::openDatabase, scope, RepositoryFetcher(transport), library.packageFormat.host, clock, deadline)
         val app = App(library, repositories, transport)
         try {
             app.until { it.loaded }

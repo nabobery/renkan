@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.catalog.PackageFormat
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -25,7 +26,7 @@ object LibraryImportChild {
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         when (scenario) {
             BEFORE_COMMIT -> db.write { writer ->
                 writer.importEdition(SyntheticSeed.collector)

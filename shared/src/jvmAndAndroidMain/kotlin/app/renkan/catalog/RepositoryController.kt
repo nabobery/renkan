@@ -50,13 +50,14 @@ class RepositoryController internal constructor(
     private val database: suspend () -> LibraryDatabase,
     private val scope: CoroutineScope,
     private val fetcher: RepositoryFetcher,
+    override val host: PackageHost,
     private val clock: Clock = Clock.System,
     private val deadline: Duration = 60.seconds,
 ) : SourceRepositories {
 
     /** [allowLoopbackHttp] accepts plain HTTP to this device, only for builds that replay fixtures. */
-    constructor(database: suspend () -> LibraryDatabase, scope: CoroutineScope, allowLoopbackHttp: Boolean = false) :
-        this(database, scope, RepositoryFetcher(HttpCatalogTransport(), allowLoopbackHttp = allowLoopbackHttp))
+    constructor(database: suspend () -> LibraryDatabase, scope: CoroutineScope, host: PackageHost, allowLoopbackHttp: Boolean = false) :
+        this(database, scope, RepositoryFetcher(HttpCatalogTransport(), allowLoopbackHttp = allowLoopbackHttp), host)
 
     private val mutableState = MutableStateFlow(RepositoriesState())
     override val state: StateFlow<RepositoriesState> = mutableState.asStateFlow()

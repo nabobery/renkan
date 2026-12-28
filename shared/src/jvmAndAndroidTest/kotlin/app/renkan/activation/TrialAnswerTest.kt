@@ -18,6 +18,14 @@ class TrialAnswerTest {
     private fun crossed(source: ProvidedSource) = crossed(TrialReport(TrialOutcome.Started(listOf(source))))
 
     @Test
+    fun adjacentIdsAboveTheSafeIntegerLimitKeepEveryDigit() {
+        val ids = listOf("9007199254740993", "9007199254740992", "4508733312114627536")
+        val sources = ids.map { ProvidedSource(assertNotNull(SourceId.parse(it)), "Komga", "all") }
+        val answer = assertNotNull(crossed(TrialReport(TrialOutcome.Started(sources))))
+        assertEquals(ids, (answer.outcome as TrialOutcome.Started).sources.map { it.id.toString() })
+    }
+
+    @Test
     fun aReportArrivesAsItWasSent() {
         for (outcome in listOf(report.outcome, TrialOutcome.Incompatible("a.B"), TrialOutcome.Failed("no"))) {
             assertEquals(report.copy(outcome = outcome), crossed(report.copy(outcome = outcome)))

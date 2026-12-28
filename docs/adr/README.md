@@ -41,6 +41,7 @@ Architecture decision records capture durable technical choices and their conseq
 | [0035](./0035-refreshing-the-library-on-a-schedule.md) | Refreshing the library on a schedule, one resumable run at a time with a result per title, the latest finished run kept, and titles and hidden categories chosen on the device |
 | [0036](./0036-keeping-and-releasing-downloads.md) | Keeping and releasing downloads, previewing a retention rule and counting stored page bytes |
 | [0037](./0037-first-run-introduction.md) | A skippable welcome on this device, with separate notification request history and priority for shares and work in progress |
+| [0039](./0039-signed-desktop-extension-packages.md) | Signed desktop extension packages, verified XML metadata and immutable class and resource bytes |
 | [0040](./0040-one-desktop-process-owns-the-library.md) | One desktop process owns the library folder from startup until the offline store closes |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
