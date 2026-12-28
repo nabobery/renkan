@@ -47,10 +47,11 @@ class ManualDownloadsTest {
             running.state.first { it.stopped == DownloadQueueStop.StatusNotSaved && it.running == null }
             visible.value = false
             running.hides.first { it > 0 }
-            // The queue retries the outcome it could not store whenever it wakes, so the trigger goes once it is not writing.
-            whenFree("DROP TRIGGER refuse_finish")
             if (all) assertEquals(1, running.pauseAll()) else assertTrue(running.pause(original.id, DownloadState.Queued))
             assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), status(chapter))
+            // A wake retries the unsaved outcome, which would delete the request before the pause. The pause marks that
+            // outcome dropped, so the trigger goes only now, once the queue is not writing.
+            whenFree("DROP TRIGGER refuse_finish")
             val resumed = runtime.readerRequests.downloadAgain(chapter)
             assertEquals(original.id, resumed.id)
             assertEquals(DownloadStatus.Queued(), resumed.status)
