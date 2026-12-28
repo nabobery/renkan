@@ -500,7 +500,7 @@ The Desktop release workflow builds the desktop installers and drafts a GitHub R
 
 1. Pick a commit on `main` whose checks passed.
 2. Tag it `vMAJOR.MINOR.PATCH` and push the tag, for example `git tag v1.2.0 <commit>` and `git push origin v1.2.0`. The workflow passes the version without the `v` to Compose's `packageVersion`. MAJOR must be 1 to 255, MINOR 0 to 255 and PATCH 0 to 65535, because DMG and MSI packaging accept no other versions. The workflow stops before building for any other tag.
-3. When the workflow finishes, open the draft release, check that it has the three installers and `SHA256SUMS`, write the release notes and publish it.
+3. When the workflow finishes, open the draft release, check that it has the three installers and `SHA256SUMS`, write the release notes and publish it. Publish only once no run or rerun for the tag is still going, because a rerun that already found the draft replaces its title, notes and files.
 
 Starting the workflow manually from the Actions tab builds the same files and attaches them to the run as artifacts. It creates no release. From a branch, the files are named `dev-<commit>` and keep the build's default version, 1.0.0.
 

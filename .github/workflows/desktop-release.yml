@@ -276,13 +276,17 @@ jobs:
           EOF
           title="Renkan $VERSION"
           files=(Renkan-*.dmg Renkan-*.msi SHA256SUMS)
-          if ! draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>"$RUNNER_TEMP/view.err"); then
-            if ! grep -q 'release not found' "$RUNNER_TEMP/view.err"; then
-              cat "$RUNNER_TEMP/view.err"
-              exit 1
-            fi
+          # shellcheck disable=SC2016 # $ENV.TAG is read by jq, not the shell.
+          if ! draft=$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name == $ENV.TAG) | .draft'); then
+            echo "::error::The releases could not be listed. Nothing was changed."
+            exit 1
+          fi
+          if [ -z "$draft" ]; then
             gh release create "$TAG" --repo "$REPO" --draft --verify-tag \
               --title "$title" --notes-file "$RUNNER_TEMP/notes.md" "${files[@]}"
+          elif [ "$(wc -l <<<"$draft")" -gt 1 ]; then
+            echo "::error::More than one release uses $TAG. Nothing was changed."
+            exit 1
           elif [ "$draft" = true ]; then
             echo "Updating the existing draft release for $TAG"
             gh release edit "$TAG" --repo "$REPO" --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
