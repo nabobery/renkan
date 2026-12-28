@@ -134,6 +134,43 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
     }
 }
 
+typealias HostJar = java.util.zip.ZipFile
+
+class ExtensionLibraryArguments(@get:Input val libraries: Provider<String>) : CommandLineArgumentProvider {
+    override fun asArguments() = listOf("-Drenkan.extensionLibraries=${libraries.get()}")
+}
+
+// Match the transformed JAR names on the host test classpath. A metadata-only AAR can
+// produce an empty JAR with the same filename as the Android implementation.
+val extensionLibraries = configurations.named("androidRuntimeClasspath")
+    .flatMap { runtime ->
+        runtime.incoming.artifactView {
+            attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "android-classes-jar")
+        }.artifacts.resolvedArtifacts
+    }
+    .map { artifacts ->
+        artifacts.mapNotNull { artifact ->
+            val module = artifact.id.componentIdentifier as? ModuleComponentIdentifier ?: return@mapNotNull null
+            val suppliesClasses = HostJar(artifact.file).use { jar ->
+                jar.entries().asSequence().any { it.name.endsWith(".class") }
+            }
+            if (suppliesClasses) "${artifact.file.name}=${module.module} ${module.version}" else null
+        }.sorted().joinToString(";")
+    }
+tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
+    jvmArgumentProviders.add(ExtensionLibraryArguments(extensionLibraries))
+}
+
+providers.gradleProperty("renkan.extensionJars").orNull?.let { path ->
+    tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
+        systemProperty("renkan.extensionJars", path)
+        // Let the test name a missing input without Gradle printing its path.
+        if (file(path).isDirectory) inputs.dir(path).withPropertyName("renkan.extensionJars").withPathSensitivity(PathSensitivity.NONE)
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 // Local copies of backups and the list naming them, replayed by PinnedBackupsTest. Each property is
 // passed on by itself, so the test can refuse one without the other.
 val backupReplay = listOf("renkan.backupDirectory", "renkan.backupList", "renkan.aidokuBackupList")
