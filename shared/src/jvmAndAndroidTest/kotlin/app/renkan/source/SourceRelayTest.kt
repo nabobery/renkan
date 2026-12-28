@@ -156,7 +156,11 @@ internal class SourceRelayTest : SourceNetworkFixture() {
     }
 
     @Test
-    fun noFetchIsAdmittedAfterEnd() = running { relay ->
+    fun noFetchIsAdmittedDuringOrAfterGuestShutdown() = running { relay ->
+        guest.onEnd = {
+            assertTrue(relay.ended)
+            assertTrue(relay.fetch(2).closed.isCompleted)
+        }
         relay.end()
         assertTrue(relay.fetch(1).closed.isCompleted)
         assertTrue(seen.isEmpty())
