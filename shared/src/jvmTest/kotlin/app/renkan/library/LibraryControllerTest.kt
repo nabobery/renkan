@@ -89,6 +89,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -382,6 +384,23 @@ class LibraryControllerTest {
             assertEquals(chapter, controller.openReader(chapter)?.reader?.value?.chapterId)
         } finally {
             listing.release()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun openingAChapterAsksForItsReaderToBeFocusedAndAnOpenOneIsNotOpenedTwice() = library {
+        val controller = withReaders()
+        try {
+            picker.choose(series())
+            val chapter = controller.run { addFolder() }.chapters.first().id
+            val focused = scope.async(start = CoroutineStart.UNDISPATCHED) { controller.focusRequests.take(2).toList() }
+            controller.openChapter(chapter)
+            val handle = controller.readers.first { it.isNotEmpty() }.single()
+            controller.openChapter(chapter)
+            assertEquals(listOf(handle, handle), withTimeout(10_000) { focused.await() })
+            assertEquals(listOf(handle), controller.readers.value)
+        } finally {
             controller.close()
         }
     }

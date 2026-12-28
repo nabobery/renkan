@@ -111,11 +111,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -288,6 +292,12 @@ class LibraryController internal constructor(
 
     private val openReaders = MutableStateFlow<List<ReaderHandle>>(emptyList())
     internal val readers = openReaders.asStateFlow()
+
+    // Only the latest request matters, so a slow window never holds up an open.
+    private val focusing = MutableSharedFlow<ReaderHandle>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** With [multipleReaders], the reader each [openChapter] opened or found open, whose window comes to the front. */
+    internal val focusRequests: SharedFlow<ReaderHandle> = focusing.asSharedFlow()
 
     private val owners = mutableSetOf<ReaderOwner>()
     private val stopLookups = CompletableDeferred<Unit>()
@@ -918,7 +928,10 @@ class LibraryController internal constructor(
 
     /** Opens [chapterId] as [LocalLibrary.openChapter] says, and also does nothing once the library is closing. */
     override fun openChapter(chapterId: ChapterId) {
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { openReader(chapterId) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val opened = openReader(chapterId)
+            if (multipleReaders && opened != null) focusing.emit(opened)
+        }
     }
 
     override fun closeChapter() = singleReader.close()
