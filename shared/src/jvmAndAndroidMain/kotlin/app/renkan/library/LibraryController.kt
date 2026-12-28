@@ -1169,26 +1169,26 @@ class LibraryController internal constructor(
         }
     }
 
+    private fun ReaderOwner.publishDownloadAgain() {
+        if (!multipleReaders) mutableState.update { it.copy(downloadAgain = request.value) }
+    }
+
     private fun ReaderOwner.forgetDownloadAgain() {
-        if (multipleReaders) request.value = null
-        else mutableState.update { if (it.downloadAgain != null) it.copy(downloadAgain = null) else it }
+        request.value = null
+        publishDownloadAgain()
     }
 
     private fun ReaderOwner.beginDownloadAgain(asking: DownloadAgainState): Boolean {
-        if (multipleReaders) {
-            val before = request.value
-            val current = reader.value ?: return false
-            if (before?.pending == true || current.chapterId != asking.chapterId) return false
-            if (!request.compareAndSet(before, asking)) return false
-            if (synchronized(sessions) { attached === current }) return true
+        val before = request.value
+        val current = reader.value
+        if (before?.pending == true || (multipleReaders && current?.chapterId != asking.chapterId)) return false
+        if (!request.compareAndSet(before, asking)) return false
+        if (multipleReaders && synchronized(sessions) { attached !== current }) {
             request.update { if (it === asking) null else it }
             return false
         }
-        while (true) {
-            val before = state.value
-            if (before.downloadAgain?.pending == true) return false
-            if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) return true
-        }
+        publishDownloadAgain()
+        return true
     }
 
     private fun repairDownload(owner: ReaderOwner, chapterId: ChapterId) {
@@ -1210,8 +1210,8 @@ class LibraryController internal constructor(
                 }
             } finally {
                 val result = DownloadAgainState(chapterId, pending = false, outcome)
-                if (multipleReaders) owner.request.update { if (it === asking) result else it }
-                else mutableState.update { if (it.downloadAgain === asking) it.copy(downloadAgain = result) else it }
+                owner.request.update { if (it === asking) result else it }
+                owner.publishDownloadAgain()
             }
             publishListing()
         }
@@ -1546,6 +1546,7 @@ class LibraryController internal constructor(
             }
             return withContext(NonCancellable) {
                 try {
+                    staleReaders()
                     mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
                     apply()
                 } finally {
@@ -1828,18 +1829,18 @@ class LibraryController internal constructor(
     private fun outsideIds() = outsideReaders().mapNotNullTo(mutableSetOf()) { it.outside }
 
     private fun ReaderOwner.showOutside(edition: LibraryEdition?) {
-        if (multipleReaders) this.edition.value = edition
-        else mutableState.update { it.copy(unlisted = edition) }
+        this.edition.value = edition
+        if (!multipleReaders) mutableState.update { it.copy(unlisted = edition) }
     }
 
     private fun showReaders(listed: Listing) {
-        if (multipleReaders) for (owner in outsideReaders()) {
-            owner.showOutside(listed.unlisted[owner.outside]?.withAvailability())
+        for (owner in outsideReaders()) {
+            owner.edition.value = listed.unlisted[owner.outside]?.withAvailability()
         }
     }
 
     private fun staleReaders() {
-        if (multipleReaders) for (owner in outsideReaders()) {
+        for (owner in outsideReaders()) {
             owner.edition.update { it?.takeIf { title -> title.importedFrom == null } }
         }
     }
@@ -1859,7 +1860,7 @@ class LibraryController internal constructor(
     private fun LibraryState.showing(listed: Listing): LibraryState = copy(
         editions = listed.editions.withAvailability(),
         removed = listed.removed,
-        unlisted = listed.unlisted[singleReader.outside]?.withAvailability(),
+        unlisted = singleReader.edition.value,
         categories = listed.categories,
         categoriesCurrent = true,
         updatingPrivacy = false,
@@ -1871,7 +1872,7 @@ class LibraryController internal constructor(
     )
 
     private fun publishAvailability() {
-        if (multipleReaders) for (owner in outsideReaders()) owner.edition.update { it?.withAvailability() }
+        for (owner in outsideReaders()) owner.edition.update { it?.withAvailability() }
         mutableState.update { it.copy(editions = it.editions.withAvailability(), unlisted = it.unlisted?.withAvailability()) }
     }
 
