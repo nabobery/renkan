@@ -3,13 +3,16 @@ package app.renkan.source
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -25,10 +28,11 @@ import kotlinx.coroutines.withTimeout
 
 internal class SourceRelayTest : SourceNetworkFixture() {
     /** Each line carries one answer, from the guest for a call or to it for a fetch. */
-    private class Pipe : SourceLine {
+    private class Pipe(private val closeInput: Boolean = true) : SourceLine {
         val reading = CompletableDeferred<Unit>()
         val writingBody = CompletableDeferred<Unit>()
         val closed = CompletableDeferred<Unit>()
+        val closes = AtomicInteger()
         override val input = object : PipedInputStream() {
             override fun read(): Int {
                 reading.complete(Unit)
@@ -48,7 +52,8 @@ internal class SourceRelayTest : SourceNetworkFixture() {
         }
 
         override fun close() {
-            input.close()
+            closes.incrementAndGet()
+            if (closeInput) input.close()
             output.close()
             closed.complete(Unit)
         }
@@ -58,12 +63,17 @@ internal class SourceRelayTest : SourceNetworkFixture() {
         var next = Pipe()
         val calls = mutableListOf<Pair<Int, SourceCall>>()
         val cancelled = CopyOnWriteArrayList<Int>()
+        var callFailure: SourceFailure? = null
         override var died = false
         var onEnd: () -> Unit = {}
         var ended = false
 
         override fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine {
             calls += number to kind
+            callFailure?.let {
+                died = true
+                throw it
+            }
             return next
         }
 
@@ -77,8 +87,7 @@ internal class SourceRelayTest : SourceNetworkFixture() {
         }
     }
 
-    /** Let a deadline run even after cancellation, then wait for its decision. */
-    private class Deadline {
+    private class Deadline(private val ignoreCancellation: Boolean = false) {
         val duration = CompletableDeferred<Duration>()
         private val waiting = CompletableDeferred<Job>()
         private val over = CompletableDeferred<Unit>()
@@ -86,7 +95,7 @@ internal class SourceRelayTest : SourceNetworkFixture() {
         suspend fun await(left: Duration) {
             waiting.complete(currentCoroutineContext().job)
             duration.complete(left)
-            withContext(NonCancellable) { over.await() }
+            if (ignoreCancellation) withContext(NonCancellable) { over.await() } else over.await()
         }
 
         fun release() {
@@ -100,7 +109,7 @@ internal class SourceRelayTest : SourceNetworkFixture() {
     }
 
     private val guest = FakeGuest()
-    private val image = Deadline()
+    private val image = Deadline(ignoreCancellation = true)
     private val unread = Deadline()
     private val request = FetchRequest("GET", "$address/body", emptyList(), null).toBytes()
 
@@ -119,6 +128,22 @@ internal class SourceRelayTest : SourceNetworkFixture() {
 
     private fun largeBody() {
         respond = { it.answer(200, ByteArray(32 * 1024)) }
+    }
+
+    @Test
+    fun openingAcceptsOneFramedByteAndClosesTheLine() = running { relay ->
+        val line = Pipe()
+        line.answer(byteArrayOf(1))
+        relay.awaitOpen(line, 5.seconds)
+        assertTrue(line.closed.isCompleted)
+    }
+
+    @Test
+    fun openingWithoutAnAnswerTimesOutAndClosesTheLine() = running { relay ->
+        val line = Pipe()
+        val failure = assertFailsWith<SourceFailure> { relay.awaitOpen(line, 100.milliseconds) }
+        assertEquals(SourceProblem.TimedOut, failure.problem)
+        assertTrue(line.closed.isCompleted)
     }
 
     @Test
@@ -179,6 +204,24 @@ internal class SourceRelayTest : SourceNetworkFixture() {
     }
 
     @Test
+    fun readingTheWholeFetchCancelsItsWatchdog() = running { relay ->
+        largeBody()
+        val line = Pipe(closeInput = false)
+        line.input.use { answer ->
+            relay.fetch(1, request, line)
+            line.writingBody.await()
+            unread.duration.await()
+            assertEquals(200, FetchHead.read(FramedInput(answer).readBytes())?.status)
+            assertContentEquals(ByteArray(32 * 1024), FramedInput(answer).readBytes())
+        }
+        line.closed.await()
+        assertEquals(1, line.closes.get())
+        unread.pass()
+        assertEquals(1, line.closes.get())
+        assertFalse(relay.ended)
+    }
+
+    @Test
     fun timedOutCallIsAbandonedAndTheNextNeverReachesTheGuest() = running(Duration.ZERO) { relay ->
         assertEquals(SourceProblem.TimedOut, assertFailsWith<SourceFailure> { relay.abilities() }.problem)
         assertTrue(guest.next.closed.isCompleted)
@@ -222,6 +265,15 @@ internal class SourceRelayTest : SourceNetworkFixture() {
         assertTrue(relay.ended)
         assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure> { relay.abilities() }.problem)
         assertTrue(guest.calls.isEmpty())
+    }
+
+    @Test
+    fun failedSendPropagatesWithoutCancellingAnUnsentCall() = running { relay ->
+        val failure = SourceFailure(SourceProblem.Failed)
+        guest.callFailure = failure
+        assertSame(failure, assertFailsWith<SourceFailure> { relay.abilities() })
+        assertTrue(guest.cancelled.isEmpty())
+        assertTrue(relay.ended)
     }
 
     @Test
