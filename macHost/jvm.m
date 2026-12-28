@@ -52,6 +52,9 @@ void startJVM(xpc_object_t reply, bool sourceB) {
     NSString *classes = [@"-Djava.class.path=" stringByAppendingString:resources];
     JavaVMOption options[] = {
         {(char *)classes.UTF8String, NULL},
+#ifdef HEADLESS
+        {"-Djava.awt.headless=true", NULL},
+#endif
         {"-XX:+DisableAttachMechanism", NULL},
         {"-XX:-UsePerfData", NULL},
         {"-XX:-CreateCoredumpOnCrash", NULL},
@@ -65,6 +68,13 @@ void startJVM(xpc_object_t reply, bool sourceB) {
     xpc_dictionary_set_uint64(reply, "startupNs", clock_gettime_nsec_np(CLOCK_MONOTONIC) - start);
     jclass probe = (*env)->FindClass(env, "Probe");
     if (!probe) return;
+#ifdef HEADLESS
+    jmethodID headless = (*env)->GetStaticMethodID(env, probe, "headless", "()Z");
+    if (!headless) return;
+    jboolean verified = (*env)->CallStaticBooleanMethod(env, probe, headless);
+    if ((*env)->ExceptionCheck(env)) return;
+    xpc_dictionary_set_bool(reply, "headless", verified);
+#endif
     jmethodID run = (*env)->GetStaticMethodID(env, probe, "run", "(Ljava/lang/String;Z)Ljava/lang/String;");
     if (!run) return;
     unichar chars[PATH_MAX];

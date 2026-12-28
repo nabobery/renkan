@@ -5,6 +5,10 @@ import java.nio.file.Path;
 public final class Probe {
     private static native void entered();
 
+    public static boolean headless() {
+        return Boolean.getBoolean("java.awt.headless") && ModuleLayer.boot().findModule("java.desktop").isEmpty();
+    }
+
     public static void hang() {
         entered();
         for (;;) java.util.concurrent.locks.LockSupport.park();

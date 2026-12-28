@@ -37,7 +37,7 @@ def enforcement(event):
     }
 
 
-def bundle(path, name, identifier, parent, jdk):
+def bundle(path, name, identifier, parent, jdk, mode):
     contents = path / "Contents"
     binary = contents / "MacOS" / name
     binary.parent.mkdir(parents=True)
@@ -49,12 +49,19 @@ def bundle(path, name, identifier, parent, jdk):
     extra = [ROOT / "item.m"]
     if jdk:
         extra.append("-DWITH_JVM")
+    framework = "AppKit"
     if name == "service":
-        extra.append(ROOT / "controls.m")
+        if mode in ("boards", "headless"):
+            extra += ["-DCANDIDATES", "-framework", "ApplicationServices", ROOT / "candidates.m"]
+            if mode == "headless":
+                framework = "Foundation"
+                extra.append("-DHEADLESS")
+        else:
+            extra.append(ROOT / "controls.m")
     if jdk and name == "service":
         extra += ["-I", jdk / "include", "-I", jdk / "include/darwin", ROOT / "jvm.m"]
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-unused-parameter", "-framework", "AppKit", "-framework", "CoreServices", "-framework", "Security", "-mmacosx-version-min=14",
+                    "-Wno-unused-parameter", "-framework", framework, "-framework", "CoreServices", "-framework", "Security", "-mmacosx-version-min=14",
                     f'-DPARENT_ID="{parent}"', *extra, ROOT / f"{name}.m", "-o", binary], check=True)
     return binary
 
@@ -215,6 +222,120 @@ def wait_exit(pids, seconds):
     return alive
 
 
+def apple_denied(status, live):
+    return {-1743: True, 0: False}.get(status) if live else None
+
+
+def owns_group(rows, worker, child, binary):
+    members = [(pid, ppid, path) for pid, ppid, group, path in rows if group == worker]
+    return (child > 1 and worker > 1 and worker != child
+            and {pid for pid, _, _ in members} == {worker, child}
+            and all(path == str(binary) for _, _, path in members)
+            and (child, worker, str(binary)) in members)
+
+
+def group_snapshot():
+    output = subprocess.check_output(["ps", "-ww", "-axo", "pid=,ppid=,pgid=,comm="], text=True)
+    for line in output.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4:
+            yield int(fields[0]), int(fields[1]), int(fields[2]), fields[3]
+
+
+def supervise(args, binary, mode, checks):
+    label = "Supervisor stopped worker and child " + (
+        "on cancellation" if mode == "groupCancel" else "after parent death")
+    checks[label] = None
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as parent:
+        try:
+            events = [json.loads(parent.stdout.readline()) for _ in range(3)]
+            event, java, entered = events
+            print(mode, "parent", parent.pid, events, flush=True)
+            worker, child = event["pid"], entered["child"]
+            if not all(enforcement(event).values()) or not java["headless"] or not java["startupNs"] or java["message"] != "A read java.base":
+                raise RuntimeError("Missing sandboxed JVM")
+            isolated = (event["checks"]["groupError"] == 0 and event["checks"]["group"] == worker
+                        and entered["live"] and owns_group(group_snapshot(), worker, child, binary))
+            checks["Exclusive test group " + mode] = bool(isolated)
+            if not isolated:
+                raise RuntimeError("Unverified group, refusing to signal")
+            start = time.monotonic()
+            parent.stdin.write("G")
+            parent.stdin.flush()
+            if mode == "groupDeath" and parent.wait(timeout=3) != -signal.SIGKILL:
+                raise RuntimeError("Missing parent death")
+            signalled = []
+            for pid in (child, worker):
+                if gone(pid):
+                    continue
+                if pid not in running(binary) or os.getpgid(pid) != worker:
+                    raise RuntimeError("Process identity changed")
+                os.kill(pid, signal.SIGKILL)
+                signalled.append(pid)
+            outstanding = wait_exit([worker, child], max(0, 2 - (time.monotonic() - start)))
+            elapsed = time.monotonic() - start
+            if mode == "groupCancel":
+                parent.stdin.write("D")
+                parent.stdin.flush()
+                if parent.wait(timeout=3) != 0:
+                    raise RuntimeError("Unexpected parent exit")
+            print(mode, "signalled", signalled, "survivors", sorted(outstanding), "elapsed", elapsed)
+            checks[label] = not outstanding and elapsed <= 2
+            if outstanding:
+                raise RuntimeError("Surviving group members")
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait()
+
+
+def measure_candidates(work, parent, service, requirement, mode, checks):
+    token = PARENT + "." + uuid.uuid4().hex
+    if mode == "boards":
+        seed, _ = trial(work, parent, requirement, "boards", checks, token)
+        switched, _ = trial(work, parent, requirement, "switch", checks, token)
+        policies = [run["checks"].get("generalPolicy") for run in (seed, switched)]
+        checks["General board always-deny policy"] = (
+            all(value == 3 for value in policies) if all(value in (2, 3) for value in policies) else None)
+        for key, label in [("known", "Parent release removed known marker"),
+                           ("other", "Parent release removed other marker")]:
+            checks[label] = (not switched["checks"][key] if seed["checks"][key]
+                             and seed["pid"] != switched["pid"] else None)
+        return
+    binary = service / "Contents/MacOS/service"
+    links = subprocess.check_output(["otool", "-L", binary], text=True)
+    print("Worker dependencies", *links.splitlines()[1:], sep="\n")
+    checks["Worker has no direct AppKit link"] = "AppKit.framework" not in links
+    event, java = trial(work, parent, requirement, "headless", checks, token)
+    checks["Headless JVM without java.desktop"] = java["headless"]
+    checks["NSPasteboard class absent at JVM startup"] = not java["appKitClass"]
+    checks["Headless worker cannot read named marker"] = False if java["marker"] else None
+    for method in ("PID", "Bundle"):
+        checks["Apple Events denied for live Finder via " + method] = apple_denied(
+            event["checks"].get("apple" + method), event["finder"] > 1)
+    checks["Spawn denied"] = {errno.EPERM: True, errno.EACCES: True, 0: False}.get(
+        event["checks"]["spawnError"])
+    state_token = PARENT + "." + uuid.uuid4().hex
+    first, written = trial(work, parent, requirement, "headlessSeed", checks, state_token)
+    second, observed = trial(work, parent, requirement, "headlessSwitch", checks, state_token)
+    seeded = (first["pid"] != second["pid"] and written["marker"] and written["headless"]
+              and observed["headless"] and not written["appKitClass"] and not observed["appKitClass"])
+    checks["Headless named board empty on this switch"] = (
+        observed["boardCount"] == 0 if seeded and observed["boardStatus"] == 0 else None)
+    event, _ = trial(work, parent, requirement, "watch", checks)
+    checks["Parent NOTE_EXIT watcher registered"] = event["checks"]["watchError"] == 0
+    proof = CONTAINER / "Data/note-exit"
+    checks["Watcher observed parent exit"] = (
+        proof.is_file() and not proof.is_symlink() and proof.read_bytes() == b"1")
+    for scenario in ("groupCancel", "groupDeath"):
+        wipe()
+        canary = work / "library.db"
+        value = uuid.uuid4().hex
+        canary.write_text(value)
+        supervise([parent, requirement, canary, value, scenario, token, "0", "0"],
+                  binary, scenario, checks)
+
+
 def trial(work, parent, requirement, mode, checks, token="", ports=(0, 0)):
     wipe()
     value = uuid.uuid4().hex
@@ -228,13 +349,13 @@ def trial(work, parent, requirement, mode, checks, token="", ports=(0, 0)):
         raise RuntimeError("No live service evidence")
     event = events[0]
     pid = event["pid"]
-    if mode in ("timeout", "death", "restart") and len(events) != 3:
+    if mode in ("timeout", "death", "watch", "restart") and len(events) != 3:
         raise RuntimeError("Missing lifecycle evidence")
     checks["Nested service identifier and CDHash"] = True
     checks.update(enforcement(event))
     if not all(enforcement(event).values()):
         raise RuntimeError("Native enforcement failed")
-    if mode in ("timeout", "death") and len(events) == 3:
+    if mode in ("timeout", "death", "watch") and len(events) == 3:
         lifecycle(mode, pid, events[2], result.returncode, checks,
                   parent.parents[1] / "XPCServices" / (WORKER + ".xpc") / "Contents/MacOS/service")
     elif wait_exit([pid], 4):
@@ -250,9 +371,9 @@ def trial(work, parent, requirement, mode, checks, token="", ports=(0, 0)):
     if mode == "native":
         return event, None
     java = events[1] if len(events) > 1 else None
-    expected = "B read java.base" if mode == "B" else "A read java.base"
+    expected = "B read java.base" if mode in ("B", "switch", "headlessSwitch") else "A read java.base"
     ok = bool(java and java["startupNs"] > 0 and java["message"] == expected)
-    if mode != "variant" and (not ok or result.returncode != (-9 if mode == "death" else 0)):
+    if mode != "variant" and (not ok or result.returncode != (-9 if mode in ("death", "watch") else 0)):
         raise RuntimeError("Incomplete trial " + mode)
     return event, java if ok else None
 
@@ -266,8 +387,8 @@ def lifecycle(mode, pid, info, status, checks, binary):
         print("PID", recorded, "state", state.stdout.strip())
         if state.stdout.strip().startswith("Z"):
             raise RuntimeError("Cannot count a zombie as a live descendant")
-    if status == (-9 if mode == "death" else 0):
-        suffix = " after parent death" if mode == "death" else " on cancellation"
+    if status == (-9 if mode in ("death", "watch") else 0):
+        suffix = " after parent death" if mode in ("death", "watch") else " on cancellation"
         checks["Child creation denied" + suffix] = False if children else (
             True if info["error"] in (errno.EPERM, errno.EACCES) else None)
         checks["Blocked worker gone" + suffix] = pid not in outstanding
@@ -349,6 +470,9 @@ def measure(work, parent, service, app, checks, mode, mask):
         print("Minimum mask", mask)
     requirement = seal(work, app, service, mask)
     checks["Signed entitlement inventory"] = True
+    if mode in ("boards", "headless"):
+        measure_candidates(work, parent, service, requirement, mode, checks)
+        return
     if mode == "jvm":
         pids, times = [], []
         for source in ("A", "B", "A", "B", "A"):
@@ -380,8 +504,8 @@ def measure(work, parent, service, app, checks, mode, mask):
 def run(work, mode, jdk, checks, mask):
     app = work / "Probe.app"
     service = app / "Contents/XPCServices" / (WORKER + ".xpc")
-    parent = bundle(app, "parent", PARENT, PARENT, jdk)
-    child = bundle(service, "service", WORKER, PARENT, jdk)
+    parent = bundle(app, "parent", PARENT, PARENT, jdk, mode)
+    child = bundle(service, "service", WORKER, PARENT, jdk, mode)
     if jdk:
         package_runtime(work, service, jdk)
         checks["Packaged java.base signatures"] = True
@@ -415,7 +539,7 @@ def report(checks):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    for key in ("native", "build-only", "jvm", "controls", "release"):
+    for key in ("native", "build-only", "jvm", "controls", "release", "boards", "headless"):
         group.add_argument("--" + key, dest="mode", action="store_const", const=key.split("-")[0])
     parser.add_argument("--jdk", type=Path, default=os.getenv("JAVA_HOME"))
     parser.add_argument("--mask", type=int, choices=range(8), default=5)
@@ -423,6 +547,10 @@ def main():
     if not args.mode:
         record = json.loads((ROOT / "measurement.json").read_text())
         print("Recorded results", record["host"], record["runtime"])
+        for name, evidence in record["candidates"].items():
+            print("Candidate", name, evidence["serviceCDHash"])
+            report(evidence["checks"])
+        print("Baseline", record["serviceCDHash"])
         print("JVM startup ms", record["startupMs"])
         print("Worker entitlements", *record["serviceEntitlements"])
         for mask, outcome in enumerate(record["startupByMask"]):

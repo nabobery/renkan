@@ -133,5 +133,111 @@
     "Keychain access groups": "Test isolation of an item scoped to a signed access group.",
     "Notarization": "Establish that Apple accepts a submitted build.",
     "Gatekeeper acceptance": "Establish normal first launch of a quarantined distribution on a clean Mac."
+  },
+  "candidates": {
+    "boards": {
+      "parentCDHash": "e0dda80128ffc5097a6239b0a8bc2f016276acab",
+      "serviceCDHash": "24f20cf0cb8fe6d586b624527e7a124096ff04cb",
+      "seed": {
+        "namedPolicy": 2,
+        "known": true,
+        "generalPolicy": 2,
+        "other": true
+      },
+      "nextWorker": {
+        "namedPolicy": 2,
+        "known": false,
+        "generalPolicy": 2,
+        "other": true
+      },
+      "checks": {
+        "General board always-deny policy": false,
+        "General clipboard contents inaccessible": null,
+        "Parent release removed known marker": true,
+        "Parent release removed other marker": false
+      }
+    },
+    "headless": {
+      "parentCDHash": "308fa27165a74295071c169129504deb6ee67945",
+      "serviceCDHash": "00ccc3b09ce1214c6becdd0058125293320f78b8",
+      "preflightAndSpawn": {
+        "applePID": -600,
+        "spawnError": 0,
+        "appleBundle": -600
+      },
+      "finderPID": 36123,
+      "headless": {
+        "worker": 89839,
+        "headless": true,
+        "appKitClass": false,
+        "boardCount": 1,
+        "boardStatus": 0,
+        "marker": true,
+        "message": "A read java.base"
+      },
+      "headlessSeed": {
+        "worker": 89843,
+        "headless": true,
+        "appKitClass": false,
+        "boardCount": 1,
+        "boardStatus": 0,
+        "marker": true,
+        "message": "A read java.base"
+      },
+      "headlessSwitch": {
+        "worker": 89845,
+        "headless": true,
+        "appKitClass": false,
+        "boardCount": 1,
+        "boardStatus": 0,
+        "marker": true,
+        "message": "B read java.base"
+      },
+      "watcher": {
+        "worker": 89847,
+        "child": 89848,
+        "survivorsAtTwoSeconds": [
+          89848
+        ]
+      },
+      "groupCancel": {
+        "group": 89894,
+        "signalledPids": [
+          89895,
+          89894
+        ],
+        "survivors": [],
+        "elapsedMs": 85.468
+      },
+      "groupDeath": {
+        "group": 89900,
+        "signalledPids": [
+          89901,
+          89900
+        ],
+        "survivors": [],
+        "elapsedMs": 88.983
+      },
+      "checks": {
+        "All possible descendants owned": null,
+        "Worker has no direct AppKit link": true,
+        "Headless JVM without java.desktop": true,
+        "NSPasteboard class absent at JVM startup": true,
+        "Headless worker cannot read named marker": false,
+        "Apple Events denied for live Finder via PID": null,
+        "Apple Events denied for live Finder via Bundle": null,
+        "Spawn denied": false,
+        "Headless named board empty on this switch": false,
+        "Parent NOTE_EXIT watcher registered": true,
+        "Watcher observed parent exit": true,
+        "Supervisor stopped worker and child on cancellation": true,
+        "Exclusive test group groupCancel": true,
+        "Supervisor stopped worker and child after parent death": true,
+        "Exclusive test group groupDeath": true,
+        "Blocked worker gone after parent death": true,
+        "Descendants gone after parent death": false,
+        "Child creation denied after parent death": false
+      }
+    }
   }
 }

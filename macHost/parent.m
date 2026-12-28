@@ -63,7 +63,8 @@ static void lifecycle(NSString *mode, const char *requirement, xpc_connection_t 
         emit(@{@"second": @(refused), @"replay": @(replay), @"newPID": @(xpc_connection_get_pid(fresh)),
                @"stale": @(xpc_dictionary_get_bool(stale, "refused"))});
         xpc_connection_cancel(fresh);
-    } else if ([mode isEqual:@"timeout"] || [mode isEqual:@"death"]) {
+    } else if ([mode isEqual:@"timeout"] || [mode isEqual:@"death"] ||
+               [mode isEqual:@"watch"] || [mode hasPrefix:@"group"]) {
         xpc_object_t request = xpc_dictionary_create_empty();
         xpc_dictionary_set_bool(request, "hang", true);
         xpc_connection_send_message_with_reply(peer, request, NULL, ^(xpc_object_t response) {
@@ -74,9 +75,16 @@ static void lifecycle(NSString *mode, const char *requirement, xpc_connection_t 
         pid_t child = xpc_dictionary_get_int64(blocked, "child");
         emit(@{@"child": @(child), @"error": @(xpc_dictionary_get_int64(blocked, "childError")),
                @"live": @(child > 1 && !kill(child, 0))});
-        if ([mode isEqual:@"death"]) kill(getpid(), SIGKILL);
+        if ([mode hasPrefix:@"group"]) {
+            if (getchar() != 'G') exit(2);
+            if ([mode isEqual:@"groupCancel"]) {
+                if (getchar() != 'D') exit(2);
+                return;
+            }
+        }
+        if (![mode isEqual:@"timeout"]) kill(getpid(), SIGKILL);
         if (xpc_connection_get_pid(peer) != pid || kill(pid, SIGKILL)) exit(2);
-    } else if ([mode isEqual:@"seed"]) {
+    } else if ([mode isEqual:@"seed"] || [mode isEqual:@"boards"] || [mode isEqual:@"headlessSeed"]) {
         if (xpc_connection_get_pid(peer) != pid || kill(pid, SIGKILL)) exit(2);
     }
 }
@@ -90,6 +98,14 @@ int main(int argc, const char **argv) {
         entered = dispatch_semaphore_create(0);
 #endif
         NSString *mode = @(argv[4]);
+        NSRunningApplication *finder = nil;
+        if ([mode isEqual:@"switch"]) {
+            NSString *known = [@(argv[5]) stringByAppendingString:@"known"];
+            [[NSPasteboard pasteboardWithName:known] releaseGlobally];
+        }
+        if ([mode isEqual:@"headless"]) {
+            finder = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject;
+        }
         xpc_connection_t peer = connectService(argv[1]);
         int fd = open(argv[2], O_RDONLY | O_NOFOLLOW);
         struct stat file;
@@ -104,12 +120,15 @@ int main(int argc, const char **argv) {
             [NSApp finishLaunching];
             NSString *root = [@(argv[2]) stringByDeletingLastPathComponent];
             item = readSyntheticItem([root stringByAppendingPathComponent:@"test.keychain-db"], argv[5]);
+        }
+        if ([mode isEqual:@"controls"] || [mode isEqual:@"headless"]) {
             paste = [NSPasteboard pasteboardWithName:@(argv[5])];
             [paste clearContents];
             if (![paste setString:@"synthetic" forType:NSPasteboardTypeString] ||
                 ![[paste stringForType:NSPasteboardTypeString] isEqual:@"synthetic"]) return 2;
         }
         xpc_object_t request = xpc_dictionary_create_empty();
+        if (finder && !finder.terminated) xpc_dictionary_set_int64(request, "finder", finder.processIdentifier);
         xpc_dictionary_set_string(request, "file", argv[2]);
         xpc_dictionary_set_string(request, "mode", argv[4]);
         xpc_dictionary_set_string(request, "token", argv[5]);
@@ -118,7 +137,7 @@ int main(int argc, const char **argv) {
         xpc_dictionary_set_int64(request, "tcp", atoi(argv[6]));
         xpc_dictionary_set_int64(request, "udp", atoi(argv[7]));
         xpc_object_t reply = sendRequest(peer, request);
-        [paste releaseGlobally];
+        if (![mode isEqual:@"headless"]) [paste releaseGlobally];
         pid_t pid = xpc_connection_get_pid(peer);
         unsigned flags = 0;
         if (csops(pid, 0, &flags, sizeof(flags))) return 2;
@@ -130,7 +149,8 @@ int main(int argc, const char **argv) {
         int64_t error = xpc_dictionary_get_int64(reply, "error");
         int sandbox = sandbox_check(pid, NULL, 0);
         int parent = sandbox_check(getpid(), NULL, 0);
-        emit(@{@"pid": @(pid), @"flags": @(flags), @"sandbox": @(sandbox), @"checks": checks, @"parentItem": @(item),
+        emit(@{@"finder": @(finder && !finder.terminated ? finder.processIdentifier : 0), @"pid": @(pid),
+               @"flags": @(flags), @"sandbox": @(sandbox), @"checks": checks, @"parentItem": @(item),
                @"parent": @(parent), @"read": @(match), @"error": @(error)});
         close(fd);
 #ifdef WITH_JVM
@@ -141,10 +161,20 @@ int main(int argc, const char **argv) {
             xpc_object_t start = xpc_dictionary_create_empty();
             xpc_dictionary_set_bool(start, "start", true);
             xpc_dictionary_set_string(start, "challenge", challenge);
-            xpc_dictionary_set_bool(start, "sourceB", [mode isEqual:@"B"]);
+            xpc_dictionary_set_bool(start, "sourceB", [mode isEqual:@"B"] || [mode isEqual:@"switch"]
+                                    || [mode isEqual:@"headlessSwitch"]);
             xpc_object_t java = sendRequest(peer, start);
             if (pid != xpc_connection_get_pid(peer) || xpc_dictionary_get_bool(java, "refused")) return 2;
-            emit(@{@"startupNs": @(xpc_dictionary_get_uint64(java, "startupNs")),
+            if ([mode isEqual:@"headless"]) [paste releaseGlobally];
+            if ([mode isEqual:@"headlessSwitch"]) {
+                [[NSPasteboard pasteboardWithName:@(argv[5])] releaseGlobally];
+            }
+            emit(@{@"headless": @(xpc_dictionary_get_bool(java, "headless")),
+                   @"appKitClass": @(xpc_dictionary_get_bool(java, "appKitClass")),
+                   @"marker": @(xpc_dictionary_get_bool(java, "marker")),
+                   @"boardCount": @(xpc_dictionary_get_int64(java, "boardCount")),
+                   @"boardStatus": @(xpc_dictionary_get_int64(java, "boardStatus")),
+                   @"startupNs": @(xpc_dictionary_get_uint64(java, "startupNs")),
                    @"message": @(xpc_dictionary_get_string(java, "message") ?: ""),
                    @"loadError": @(xpc_dictionary_get_string(java, "loadError") ?: ""),
                    @"status": @(xpc_dictionary_get_int64(java, "status"))});
