@@ -48,29 +48,36 @@ class MacKeychainKeyStoreRealTest {
         val created = PointerByReference()
         val status = security.SecKeychainCreate(folder.resolve("test.keychain-db").toString(), password.size, password, 0, null, created)
         assertEquals(0, status, "SecKeychainCreate")
-        keychain = created.value
+        // Without a handle the calls would reach the default keychain.
+        keychain = checkNotNull(created.value) { "SecKeychainCreate gave no keychain." }
     }
 
     @AfterTest
     fun deleteKeychain() {
-        keychain?.let {
-            security.SecKeychainDelete(it)
-            Native.load("CoreFoundation", TestCoreFoundation::class.java).CFRelease(it)
+        try {
+            keychain?.let {
+                try {
+                    assertEquals(0, security.SecKeychainDelete(it), "SecKeychainDelete")
+                } finally {
+                    Native.load("CoreFoundation", TestCoreFoundation::class.java).CFRelease(it)
+                }
+            }
+        } finally {
+            if (::folder.isInitialized) folder.toFile().deleteRecursively()
         }
-        if (::folder.isInitialized) folder.toFile().deleteRecursively()
     }
 
     private fun store() = MacKeychainKeyStore("real-keychain-test", SecurityKeychain(keychain))
 
     @Test
-    fun keyIsMissingThenKeptThenReplaced() {
+    fun keyIsMissingThenKeptAndNeverReplaced() {
         assertEquals(WrappingKeyLookup.Missing, store().load())
         val key = ByteArray(WrappingKeyLookup.KEY_BYTES).also(SecureRandom()::nextBytes)
         store().save(key)
         assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store().load()).key)
         val other = ByteArray(WrappingKeyLookup.KEY_BYTES).also(SecureRandom()::nextBytes)
-        store().save(other)
-        assertContentEquals(other, assertIs<WrappingKeyLookup.Present>(store().load()).key)
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store().save(other) }.problem)
+        assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store().load()).key)
     }
 
     @Test

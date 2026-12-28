@@ -5,6 +5,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 /** The keychain's answers as the store reads them, through a binding that never reaches Security.framework. */
 class MacKeychainKeyStoreTest {
@@ -14,6 +15,13 @@ class MacKeychainKeyStoreTest {
         var addStatus: Int? = null
         var replaceStatus: Int? = null
         var failsToLink = false
+        var unusable = false
+
+        /** Whether the keychain is locked, or null when that can't be told. */
+        var locked: Boolean? = false
+
+        /** What lookups answer first, one each, before the kept [password] does. */
+        val findAnswers = ArrayDeque<KeychainAnswer>()
         val calls = mutableListOf<String>()
         val names = mutableSetOf<Pair<String, String>>()
 
@@ -21,6 +29,8 @@ class MacKeychainKeyStoreTest {
             names += service to account
             calls += "find"
             if (failsToLink) throw UnsatisfiedLinkError("Security")
+            if (unusable) throw KeychainUnusable()
+            findAnswers.removeFirstOrNull()?.let { return it }
             findStatus?.let { return KeychainAnswer(it) }
             return password?.let { KeychainAnswer(SUCCESS, it.copyOf()) } ?: KeychainAnswer(ITEM_NOT_FOUND)
         }
@@ -29,6 +39,7 @@ class MacKeychainKeyStoreTest {
             names += service to account
             calls += "add"
             if (failsToLink) throw UnsatisfiedLinkError("Security")
+            if (unusable) throw KeychainUnusable()
             addStatus?.let { return it }
             if (this.password != null) return DUPLICATE_ITEM
             this.password = password.copyOf()
@@ -44,6 +55,11 @@ class MacKeychainKeyStoreTest {
             this.password = password.copyOf()
             return SUCCESS
         }
+
+        override fun isLocked(): Boolean? {
+            calls += "locked"
+            return locked
+        }
     }
 
     private val keychain = FakeKeychain()
@@ -55,9 +71,9 @@ class MacKeychainKeyStoreTest {
         assertEquals(WrappingKeyLookup.Missing, store.load())
         store.save(key)
         assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store.load()).key)
-        val other = ByteArray(WrappingKeyLookup.KEY_BYTES) { 7 }
-        store.save(other)
-        assertContentEquals(other, assertIs<WrappingKeyLookup.Present>(store.load()).key)
+        // A key that is there is never replaced, since every secret encrypted with it would be lost.
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(ByteArray(WrappingKeyLookup.KEY_BYTES) { 7 }) }.problem)
+        assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store.load()).key)
         assertEquals(setOf(MacKeychainKeyStore.SERVICE to "install"), keychain.names)
     }
 
@@ -94,7 +110,74 @@ class MacKeychainKeyStoreTest {
         assertEquals(WrappingKeyLookup.Missing, store.load())
         store.save(key)
         assertContentEquals(key, keychain.password)
-        assertEquals(listOf("find", "add", "replace"), keychain.calls)
+        assertEquals(listOf("find", "add", "find", "replace"), keychain.calls)
+    }
+
+    @Test
+    fun itemFoundOnlyWhenAddingIsNeverReplacedWhileItHoldsAKey() {
+        // A keychain the lookup skipped, as Apple's search does for one it can't search, holds a key all along.
+        val kept = ByteArray(WrappingKeyLookup.KEY_BYTES) { 9 }
+        keychain.password = kept.copyOf()
+        keychain.findAnswers += KeychainAnswer(ITEM_NOT_FOUND)
+        assertEquals(WrappingKeyLookup.Missing, store.load())
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
+        assertContentEquals(kept, keychain.password)
+        assertEquals(listOf("find", "add", "find"), keychain.calls)
+
+        keychain.calls.clear()
+        keychain.findAnswers += KeychainAnswer(-25308)
+        assertEquals(KeyStoreProblem.Locked, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
+        keychain.findAnswers += KeychainAnswer(ITEM_NOT_FOUND)
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
+        assertContentEquals(kept, keychain.password)
+        assertTrue("replace" !in keychain.calls)
+    }
+
+    @Test
+    fun answersALockedKeychainSharesWithARefusalAreToldApartByItsLockState() {
+        val expected = mapOf(true to KeyStoreProblem.Locked, false to KeyStoreProblem.Denied, null to KeyStoreProblem.Unavailable)
+        for ((locked, problem) in expected) {
+            keychain.locked = locked
+            for (status in listOf(-128, -25293)) {
+                keychain.findStatus = status
+                assertEquals(WrappingKeyLookup.Unavailable(problem), store.load(), "find $status, locked $locked")
+                keychain.addStatus = status
+                assertEquals(problem, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem, "add $status, locked $locked")
+            }
+        }
+    }
+
+    @Test
+    fun keychainWhosePromptsCannotBeTurnedOffIsUnavailable() {
+        keychain.unusable = true
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
+    }
+
+    @Test
+    fun interactionIsTurnedOffForTheCallAndBackAfterOrTheCallIsRefused() {
+        val writes = mutableListOf<Byte>()
+        var ran = 0
+        assertEquals("done", withInteractionOff(read = { 1 }, write = { writes += it; true }) { ran++; "done" })
+        assertEquals(listOf<Byte>(0, 1), writes)
+
+        // An unknown setting is never changed, since it could not be put back.
+        writes.clear()
+        assertFailsWith<KeychainUnusable> { withInteractionOff(read = { null }, write = { writes += it; true }) { ran++ } }
+        assertEquals(emptyList(), writes)
+        assertFailsWith<KeychainUnusable> { withInteractionOff(read = { 1 }, write = { writes += it; false }) { ran++ } }
+        assertEquals(listOf<Byte>(0), writes)
+        assertEquals(1, ran)
+
+        // A setting that could not be put back fails the call, also after it ran.
+        writes.clear()
+        assertFailsWith<KeychainUnusable> { withInteractionOff(read = { 1 }, write = { writes += it; it == 0.toByte() }) { ran++ } }
+        assertEquals(listOf<Byte>(0, 1), writes)
+        assertEquals(2, ran)
+
+        writes.clear()
+        assertFailsWith<IllegalStateException> { withInteractionOff(read = { 1 }, write = { writes += it; true }) { error("failed") } }
+        assertEquals(listOf<Byte>(0, 1), writes)
     }
 
     @Test
@@ -104,6 +187,7 @@ class MacKeychainKeyStoreTest {
         keychain.addStatus = -128
         assertEquals(KeyStoreProblem.Denied, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         // An item that is there to add over and gone to replace cannot be told apart from a failing store.
+        keychain.password = ByteArray(16)
         keychain.addStatus = DUPLICATE_ITEM
         keychain.replaceStatus = ITEM_NOT_FOUND
         assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
