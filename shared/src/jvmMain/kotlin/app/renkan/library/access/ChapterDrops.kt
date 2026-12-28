@@ -140,8 +140,8 @@ class ChapterDrops internal constructor(
             try {
                 add(attempt, path)
             } finally {
-                importing.set(false)
                 mutableState.update { it.copy(importing = false) }
+                importing.set(false)
             }
         }
         return true

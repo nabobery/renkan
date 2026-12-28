@@ -45,5 +45,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0040](./0040-one-desktop-process-owns-the-library.md) | One desktop process owns the library folder from startup until the offline store closes |
 | [0042](./0042-desktop-source-secrets.md) | Source secrets on the desktop, in one AES-GCM file per source under a key the system key store protects, with a locked store kept apart from a lost key (proposed) |
 | [0045](./0045-desktop-distribution-through-github-releases.md) | Desktop installers drafted as GitHub Releases with `SHA256SUMS`, an ad-hoc-signed DMG and an unsigned MSI, and signing left to a future owner-controlled job |
+| [0047](./0047-desktop-file-drops.md) | One file or folder dropped on the desktop library window, added by the same action and checks as a picked one |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
