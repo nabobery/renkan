@@ -98,7 +98,16 @@ data class DropState(val importing: Boolean = false, val refusal: String? = null
  * and a drop while an action or another drop runs or while a chapter is open, are refused before
  * anything is read or written.
  */
-class ChapterDrops(private val library: LocalLibrary, private val picker: DropPicker, private val scope: CoroutineScope) {
+class ChapterDrops internal constructor(
+    private val library: LocalLibrary,
+    private val picker: DropPicker,
+    private val scope: CoroutineScope,
+    private val readAttributes: suspend (Path) -> BasicFileAttributes,
+) {
+    constructor(library: LocalLibrary, picker: DropPicker, scope: CoroutineScope) : this(
+        library, picker, scope, { path -> withContext(Dispatchers.IO) { Files.readAttributes(path, BasicFileAttributes::class.java) } },
+    )
+
     private val mutableState = MutableStateFlow(DropState())
     val state: StateFlow<DropState> = mutableState.asStateFlow()
 
@@ -132,7 +141,7 @@ class ChapterDrops(private val library: LocalLibrary, private val picker: DropPi
     private suspend fun add(path: Path) {
         val name = path.fileName?.toString() ?: path.toString()
         val attributes = try {
-            withContext(Dispatchers.IO) { Files.readAttributes(path, BasicFileAttributes::class.java) }
+            readAttributes(path)
         } catch (_: NoSuchFileException) {
             refuse("“$name” can't be found.")
             return

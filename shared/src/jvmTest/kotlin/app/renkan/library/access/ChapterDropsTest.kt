@@ -25,6 +25,7 @@ import java.net.URI
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.text.Normalizer
 import kotlinx.coroutines.CompletableDeferred
@@ -62,12 +63,18 @@ class ChapterDropsTest {
         val answers = ArrayDeque<Path>()
         var asked = 0
 
+        /** When set, a dialog signals [shown] and stays open until [hold] completes. */
+        var hold: CompletableDeferred<Unit>? = null
+        val shown = CompletableDeferred<Unit>()
+
         override suspend fun pickArchive(): LocalDocument? = pick()
 
         override suspend fun pickFolder(): LocalDocument? = pick()
 
-        private fun pick(): LocalDocument? {
+        private suspend fun pick(): LocalDocument? {
             asked++
+            shown.complete(Unit)
+            hold?.await()
             return answers.removeFirstOrNull()?.let(PathDocuments::describe)
         }
     }
@@ -486,6 +493,53 @@ class ChapterDropsTest {
             db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(listOf(member), counts, categories = emptyList()), ImportFixture.at) }
         }
     }
+
+    /** Drops whose check of what was dropped signals [checking] and waits at [checked]. */
+    private class GatedChecks(side: Side, scope: CoroutineScope) {
+        val checking = CompletableDeferred<Unit>()
+        val checked = CompletableDeferred<Unit>()
+        val drops = ChapterDrops(side.library, side.picker, scope) { path ->
+            checking.complete(Unit)
+            checked.await()
+            Files.readAttributes(path, BasicFileAttributes::class.java)
+        }
+    }
+
+    @Test
+    fun aDropWhoseActionLosesToAFolderAddIsRefused() = one({ side ->
+        val gated = GatedChecks(side, scope)
+        val dropped = archive("A.cbz", "a")
+        assertTrue(gated.drops.drop(listOf(dropped)))
+        gated.checking.await()
+        // A person adds a folder while the drop is still being checked, and its dialog stays open.
+        val dialog = CompletableDeferred<Unit>()
+        side.dialogs.hold = dialog
+        side.dialogs.answers.addLast(folder("Pages", "b"))
+        side.library.addFolder()
+        side.dialogs.shown.await()
+        gated.checked.complete(Unit)
+        dialog.complete(Unit)
+        gated.drops.state.first { !it.importing }
+        val end = side.idle()
+        assertEquals(BUSY, gated.drops.state.value.refusal)
+        assertEquals(listOf("Pages"), end.editions.map { it.seriesTitle })
+        assertFalse(side.boundTo(dropped))
+    })
+
+    @Test
+    fun aLateRefusalOfAnEarlierDropLeavesTheLaterRefusalShown() = one({ side ->
+        val gated = GatedChecks(side, scope)
+        val notes = files.resolve("notes.txt")
+        Files.writeString(notes, "hello")
+        assertTrue(gated.drops.drop(listOf(notes)))
+        gated.checking.await()
+        assertFalse(gated.drops.drop(listOf(archive("chapter.cbz", "a"))))
+        assertEquals(BUSY, gated.drops.state.value.refusal)
+        gated.checked.complete(Unit)
+        gated.drops.state.first { !it.importing }
+        assertEquals(BUSY, gated.drops.state.value.refusal)
+        assertTrue(side.idle().editions.isEmpty())
+    })
 
     @Test
     fun aDroppedFileListIsReadAsPaths() {
