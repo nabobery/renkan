@@ -190,9 +190,11 @@ class ChapterDrops internal constructor(
             try {
                 add(attempt, path)
             } finally {
-                // Admission reopens before the drop is shown as finished, so a drop made once it shows is admitted.
-                importing.set(false)
-                mutableState.update { it.copy(importing = false) }
+                // Under the lock a new drop publishes under, so this never hides a drop admitted meanwhile.
+                synchronized(attempts) {
+                    importing.set(false)
+                    mutableState.update { it.copy(importing = false) }
+                }
             }
         }
         return true
