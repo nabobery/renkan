@@ -366,6 +366,8 @@ private fun ReaderWindowContent(
                     onPreviousChapter = rows.adjacentChapter(chapter, forward = false)?.let { { move(forward = false) } },
                     onNextChapter = rows.adjacentChapter(chapter, forward = true)?.let { { move(forward = true) } },
                     questionOpen = question != null,
+                    fromSource = rows.editionOf(chapter)?.fromSource == true,
+                    readsSources = rows.readsSources,
                     onUseNewPages = { handle.useNewPages(chapter) },
                     onDownloadAgain = { handle.downloadAgain(chapter) },
                     downloadingAgain = repair?.pending == true,

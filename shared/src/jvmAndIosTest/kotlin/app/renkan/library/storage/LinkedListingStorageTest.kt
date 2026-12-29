@@ -261,6 +261,7 @@ class LinkedListingStorageTest {
 
         assertEquals(listOf(book("B1"), book("B2"), book("B3")), history.map { ids.getValue(it.chapterId) })
         // The chapter the source lists now opens without pages, and the two that cannot open are named apart.
+        assertEquals(listOf(false, true, null), history.map { it.unlisted })
         assertEquals(listOf(false, true, true), history.map { it.disconnected })
         assertEquals(1, withRawConnection(path) { it.long("SELECT count(*) FROM manifest_revision WHERE chapter_id = '${byKey.getValue(book("B2")).value}'") })
     }

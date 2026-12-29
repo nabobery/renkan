@@ -145,6 +145,8 @@ class ReaderLibraryActions(
     val downloadingAgain: Boolean = false,
     /** What came of the last **Download again** of this chapter. */
     val downloadAgainOutcome: String? = null,
+    val readsSources: Boolean = true,
+    val fromSource: Boolean = false,
 )
 
 /**
@@ -196,11 +198,16 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 },
                 actions = {
                     if (library != null) {
-                        IconButton(onClick = { library.onPreviousChapter?.invoke(); focus.requestFocus() }, enabled = library.onPreviousChapter != null) {
-                            Icon(PreviousChapter, contentDescription = "Previous chapter", modifier = mirrored)
+                        val localOnly = library.fromSource && !library.readsSources
+                        if (!localOnly || library.onPreviousChapter != null) {
+                            IconButton(onClick = { library.onPreviousChapter?.invoke(); focus.requestFocus() }, enabled = library.onPreviousChapter != null) {
+                                Icon(PreviousChapter, contentDescription = "Previous chapter", modifier = mirrored)
+                            }
                         }
-                        IconButton(onClick = { library.onNextChapter?.invoke(); focus.requestFocus() }, enabled = library.onNextChapter != null) {
-                            Icon(NextChapter, contentDescription = "Next chapter", modifier = mirrored)
+                        if (!localOnly || library.onNextChapter != null) {
+                            IconButton(onClick = { library.onNextChapter?.invoke(); focus.requestFocus() }, enabled = library.onNextChapter != null) {
+                                Icon(NextChapter, contentDescription = "Next chapter", modifier = mirrored)
+                            }
                         }
                     }
                     if (shown != null) {
@@ -290,7 +297,7 @@ private fun Problem(problem: ReaderProblem, retry: () -> Unit, library: ReaderLi
     Bar {
         Column {
             Text(problem.message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            val downloading = library?.takeIf { ReaderAction.DownloadAgain in problem.actions }
+            val downloading = library?.takeIf { it.readsSources && ReaderAction.DownloadAgain in problem.actions }
             val said = if (downloading?.downloadingAgain == true) "Asking for the damaged pages…" else downloading?.downloadAgainOutcome
             if (said != null) {
                 Text(said, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -304,10 +311,13 @@ private fun Problem(problem: ReaderProblem, retry: () -> Unit, library: ReaderLi
 @Composable
 private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: ReaderLibraryActions?, inverse: Boolean = false) {
     val color = if (inverse) MaterialTheme.colorScheme.inversePrimary else MaterialTheme.colorScheme.primary
+    if (library?.readsSources == false && (ReaderAction.DownloadAgain in actions || ReaderAction.UseNewPages in actions)) {
+        Text(SOURCES_UNAVAILABLE, style = MaterialTheme.typography.bodyMedium)
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (ReaderAction.Retry in actions) TextButton(onClick = retry) { Text("Retry", color = color) }
-        if (library != null && ReaderAction.UseNewPages in actions) TextButton(onClick = library.onUseNewPages) { Text("Use new pages", color = color) }
-        if (library != null && ReaderAction.DownloadAgain in actions) {
+        if (library?.readsSources == true && ReaderAction.UseNewPages in actions) TextButton(onClick = library.onUseNewPages) { Text("Use new pages", color = color) }
+        if (library?.readsSources == true && ReaderAction.DownloadAgain in actions) {
             val offered = !library.downloadingAgain
             TextButton(onClick = library.onDownloadAgain, enabled = offered) { Text("Download again", color = if (offered) color else color.copy(alpha = 0.5f)) }
         }

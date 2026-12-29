@@ -1746,7 +1746,7 @@ class ReaderSession internal constructor(
 
     /** A downloaded page whose file no longer holds what was kept is downloaded again, never asked of the source here. */
     private fun describeDownloadedPage(failure: Exception): PageProblem = when (failure) {
-        is StoredPageException -> PageProblem("This downloaded page is damaged. Download it again to read it.", DOWNLOAD_AGAIN)
+        is StoredPageException -> PageProblem("This downloaded page is damaged.", DOWNLOAD_AGAIN)
         is StoredPageUnreadableException -> PageProblem("This device couldn't read the downloaded page. Try again.", RETRY)
         is PageNotDownloadedException -> PageProblem("This page wasn't downloaded, and its source can't be asked for it now.", RETRY)
         else -> describeSourcePage(failure)
