@@ -39,7 +39,7 @@ Resetting a title's layout clears its row. It doesn't rewrite chapter history or
 
 ### Which layout a chapter opens with
 
-When a chapter opens, a later change chooses its layout in this order:
+When a chapter opens, its layout comes from the first of these that it has:
 
 1. The edition's chosen layout, when it has one.
 2. The layout carried from the chapter the person was just reading, when they move on to the next chapter.
@@ -52,9 +52,9 @@ Choosing a layout for an edition, or clearing it, only changes the row. It never
 
 ### Where the person chooses it
 
-`LibraryEdition.readingLayout` shows the chosen layout, and `LocalLibrary.setReadingLayout(editionId, layout)` sets it, or resets it with null. It is queued like the library's other changes, such as favorites.
+`LibraryEdition.readingLayout` shows the chosen layout, and `LocalLibrary.setReadingLayout(editionId, layout)` sets it, or resets it with null. It is queued like the library's other changes, such as favorites, and returns once the library shows the result, or once the change failed or was refused.
 
-A title's **More actions** menu has **Layout for this title…**, beside **Categories…**. It opens a dialog that says how the title's chapters open, with the reader's choices: Continuous, Single page or Two pages, then a reading direction for the paged modes, **Reset layout** and **Done**. Each choice applies at once. Choosing a paged mode for a title without a layout starts it right to left, as the reader's sheet does. Each choice is a chip that takes focus and activates with Enter or Space. The menu item is disabled while the library can't be written. A dialog keeps the chapter list where it was on a small screen.
+A title's **More actions** menu has **Layout for this title…**, beside **Categories…**. It opens a dialog that says how the title's chapters open, with the reader's choices: Continuous, Single page or Two pages, then a reading direction for the paged modes, **Reset layout** and **Done**. Each choice applies at once. Until the library shows it, the dialog shows the choice and the other choices wait, so each one builds on the layout the library holds and a failed write shows what is stored. Choosing a paged mode for a title without a layout starts it right to left, as the reader's sheet does. Each choice is a chip that takes focus and activates with Enter or Space. The menu item is disabled while the library can't be written. A dialog keeps the chapter list where it was on a small screen.
 
 The reader's **Reading mode** sheet stays as it was: it changes only the chapter being read, and the next chapter carries that choice only when the title has no layout of its own. Setting a title's layout is a choice about the title, so it lives with the title, and the sheet keeps one meaning.
 
