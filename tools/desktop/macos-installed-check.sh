@@ -236,6 +236,9 @@ launch() {
         [ "$SECONDS" -lt "$deadline" ] || fail "Renkan showed no window within 90 seconds"
         sleep 1
         window=$(window_of "$pid")
+        # A new window opens on the app's own Space, which is not on screen while another app fills the screen.
+        # Activating the app, as a click on its Dock icon does, switches to it.
+        [ -n "$window" ] || osascript -e "tell application \"$app\" to activate" >/dev/null 2>&1 || true
     done
     echo "Renkan shows window ${window% *}, ${window#* }"
     if screencapture -x -o -l "${window% *}" "$work/$label.png" 2>/dev/null; then
