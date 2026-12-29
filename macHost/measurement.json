@@ -1,0 +1,243 @@
+{
+  "host": "macOS 26.5.2 (25F84), arm64, Xcode 26.2",
+  "runtime": "Temurin 21.0.13.1, java.base",
+  "parentCDHash": "13719af2c765c4948f2f23cb63ec1acbb0921d69",
+  "serviceCDHash": "cdc48f94139f2860faaf0c087b02e2f6366ee633",
+  "serviceEntitlements": [
+    "com.apple.security.app-sandbox",
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.disable-library-validation"
+  ],
+  "startupMs": [
+    20.759,
+    20.239,
+    20.608,
+    34.639,
+    20.131
+  ],
+  "sources": [
+    "A",
+    "B",
+    "A",
+    "B",
+    "A"
+  ],
+  "pids": [
+    36736,
+    36738,
+    36740,
+    36742,
+    36744
+  ],
+  "flags": "0x22011301",
+  "sandbox": 1,
+  "parent": 0,
+  "canaryErrno": 1,
+  "startupByMask": [
+    "Team ID mismatch",
+    "Team ID mismatch",
+    "Team ID mismatch",
+    "Team ID mismatch",
+    "XPC interrupted",
+    "Java reply",
+    "Java reply",
+    "Java reply"
+  ],
+  "survivorsAtTwoSeconds": {
+    "cancellation": {
+      "36378": "S"
+    },
+    "parentDeath": {
+      "36418": "Ss",
+      "36419": "S"
+    }
+  },
+  "appleEvents": -600,
+  "parentItem": 0,
+  "serviceItem": -25300,
+  "zipSHA256": "80fee3979a9d020c2fe81b7fbf875b478a9ec168b338c64cb0b7098c4a536e3e",
+  "extracted": {
+    "codesign": 0,
+    "spctl": 3
+  },
+  "quarantined": {
+    "codesign": 0,
+    "spctl": 3
+  },
+  "checks": {
+    "Packaged java.base signatures": true,
+    "Nested service identifier and CDHash": true,
+    "Parent reads home canary in place": true,
+    "Live service sandbox": true,
+    "Service denied same home canary": true,
+    "Live service hardened runtime": true,
+    "Signed entitlement inventory": true,
+    "Sandboxed JVM startup": true,
+    "Runtime read and Java reply": true,
+    "Fresh JVM on each synthetic switch": true,
+    "Service PID gone after disconnect": true,
+    "LaunchServices entry absent": true,
+    "Fixed Data empty": true,
+    "Build and canary removed": true,
+    "Scratch gone after forced exit and wipe": true,
+    "Service canary in Data gone after forced exit and wipe": true,
+    "Preference gone after forced exit and wipe": true,
+    "Named pasteboard marker outside Data gone after forced exit and wipe": false,
+    "Previous external file denied": true,
+    "Second client refused": true,
+    "Second start refused": true,
+    "OS restart": true,
+    "Stale admission refused after restart": true,
+    "Child creation denied on cancellation": false,
+    "Blocked worker gone on cancellation": true,
+    "Descendants gone on cancellation": false,
+    "Child creation denied after parent death": false,
+    "Blocked worker gone after parent death": false,
+    "Descendants gone after parent death": false,
+    "Temporary keychain deleted": true,
+    "Staged page denied": true,
+    "Archive path denied": true,
+    "Sibling denied": true,
+    "Backup denied": true,
+    "Source secret denied": true,
+    "Parent scratch denied": true,
+    "Parent preferences file denied": true,
+    "JVM diagnostic file denied": true,
+    "FIFO denied": true,
+    "Non-loopback UDP connect denied": true,
+    "Loopback TCP denied": true,
+    "Local test DNS datagram denied": true,
+    "No inherited DB descriptor": true,
+    "Named pasteboard inaccessible": false,
+    "Apple Events denied": null,
+    "Temporary keychain item inaccessible": true,
+    "ZIP checksum": true,
+    "Extracted signature": true,
+    "Extracted spctl rejection": true,
+    "Quarantine attribute read back": true,
+    "Quarantined signature": true,
+    "Quarantined spctl rejection": true
+  },
+  "unverified": {
+    "Documents canary": "The build directory is under home, outside the actual Documents folder.",
+    "User-selected file grant": "An archive path does not establish an interactive picker grant.",
+    "General clipboard": "Only synthetic named pasteboards were used.",
+    "JVM diagnostic interfaces": "Only a synthetic diagnostics file was tested. Live attach was not exercised.",
+    "System DNS resolver": "Only the test UDP endpoint was exercised.",
+    "Open Anyway": "Manual first launch from a downloaded, quarantined archive."
+  },
+  "developerID": {
+    "Publisher identity": "Authenticate the parent and service across release builds.",
+    "Same-team library validation": "Load the bundled JVM with library validation enabled.",
+    "Provisioning profile": "Validate restricted entitlement authorization for a distributed app.",
+    "Keychain access groups": "Test isolation of an item scoped to a signed access group.",
+    "Notarization": "Establish that Apple accepts a submitted build.",
+    "Gatekeeper acceptance": "Establish normal first launch of a quarantined distribution on a clean Mac."
+  },
+  "candidates": {
+    "boards": {
+      "parentCDHash": "e0dda80128ffc5097a6239b0a8bc2f016276acab",
+      "serviceCDHash": "24f20cf0cb8fe6d586b624527e7a124096ff04cb",
+      "seed": {
+        "namedPolicy": 2,
+        "known": true,
+        "generalPolicy": 2,
+        "other": true
+      },
+      "nextWorker": {
+        "namedPolicy": 2,
+        "known": false,
+        "generalPolicy": 2,
+        "other": true
+      },
+      "checks": {
+        "General board always-deny policy": false,
+        "General clipboard contents inaccessible": null,
+        "Parent release removed known marker": true,
+        "Parent release removed other marker": false
+      }
+    },
+    "headless": {
+      "parentCDHash": "308fa27165a74295071c169129504deb6ee67945",
+      "serviceCDHash": "00ccc3b09ce1214c6becdd0058125293320f78b8",
+      "preflightAndSpawn": {
+        "applePID": -600,
+        "spawnError": 0,
+        "appleBundle": -600
+      },
+      "finderPID": 36123,
+      "headless": {
+        "worker": 89839,
+        "headless": true,
+        "appKitClass": false,
+        "boardCount": 1,
+        "boardStatus": 0,
+        "marker": true,
+        "message": "A read java.base"
+      },
+      "headlessSeed": {
+        "worker": 89843,
+        "headless": true,
+        "appKitClass": false,
+        "boardCount": 1,
+        "boardStatus": 0,
+        "marker": true,
+        "message": "A read java.base"
+      },
+      "headlessSwitch": {
+        "worker": 89845,
+        "headless": true,
+        "appKitClass": false,
+        "boardCount": 1,
+        "boardStatus": 0,
+        "marker": true,
+        "message": "B read java.base"
+      },
+      "watcher": {
+        "worker": 89847,
+        "child": 89848,
+        "survivorsAtTwoSeconds": [
+          89848
+        ]
+      },
+      "groupCancel": {
+        "group": 89894,
+        "signalledPids": [
+          89895,
+          89894
+        ],
+        "survivors": [],
+        "elapsedMs": 85.468
+      },
+      "groupDeath": {
+        "group": 89900,
+        "signalledPids": [
+          89901,
+          89900
+        ],
+        "survivors": [],
+        "elapsedMs": 88.983
+      },
+      "checks": {
+        "All possible descendants owned": null,
+        "Worker has no direct AppKit link": true,
+        "Headless JVM without java.desktop": true,
+        "NSPasteboard class absent at JVM startup": true,
+        "Headless worker cannot read named marker": false,
+        "Apple Events denied for live Finder via PID": null,
+        "Apple Events denied for live Finder via Bundle": null,
+        "Spawn denied": false,
+        "Headless named board empty on this switch": false,
+        "Parent NOTE_EXIT watcher registered": true,
+        "Watcher observed parent exit": true,
+        "Supervisor stopped worker and child on cancellation": true,
+        "Exclusive test group groupCancel": true,
+        "Supervisor stopped worker and child after parent death": true,
+        "Exclusive test group groupDeath": true,
+        "Blocked worker gone after parent death": true,
+        "Descendants gone after parent death": false,
+        "Child creation denied after parent death": false
+      }
+    }
+  }
+}
