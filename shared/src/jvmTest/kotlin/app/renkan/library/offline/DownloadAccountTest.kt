@@ -32,6 +32,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -341,6 +342,34 @@ class DownloadAccountTest {
 
                 secrets.locked = null
                 queue.sourcesHaveChanged()
+                untilDownloaded(chapter)
+                assertEquals(listOf(0, 1, 2), kept(chapter), "every page was kept")
+                assertEquals(listOf(0, 1, 2), requested.map { it.second }, "each page was asked for once")
+            }
+        }
+    }
+
+    @Test
+    fun aDownloadWaitingForALockedKeyStoreGoesOnOnceItAnswersWithoutAnySourceChange() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val chapter = withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                val (chapter) = chapters(source())
+                enqueue(chapter)
+                chapter
+            }
+        }
+        secrets.locked = KeyStoreProblem.Locked
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                gateway.keyStoreRetries = listOf(50.milliseconds)
+                start()
+                untilStatus(chapter, DownloadStatus.Waiting(DownloadWait.SourceUnavailable))
+                val reads = secrets.storeReads.get()
+                until("the store is asked again while it is locked") { secrets.storeReads.get() > reads }
+                assertEquals(DownloadStatus.Waiting(DownloadWait.SourceUnavailable), status(chapter))
+
+                secrets.locked = null
                 untilDownloaded(chapter)
                 assertEquals(listOf(0, 1, 2), kept(chapter), "every page was kept")
                 assertEquals(listOf(0, 1, 2), requested.map { it.second }, "each page was asked for once")
