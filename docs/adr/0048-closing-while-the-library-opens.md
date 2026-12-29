@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Amends [ADR 0021](./0021-linking-imported-titles.md) where closing waits for a link before it waits for queued changes. The rest of ADR 0021 still holds.
+Accepted, and amended below. Amends [ADR 0021](./0021-linking-imported-titles.md) where closing waits for a link before it waits for queued changes. The rest of ADR 0021 still holds.
 
 ## Context
 
@@ -23,4 +23,8 @@ Nothing is closed by force while a lock is held.
 
 ## Consequences
 
-Quitting while the database is still opening no longer waits for an admitted action, which can't end before the open does. A link that reached the writer still finishes before the database closes. A change to the library's organization accepted before closing still waits for the open, because it is saved even when the database opens only during closing. While the database never opens, such a change still holds closing. Queued changes are now waited for before the link rather than after it. They don't depend on the link, so neither order loses one. `LibraryShutdownTest` covers an action admitted while the database never opens, and an edit accepted while it opens beside an admitted action.
+Quitting while the database is still opening no longer waits for an admitted action, which can't end before the open does. A link that reached the writer still finishes before the database closes. A change to the library's organization accepted before closing still waits for the open, because it is saved even when the database opens only during closing. A queued change adds no wait of its own, as the amendment below says. Queued changes are now waited for before the link rather than after it. They don't depend on the link, so neither order loses one. `LibraryShutdownTest` covers an action admitted while the database never opens, and an edit accepted while it opens beside an admitted action.
+
+## Amendment: what holds closing while the library opens
+
+Closing waits for a pending open to stop, so it can close the file that open opened. The library's opener does file I/O that doesn't stop when it is cancelled. So an open that never finishes, such as one on a drive that stopped answering, holds closing whether or not a change waits. A change to the library's organization queued meanwhile adds no wait of its own, and it is saved whenever the open finishes, even during closing. Ending closing sooner would mean abandoning the open or closing by force, which this ADR rules out. `LibraryControllerTest` covers an edit accepted while such an open is pending.
