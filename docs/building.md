@@ -510,7 +510,7 @@ It packages a DMG at version 1.0.0 and one at 1.0.1 from the checked-out commit,
 
 Each launch starts the app's own launcher with a scratch home, through `-Duser.home` in `JAVA_TOOL_OPTIONS`, and without `JAVA_HOME` or any JDK on `PATH`. It waits for a window, checks that the process runs on the Java runtime inside the app, and checks that the app accepted the library: it holds `offline/owner.lock` and has `library.db` open, and its downloads have settled. It then asks the app to quit with the Apple event that the Quit menu item sends, and checks that it exits with 0 and frees `library.lock` and `offline/owner.lock`. The library checks are `.github/scripts/check_library_upgrade.py`, which the Windows workflow uses too. `tools/desktop/macos_installed_check.py` tests the locks and copies the library while the app runs.
 
-Everything the check writes goes to `build/macos-installed-check/`: the log, the library snapshots, the app's output and a capture of each window. It fails if the real library folder under `~/Library/Application Support/Renkan` changed. macOS itself still records the scratch app, for example in Launch Services. `RENKAN_GRADLE` replaces `tools/gradle.sh` as the command that runs Gradle, `RENKAN_UPGRADE_FIXTURE` names a version 23 library to use instead of writing one, and `RENKAN_LIBRARY_CHECKER` names another copy of the checker. The helper's tests need no app: `python3 -B -m unittest tools/desktop/test_macos_installed_check.py`.
+Everything the check writes goes to `build/macos-installed-check/`: the log, the library snapshots, the app's output and, when the app running the check has the Screen Recording permission, a capture of each window. Without the permission it only warns. It fails if the real library folder under `~/Library/Application Support/Renkan` changed. macOS itself still records the scratch app, for example in Launch Services. `RENKAN_GRADLE` replaces `tools/gradle.sh` as the command that runs Gradle, `RENKAN_UPGRADE_FIXTURE` names a version 23 library to use instead of writing one, and `RENKAN_LIBRARY_CHECKER` names another copy of the checker. The helper's tests need no app: `python3 -B -m unittest tools/desktop/test_macos_installed_check.py`.
 
 The check does not show:
 
@@ -518,7 +518,7 @@ The check does not show:
 - That the app runs on a Mac without a JDK. The app runs on its own runtime, but the Mac that runs the check has a JDK installed.
 - That it runs for another user account, or from `/Applications`.
 - An upgrade from a DMG that an earlier commit built. Both DMGs come from the same commit.
-- What the window shows. The captures are saved but not checked, and without the Screen Recording permission they may show only the desktop.
+- What the window shows. It checks only that the app shows a window, and reads nothing in any capture.
 
 ### Checking the installed macOS app by hand
 
