@@ -972,7 +972,7 @@ class SourceController(
         scope.launch(work) {
             try {
                 library.showStored("Checking “$title” for new chapters…")
-                val found = answerOf { gateway.refresh(editionId) }
+                val found = browseAnswer { gateway.refresh(editionId) }
                 library.showStored(
                     found.fold(
                         { count ->

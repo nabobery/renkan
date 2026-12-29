@@ -72,6 +72,11 @@ internal class IsolatedSources(
         val bound = try {
             context.bindService(Intent(context, TrialService::class.java), connection, Context.BIND_AUTO_CREATE)
         } catch (failure: SecurityException) {
+            // The connection may be registered even though the system refused it.
+            try {
+                context.unbindService(connection)
+            } catch (_: IllegalArgumentException) {
+            }
             throw SourceFailure(SourceProblem.PermissionDenied, cause = failure)
         }
         val service = try {

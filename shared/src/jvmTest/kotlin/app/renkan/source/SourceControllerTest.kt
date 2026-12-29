@@ -962,6 +962,19 @@ class SourceControllerTest {
     }
 
     @Test
+    fun aCheckWhoseSourceCallIsCancelledSaysItWasNotChecked() = sourcesTest {
+        setUp()
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.chapters != null }
+        sources.add()
+        val edition = library { it.editions.isNotEmpty() }.editions.single().id
+        server.chapters = { throw CancellationException("The source's own call was cancelled.") }
+        sources.refresh(edition)
+        val checked = withTimeout(5_000) { library.state.first { "wasn't checked" in it.notice.orEmpty() } }
+        assertEquals("“Title 1” wasn't checked. ${SourceProblem.Cancelled.explanation()}", checked.notice)
+    }
+
+    @Test
     fun sourceOffOrWithoutItsExtensionEndsAndCanUseAnotherOneOnlyWhenChosen() = sourcesTest {
         val source = setUp()
         sources.setEnabled(source.id, false)

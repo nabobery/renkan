@@ -730,6 +730,29 @@ class ChapterDownloaderTest {
     }
 
     @Test
+    fun aDeviceThatRefusesToStartTheSourceWaitsForItWithoutRetrying() = downloaderTest {
+        val chapter = chapter(source())
+        sessions.end { true }
+        val starts = AtomicInteger()
+        runner.starting = {
+            starts.incrementAndGet()
+            throw SourceFailure(SourceProblem.PermissionDenied)
+        }
+        assertEquals(ChapterDownloadResult.Waiting(DownloadWait.SourceUnavailable), downloader.download(chapter))
+        assertEquals(1, starts.get())
+        assertEquals(emptyList(), waits)
+    }
+
+    @Test
+    fun anOperationTheSourceDoesNotSupportFailsTheDownloadWithoutWaitingForTheSource() = downloaderTest {
+        val chapter = chapter(source())
+        server.pages = { throw SourceFailure(SourceProblem.Unsupported, "untrusted detail") }
+
+        assertEquals(ChapterDownloadResult.Failed(ChapterDownloadFault.Source(SourceProblem.Unsupported)), downloader.download(chapter))
+        assertEquals(emptyList(), names())
+    }
+
+    @Test
     fun aSourceThatAsksForASiteNotAllowedOrCannotRunWaitsWithoutSpendingATry() {
         for ((problem, reason) in listOf(SourceProblem.OriginNotApproved to DownloadWait.SiteNotApproved, SourceProblem.RuntimeUnsupported to DownloadWait.RuntimeUnsupported)) {
             downloaderTest {

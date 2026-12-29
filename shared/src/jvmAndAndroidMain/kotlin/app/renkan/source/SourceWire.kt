@@ -302,9 +302,11 @@ internal class FramedInput(private val source: InputStream) : InputStream() {
         when (val size = data.readInt()) {
             FramedOutput.END -> ended = true
             FramedOutput.FAILED -> {
-                // Only Renkan may say that the key store failed, so an extension that does just failed.
+                // Only Renkan may say that the key store failed, that the device refused, that the person cancelled or that the
+                // source can't run here, so an extension that does just failed.
                 val problem = SourceProblem.entries.getOrNull(data.readByte().toInt())?.takeIf {
-                    it.keyStoreProblem == null && it != SourceProblem.PermissionDenied && it != SourceProblem.Cancelled && it != SourceProblem.HostUnsupported
+                    it.keyStoreProblem == null && it != SourceProblem.PermissionDenied && it != SourceProblem.Cancelled &&
+                        it != SourceProblem.HostUnsupported && it != SourceProblem.RuntimeUnsupported
                 } ?: SourceProblem.Failed
                 throw SourceFailure(problem, data.readUTF().take(FramedOutput.MAX_DETAIL).ifEmpty { null })
             }

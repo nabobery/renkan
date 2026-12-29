@@ -67,7 +67,7 @@ class SourceWireTest {
 
     @Test
     fun anExtensionCannotClaimLocalPermissionsOrCancellation() {
-        for (problem in listOf(SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable, SourceProblem.PermissionDenied, SourceProblem.Cancelled, SourceProblem.HostUnsupported)) {
+        for (problem in listOf(SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable, SourceProblem.PermissionDenied, SourceProblem.Cancelled, SourceProblem.HostUnsupported, SourceProblem.RuntimeUnsupported)) {
             val bytes = sent { it.fail(SourceFailure(problem)) }
             assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure>(problem.name) { FramedInput(bytes.inputStream()).readBytes() }.problem)
         }
