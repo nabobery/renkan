@@ -2,10 +2,12 @@
 """Checks a Renkan library that an installed app opened, for the Windows upgrade workflow.
 
   snapshot DB OUT                 Reads DB without changing it and writes what it holds to OUT as JSON.
+  seed SEED                       Checks that SEED was taken from the frozen version 23 library: schema version 23,
+                                  Renkan's, sound, and with the rows and downloads that library holds.
   fresh FRESH                     Checks a library the app created: the current schema version, sound.
-  upgraded SEED AFTER FRESH       Checks that the app upgraded the library SEED was taken from: the current
-                                  schema version, the same tables and indexes as the app's own new library
-                                  FRESH, sound, and every row of SEED still there.
+  upgraded SEED AFTER FRESH       Checks that the app upgraded the library SEED was taken from: SEED passes the
+                                  seed check, AFTER has the current schema version, the same tables and indexes
+                                  as the app's own new library FRESH, is sound, and holds every row of SEED.
   unchanged BEFORE AFTER          Checks that AFTER holds exactly the tables and rows BEFORE held.
   settled DB DATA                 Checks that DB, a copy of the library in the folder DATA, is in the state the app's
                                   reconciliation of downloads leaves it in. Exits with 4 while it is not.
@@ -22,6 +24,15 @@ import uuid
 from pathlib import Path
 
 SCHEMA_SOURCE = Path(__file__).resolve().parents[2] / "shared/src/commonMain/kotlin/app/renkan/library/storage/LibrarySchema.kt"
+
+# The schema version of LibraryMigrationTest's frozen library, which :shared:writeLibraryUpgradeFixture writes.
+SEED_VERSION = 23
+
+# Tables that frozen library fills, so that an upgrade of an empty or unrelated file cannot pass as an upgrade of it.
+SEED_FILLED = (
+    "series", "edition", "chapter", "page", "reading_progress", "chapter_completion", "category", "edition_category",
+    "local_file_binding", "source_instance", "imported_edition", "offline_copy", "offline_page", "download_request",
+)
 
 # Tables the app settles against the files it finds whenever its window shows, with the columns it may change on a row
 # it keeps. OfflineStore.reconcile deletes the pages of downloads whose files are missing and forgets downloads that
@@ -111,6 +122,38 @@ def check_sound(state, version, name):
     return problems
 
 
+def column(table, name):
+    return [row[table["columns"].index(name)] for row in table["rows"]] if name in table["columns"] else []
+
+
+def seed_problems(seed):
+    """What makes SEED other than the frozen version 23 library: its version, owner or soundness, an empty table that
+    library fills, or a missing download case: a kept download with a page, a kept one without, and one being deleted
+    with a page."""
+    problems = check_sound(seed, SEED_VERSION, "The seed")
+    tables = seed["tables"]
+    empty = [name for name in SEED_FILLED if not tables.get(name, {}).get("rows")]
+    if empty:
+        problems.append(f"The seed has no rows in {empty}, which the frozen version {SEED_VERSION} library fills")
+    copies = tables.get("offline_copy", {"columns": [], "rows": []})
+    states = dict(zip(column(copies, "id"), column(copies, "state")))
+    paged = set(column(tables.get("offline_page", {"columns": [], "rows": []}), "copy_id"))
+    kept = {copy for copy, state in states.items() if state != "releasing"}
+    if not kept & paged:
+        problems.append("The seed has no kept download with a page")
+    if not kept - paged:
+        problems.append("The seed has no kept download without pages")
+    if not (set(states) - kept) & paged:
+        problems.append("The seed has no download being deleted with a page")
+    return problems
+
+
+def seed(path):
+    state = load(path)
+    report(seed_problems(state), f"The seed is a version {SEED_VERSION} Renkan library with "
+                                 f"{sum(len(table['rows']) for table in state['tables'].values())} rows and every download case")
+
+
 def fresh(path):
     state = load(path)
     problems = check_sound(state, current_version(), "The new library")
@@ -145,9 +188,7 @@ def settled_problems(name, columns, keys, before_rows, after_rows, changeable):
 def upgraded(seed_path, after_path, fresh_path):
     seed, after, new = load(seed_path), load(after_path), load(fresh_path)
     version = current_version()
-    problems = check_sound(after, version, "The upgraded library")
-    if seed["user_version"] >= version:
-        problems.append(f"The seed has schema version {seed['user_version']}, so opening it upgrades nothing")
+    problems = seed_problems(seed) + check_sound(after, version, "The upgraded library")
     if after["schema"] != new["schema"]:
         missing = [line for line in new["schema"] if line not in after["schema"]]
         extra = [line for line in after["schema"] if line not in new["schema"]]
@@ -264,7 +305,7 @@ def report(problems, success):
 
 
 def main(argv):
-    commands = {"snapshot": (snapshot, 2), "fresh": (fresh, 1), "upgraded": (upgraded, 3), "unchanged": (unchanged, 2), "settled": (settled, 2)}
+    commands = {"snapshot": (snapshot, 2), "seed": (seed, 1), "fresh": (fresh, 1), "upgraded": (upgraded, 3), "unchanged": (unchanged, 2), "settled": (settled, 2)}
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][1]:
         print(__doc__, file=sys.stderr)
         return 2

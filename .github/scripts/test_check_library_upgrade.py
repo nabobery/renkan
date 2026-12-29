@@ -17,6 +17,9 @@ PAGE_COLUMNS = ["copy_id", "manifest_revision_id", "page_id", "byte_count", "sto
 
 
 def library(version, copies, pages, progress):
+    # One row in each other table the frozen version 23 library fills, which every snapshot here keeps unchanged.
+    others = {name: {"columns": ["id"], "keys": ["id"], "rows": [[f"{name}1"]]}
+              for name in checker.SEED_FILLED if name not in ("offline_copy", "offline_page", "reading_progress")}
     return {
         "user_version": version,
         "application_id": 0x524E4B4E,
@@ -27,6 +30,7 @@ def library(version, copies, pages, progress):
             "offline_copy": {"columns": COPY_COLUMNS, "keys": ["id"], "rows": copies},
             "offline_page": {"columns": PAGE_COLUMNS, "keys": ["copy_id", "page_id"], "rows": pages},
             "reading_progress": {"columns": ["chapter_id", "page"], "keys": ["chapter_id"], "rows": progress},
+            **others,
         },
     }
 
@@ -52,12 +56,25 @@ SETTLED = library(
 )
 
 
+def run_main(*argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status = checker.main(["check_library_upgrade.py", *argv])
+    return status, out.getvalue()
+
+
+def without(state, edit):
+    changed = copy.deepcopy(state)
+    edit(changed)
+    return changed
+
+
 class UpgradedTest(unittest.TestCase):
 
-    def run_upgraded(self, after):
+    def run_upgraded(self, after, seed=SEED):
         with tempfile.TemporaryDirectory() as directory:
             paths = []
-            for name, state in ("seed", SEED), ("after", after), ("fresh", SETTLED):
+            for name, state in ("seed", seed), ("after", after), ("fresh", SETTLED):
                 path = Path(directory, f"{name}.json")
                 path.write_text(json.dumps(state), encoding="utf-8")
                 paths.append(str(path))
@@ -101,10 +118,70 @@ class UpgradedTest(unittest.TestCase):
         self.assertEqual(1, status, out)
         self.assertIn("changed ['byte_count']", out)
 
+    def test_rejects_an_empty_seed_from_a_zero_byte_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, snapshot = Path(directory, "library-v23.db"), Path(directory, "seed.json")
+            fixture.write_bytes(b"")
+            status, out = run_main("snapshot", str(fixture), str(snapshot))
+            self.assertEqual(0, status, out)
+            status, out = self.run_upgraded(SETTLED, seed=json.loads(snapshot.read_text(encoding="utf-8")))
+        self.assertEqual(1, status, out)
+        self.assertIn("The seed has schema version 0, not 23", out)
+        self.assertIn("The seed has application ID 0x0, not Renkan's", out)
+        self.assertNotIn("upgraded from", out)
+
+    def test_rejects_a_seed_at_the_current_schema_version(self):
+        status, out = self.run_upgraded(SETTLED, seed=without(SEED, lambda seed: seed.update(user_version=checker.current_version())))
+        self.assertEqual(1, status, out)
+        self.assertIn(f"The seed has schema version {checker.current_version()}, not 23", out)
+
+    def test_rejects_a_seed_that_fails_its_integrity_check(self):
+        status, out = self.run_upgraded(SETTLED, seed=without(SEED, lambda seed: seed.update(integrity=["page 3 is never used"])))
+        self.assertEqual(1, status, out)
+        self.assertIn("The seed fails SQLite's integrity check", out)
+
+    def test_rejects_a_seed_without_the_rows_of_a_table_the_fixture_fills(self):
+        status, out = self.run_upgraded(SETTLED, seed=without(SEED, lambda seed: seed["tables"]["series"]["rows"].clear()))
+        self.assertEqual(1, status, out)
+        self.assertIn("The seed has no rows in ['series']", out)
+
+    def test_rejects_a_seed_without_a_download_being_deleted(self):
+        def keep_all(seed):
+            seed["tables"]["offline_copy"]["rows"][2][COPY_COLUMNS.index("state")] = "partial"
+        status, out = self.run_upgraded(SETTLED, seed=without(SEED, keep_all))
+        self.assertEqual(1, status, out)
+        self.assertIn("The seed has no download being deleted with a page", out)
+
+    def test_rejects_a_seed_without_a_kept_download_that_has_no_pages(self):
+        def drop(seed):
+            del seed["tables"]["offline_copy"]["rows"][1]
+        status, out = self.run_upgraded(SETTLED, seed=without(SEED, drop))
+        self.assertEqual(1, status, out)
+        self.assertIn("The seed has no kept download without pages", out)
+
     def test_rejects_a_lost_row_of_a_table_the_app_does_not_settle(self):
         status, out = self.run_upgraded(self.changed("reading_progress", lambda rows: rows.clear()))
         self.assertEqual(1, status, out)
         self.assertIn("Rows of reading_progress changed", out)
+
+
+class SeedTest(unittest.TestCase):
+
+    def run_seed(self, state):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "seed.json")
+            path.write_text(json.dumps(state), encoding="utf-8")
+            return run_main("seed", str(path))
+
+    def test_accepts_the_frozen_library(self):
+        status, out = self.run_seed(SEED)
+        self.assertEqual(0, status, out)
+
+    def test_rejects_a_library_without_downloads(self):
+        status, out = self.run_seed(without(SEED, lambda seed: seed["tables"].pop("offline_page")))
+        self.assertEqual(1, status, out)
+        self.assertIn("The seed has no rows in ['offline_page']", out)
+        self.assertIn("The seed has no kept download with a page", out)
 
 
 KEPT = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
