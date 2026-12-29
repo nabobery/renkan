@@ -161,6 +161,20 @@ tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEa
     jvmArgumentProviders.add(ExtensionLibraryArguments(extensionLibraries))
 }
 
+class UpgradeFixtureArguments(@get:Input @get:Optional val path: Provider<String>) : CommandLineArgumentProvider {
+    override fun asArguments() =
+        listOf(path.orNull ?: throw GradleException("Pass -Prenkan.upgradeFixture=<path> to name the library file to write."))
+}
+
+// The frozen version 23 library of LibraryMigrationTest as a file, which the Windows workflow installs Renkan over.
+tasks.register<JavaExec>("writeLibraryUpgradeFixture") {
+    description = "Writes the frozen version 23 library to the new file -Prenkan.upgradeFixture names."
+    val test = kotlin.jvm().compilations.getByName("test")
+    classpath(test.output.allOutputs, test.runtimeDependencyFiles)
+    mainClass = "app.renkan.library.storage.LibraryUpgradeFixtureKt"
+    argumentProviders.add(UpgradeFixtureArguments(providers.gradleProperty("renkan.upgradeFixture")))
+}
+
 providers.gradleProperty("renkan.extensionJars").orNull?.let { path ->
     tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
         systemProperty("renkan.extensionJars", path)
