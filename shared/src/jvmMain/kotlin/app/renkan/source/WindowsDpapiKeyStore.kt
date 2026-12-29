@@ -47,7 +47,7 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
         }
     }
 
-    override fun save(key: ByteArray) {
+    override fun save(key: ByteArray): WrappingKeyLookup.Present {
         if (!dpapi.available) throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
         val sealed = try {
             dpapi.protect(key, ENTROPY)
@@ -76,6 +76,7 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
         } finally {
             sealed.fill(0)
         }
+        return WrappingKeyLookup.Present(key)
     }
 
     internal companion object {

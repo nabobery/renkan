@@ -77,9 +77,10 @@ class MacKeychainKeyStoreTest {
         assertEquals(WrappingKeyLookup.Missing, store.load())
         store.save(key)
         assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store.load()).key)
-        // A key that is there is never replaced, since every secret encrypted with it would be lost.
-        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(ByteArray(WrappingKeyLookup.KEY_BYTES) { 7 }) }.problem)
+        // A key that is there is never replaced, since every secret encrypted with it would be lost. It is used instead.
+        assertContentEquals(key, store.save(ByteArray(WrappingKeyLookup.KEY_BYTES) { 7 }).key)
         assertContentEquals(key, assertIs<WrappingKeyLookup.Present>(store.load()).key)
+        assertEquals(1, keychain.writes)
         assertEquals(setOf(MacKeychainKeyStore.SERVICE to "install"), keychain.names)
     }
 
@@ -141,18 +142,32 @@ class MacKeychainKeyStoreTest {
     }
 
     @Test
-    fun itemFoundOnlyWhenAddingIsNeverReplacedWhileItHoldsAKey() {
-        // Another Renkan may have kept a key since the lookup, which found none.
+    fun keyAnotherWriterKeptSinceTheLookupIsUsedAndNeverReplaced() {
+        // Another Renkan kept a key since the lookup, which found none.
         val kept = ByteArray(WrappingKeyLookup.KEY_BYTES) { 9 }
         keychain.password = kept.copyOf()
         keychain.findAnswers += KeychainAnswer(ITEM_NOT_FOUND)
         assertEquals(WrappingKeyLookup.Missing, store.load())
         keychain.calls.clear()
-        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
-        assertEquals(listOf("add"), keychain.calls)
+        assertContentEquals(kept, store.save(key).key)
+        assertEquals(listOf("add", "find"), keychain.calls)
         assertContentEquals(kept, keychain.password)
         assertEquals(0, keychain.writes)
-        assertContentEquals(kept, assertIs<WrappingKeyLookup.Present>(store.load()).key)
+    }
+
+    @Test
+    fun secretWrittenAfterAnotherWriterKeptItsKeyIsEncryptedWithThatKey() = runBlocking {
+        val kept = ByteArray(WrappingKeyLookup.KEY_BYTES) { 9 }
+        keychain.password = kept.copyOf()
+        keychain.findAnswers += KeychainAnswer(ITEM_NOT_FOUND)
+        val folder = Files.createTempDirectory("renkan-keychain-fake").also { temporary.add(it) }.resolve("secrets")
+        val source = SourceInstanceId(Uuid.random().toString())
+        DesktopSourceSecrets(folder, store).write(source, "secret")
+
+        // Read by an instance that reads the other writer's key from the store.
+        val reread = FakeKeychain().apply { password = kept.copyOf() }
+        assertEquals("secret", DesktopSourceSecrets(folder, MacKeychainKeyStore("install", reread)).read(source))
+        assertEquals(0, keychain.writes)
     }
 
     @Test
@@ -208,9 +223,11 @@ class MacKeychainKeyStoreTest {
         assertEquals(KeyStoreProblem.Locked, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         keychain.addStatus = -128
         assertEquals(KeyStoreProblem.Denied, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
-        // An item that is there to add over, which the lookup before did not find, is never changed.
+        // An item that is there to add over and then can't be read again is never changed.
         keychain.addStatus = DUPLICATE_ITEM
         assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
+        keychain.findAnswers += KeychainAnswer(-25308)
+        assertEquals(KeyStoreProblem.Locked, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         assertEquals(0, keychain.writes)
     }
 
@@ -243,7 +260,14 @@ class MacKeychainKeyStoreTest {
         override fun interactionAllowed(): Byte = 1
         override fun setInteractionAllowed(allowed: Byte) = true
 
-        override fun open(path: String): Any = (keychains[path] ?: Keychain(path)).also { open++ }
+        /** Runs as a keychain is opened, before its handle is given back. */
+        var onOpen: (String) -> Unit = {}
+
+        override fun open(path: String): Any {
+            onOpen(path)
+            open++
+            return keychains[path] ?: Keychain(path)
+        }
 
         override fun path(keychain: Any) = pathOf(keychain as Keychain)
 
@@ -284,7 +308,7 @@ class MacKeychainKeyStoreTest {
         val (home, paths) = home()
         val security = FakeSecurity(paths)
         val (login, other) = paths.map(security.keychains::getValue)
-        fun secrets() = DesktopSourceSecrets(home.resolve("source-secrets"), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychainPath(home) }, security)))
+        fun secrets() = DesktopSourceSecrets(home.resolve("source-secrets"), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security)))
         val one = SourceInstanceId(Uuid.random().toString())
         val two = SourceInstanceId(Uuid.random().toString())
         secrets().write(one, "first")
@@ -309,7 +333,7 @@ class MacKeychainKeyStoreTest {
     fun loginKeychainThatCannotBeConfirmedIsUnavailable() {
         val (home, paths) = home()
         val security = FakeSecurity(paths)
-        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychainPath(home) }, security))
+        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security))
         // Another keychain answering for the login keychain's path is not it.
         security.pathOf = { paths[1] }
         assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
@@ -318,15 +342,42 @@ class MacKeychainKeyStoreTest {
 
         // A login keychain file that Security.framework doesn't know as a keychain.
         val unknown = FakeSecurity(paths.drop(1)).apply { default = keychains.values.single() }
-        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychainPath(home) }, unknown)).load())
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, unknown)).load())
 
         // No login keychain at all.
         Files.delete(Path.of(paths[0]))
-        assertNull(loginKeychainPath(home))
+        assertNull(loginKeychain(home))
         assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
         assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         assertEquals(0, security.adds + unknown.adds)
         assertEquals(0, security.open + unknown.open)
+    }
+
+    @Test
+    fun loginKeychainThatIsALinkIsUnavailable() {
+        val (home, paths) = home()
+        val security = FakeSecurity(paths)
+        val login = Path.of(paths[0])
+        Files.delete(login)
+        Files.createSymbolicLink(login, Path.of(paths[1]))
+        assertNull(loginKeychain(home))
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security)).load())
+        assertEquals(0, security.open)
+    }
+
+    @Test
+    fun loginKeychainSwappedForALinkWhileItOpensIsUnavailable() {
+        val (home, paths) = home()
+        val security = FakeSecurity(paths)
+        val login = Path.of(paths[0])
+        security.onOpen = {
+            Files.delete(login)
+            Files.createSymbolicLink(login, Path.of(paths[1]))
+        }
+        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security))
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
+        assertEquals(0, security.adds)
+        assertEquals(0, security.open)
     }
 
     private companion object {

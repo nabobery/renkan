@@ -15,12 +15,14 @@ interface WrappingKeyStore {
 
     /**
      * Keeps [key], [WrappingKeyLookup.KEY_BYTES] bytes, in place of any key before that the store answered
-     * [WrappingKeyLookup.Missing] for. A store may instead refuse while it holds a key, which it then never replaces.
+     * [WrappingKeyLookup.Missing] for, and gives back the key it keeps now, which the caller encrypts with. A store that
+     * finds a valid key another writer kept meanwhile keeps that one and gives it back in place of [key].
      *
-     * @throws SourceSecretsUnavailableException when the store is locked, refuses it, cannot be reached, or holds a key.
+     * @throws SourceSecretsUnavailableException when the store is locked, refuses it, cannot be reached, or holds an
+     *   item it can't use as a key.
      */
     @Throws(SourceSecretsUnavailableException::class)
-    fun save(key: ByteArray)
+    fun save(key: ByteArray): WrappingKeyLookup.Present
 }
 
 /** What a [WrappingKeyStore] holds now. */

@@ -147,12 +147,14 @@ class DesktopSourceSecrets(private val directory: Path, private val keys: Wrappi
         }
     }
 
-    /** A new key, kept by the store before anything is encrypted with it. Called while holding [files]. */
+    /**
+     * A new key, kept by the store before anything is encrypted with it, or the key another writer kept meanwhile,
+     * which the store gives back in its place. Called while holding [files].
+     */
     private fun newKey(): SecretKeySpec {
         val bytes = ByteArray(WrappingKeyLookup.KEY_BYTES).also(random::nextBytes)
         try {
-            keys.save(bytes)
-            return SecretKeySpec(bytes, "AES").also { key = it }
+            return SecretKeySpec(keys.save(bytes).key, "AES").also { key = it }
         } finally {
             bytes.fill(0)
         }

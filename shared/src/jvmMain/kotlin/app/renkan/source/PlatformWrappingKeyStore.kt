@@ -24,5 +24,5 @@ private fun installName(folder: Path): String =
 object NoWrappingKeyStore : WrappingKeyStore {
     override fun load(): WrappingKeyLookup = WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
 
-    override fun save(key: ByteArray) = throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
+    override fun save(key: ByteArray): WrappingKeyLookup.Present = throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
 }

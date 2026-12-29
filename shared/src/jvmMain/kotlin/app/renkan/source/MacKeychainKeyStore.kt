@@ -11,45 +11,50 @@ import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * Keeps the wrapping key as a generic password in the person's login keychain, under [SERVICE] and [account], which
  * names this install. Every call runs with keychain prompts turned off, so a locked keychain, or an item whose access
  * list does not name this build, answers [WrappingKeyLookup.Unavailable] instead of asking the person.
  *
- * An item it finds is never changed: one that holds no key of [WrappingKeyLookup.KEY_BYTES] bytes is unavailable until
- * the person removes it, since it may belong to an install whose secrets it encrypts.
+ * An item it finds is never changed. A save that finds a valid key another writer kept since the lookup uses that key,
+ * and one that holds no key of [WrappingKeyLookup.KEY_BYTES] bytes is unavailable until the person removes it.
  */
 internal class MacKeychainKeyStore(internal val account: String, private val calls: KeychainCalls = SecurityKeychain()) : WrappingKeyStore {
     override fun load(): WrappingKeyLookup = try {
-        inKeychain { keychain ->
-            val answer = keychain.find(SERVICE, account)
-            val password = answer.password
-            try {
-                when {
-                    answer.status == ITEM_NOT_FOUND -> WrappingKeyLookup.Missing
-                    answer.status != SUCCESS -> WrappingKeyLookup.Unavailable(problemOf(answer.status, keychain))
-                    password == null || password.size != WrappingKeyLookup.KEY_BYTES -> WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
-                    else -> WrappingKeyLookup.Present(password)
-                }
-            } finally {
-                password?.fill(0)
-            }
-        }
+        inKeychain(::lookup)
     } catch (failure: SourceSecretsUnavailableException) {
         WrappingKeyLookup.Unavailable(failure.problem)
     }
 
-    override fun save(key: ByteArray) {
-        val problem = inKeychain { keychain ->
-            when (val status = keychain.add(SERVICE, account, key)) {
-                SUCCESS -> null
-                // One the lookup found no key in, or that another Renkan kept since, is never changed.
-                DUPLICATE_ITEM -> KeyStoreProblem.Unavailable
-                else -> problemOf(status, keychain)
+    override fun save(key: ByteArray): WrappingKeyLookup.Present = inKeychain { keychain ->
+        when (val status = keychain.add(SERVICE, account, key)) {
+            SUCCESS -> WrappingKeyLookup.Present(key)
+            // Kept since the lookup, as by another Renkan: its key is used, and an item that holds none is never changed.
+            DUPLICATE_ITEM -> when (val found = lookup(keychain)) {
+                is WrappingKeyLookup.Present -> found
+                WrappingKeyLookup.Missing -> throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
+                is WrappingKeyLookup.Unavailable -> throw SourceSecretsUnavailableException(found.problem)
             }
+            else -> throw SourceSecretsUnavailableException(problemOf(status, keychain))
         }
-        problem?.let { throw SourceSecretsUnavailableException(it) }
+    }
+
+    /** The key [keychain] holds. Only a keychain that answers that it holds no such item makes it [WrappingKeyLookup.Missing]. */
+    private fun lookup(keychain: KeychainSession): WrappingKeyLookup {
+        val answer = keychain.find(SERVICE, account)
+        val password = answer.password
+        try {
+            return when {
+                answer.status == ITEM_NOT_FOUND -> WrappingKeyLookup.Missing
+                answer.status != SUCCESS -> WrappingKeyLookup.Unavailable(problemOf(answer.status, keychain))
+                password == null || password.size != WrappingKeyLookup.KEY_BYTES -> WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
+                else -> WrappingKeyLookup.Present(password)
+            }
+        } finally {
+            password?.fill(0)
+        }
     }
 
     /** Runs [use] in the keychain, or fails with [SourceSecretsUnavailableException] when it can't be reached quietly. */
@@ -173,32 +178,25 @@ internal interface SecurityCalls {
 }
 
 /**
- * The keychain at the path [locate] gives, the login keychain, through [security]. Each session opens it once by that
- * path and looks up, stores and checks the lock state in it alone; the default keychain and the search list are never
- * consulted, so changing the default can't split an install across two keys. A path there is none for, or a keychain
- * that doesn't answer as the one at that path, is unusable. Sessions take turns, each with interaction turned off for
- * this process and the setting put back after, so none of them can show a prompt.
+ * The keychain in the file [locate] gives, the login keychain, through [security]. Each session opens it once by that
+ * file's path and looks up, stores and checks the lock state in it alone; the default keychain and the search list are
+ * never consulted, so changing the default can't split an install across two keys. No such file, a keychain that
+ * doesn't answer as the one at that path, or a path that names another file once it is open, is unusable. Sessions take
+ * turns, each with interaction turned off for this process and the setting put back after, so none of them can show a
+ * prompt.
  */
-internal class SecurityKeychain(private val locate: () -> String? = { loginKeychainPath() }, private val security: SecurityCalls = NativeSecurity) : KeychainCalls {
+internal class SecurityKeychain(private val locate: () -> KeychainFile? = { loginKeychain() }, private val security: SecurityCalls = NativeSecurity) : KeychainCalls {
     override fun <T> session(use: (KeychainSession) -> T): T = synchronized(LOCK) {
         withInteractionOff(security::interactionAllowed, security::setInteractionAllowed) {
-            val path = locate() ?: throw KeychainUnusable()
-            val keychain = security.open(path) ?: throw KeychainUnusable()
+            val file = locate() ?: throw KeychainUnusable()
+            val keychain = security.open(file.path) ?: throw KeychainUnusable()
             try {
-                if (security.status(keychain) == null || !isAt(keychain, path)) throw KeychainUnusable()
+                if (security.status(keychain) == null || security.path(keychain) != file.path || !file.isUnchanged()) throw KeychainUnusable()
                 use(Session(keychain))
             } finally {
                 security.release(keychain)
             }
         }
-    }
-
-    private fun isAt(keychain: Any, path: String): Boolean = try {
-        security.path(keychain)?.let { Path.of(it).toRealPath().toString() } == path
-    } catch (_: IOException) {
-        false
-    } catch (_: InvalidPathException) {
-        false
     }
 
     private inner class Session(private val keychain: Any) : KeychainSession {
@@ -303,13 +301,35 @@ internal object NativeSecurity : SecurityCalls {
 }
 
 /**
- * The real path of the login keychain in [home], or null when there is no such file. It is the only keychain the store
- * uses, whichever keychain is the default.
+ * A keychain file named [path], whose folder is resolved and whose own name is no link, and the file it was when
+ * found. The path is used only while it still names that file.
  */
-internal fun loginKeychainPath(home: Path = Path.of(System.getProperty("user.home"))): String? = try {
-    home.resolve("Library/Keychains/login.keychain-db").takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }?.toRealPath()?.toString()
-} catch (_: IOException) {
-    null
-} catch (_: InvalidPathException) {
-    null
+internal class KeychainFile private constructor(val path: String, private val identity: Any) {
+    /** Whether [path] still names the same regular file, read without following a link. */
+    fun isUnchanged(): Boolean = identityOf(Path.of(path)) == identity
+
+    internal companion object {
+        /** The regular file [name] in [folder], or null when there is none, it is a link, or it can't be told apart. */
+        fun at(folder: Path, name: String): KeychainFile? = try {
+            val file = folder.toRealPath().resolve(name)
+            identityOf(file)?.let { KeychainFile(file.toString(), it) }
+        } catch (_: IOException) {
+            null
+        } catch (_: InvalidPathException) {
+            null
+        }
+
+        /** A file that is not there yet, for tests of a keychain path that has none. */
+        fun absent(path: Path): KeychainFile = KeychainFile(path.toString(), Any())
+
+        private fun identityOf(file: Path): Any? = try {
+            Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).takeIf { it.isRegularFile }?.fileKey()
+        } catch (_: IOException) {
+            null
+        }
+    }
 }
+
+/** The login keychain in [home]. It is the only keychain the store uses, whichever keychain is the default. */
+internal fun loginKeychain(home: Path = Path.of(System.getProperty("user.home"))): KeychainFile? =
+    KeychainFile.at(home.resolve("Library/Keychains"), "login.keychain-db")
