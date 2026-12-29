@@ -12,7 +12,7 @@ People drag chapters from Finder or Explorer onto the window. The desktop alread
 
 - A drop is added by the library's own **Add CBZ file** or **Add folder** action. `DropPicker` answers that action's pick with the dropped path instead of showing the dialog, so the path is described, checked and bound in `local_file_binding` exactly as a chosen one is.
 - Only the system's list of files counts. A web address, text or anything else is refused without being read, so nothing dropped is fetched.
-- Exactly one regular CBZ or ZIP file or one folder is accepted. A link is followed to what it leads to, as the picker follows it. More than one item, a file of another kind, and a drop while another action runs or a chapter is open are refused before anything is read or written.
+- Exactly one regular CBZ or ZIP file or one folder is accepted. A link is followed to what it leads to, as the picker follows it. More than one item, a file of another kind, and a drop while another action runs are refused before anything is read or written. Each chapter reads in a window of its own ([ADR 0046](./0046-desktop-reader-windows.md)), so an open chapter doesn't refuse a drop on the library window, just as it doesn't refuse **Add CBZ file** or **Add folder** there.
 - Only an adding action takes a dropped path. A relink or a link to an imported title still opens its own dialog.
 - Android and iOS add files only through their pickers.
 

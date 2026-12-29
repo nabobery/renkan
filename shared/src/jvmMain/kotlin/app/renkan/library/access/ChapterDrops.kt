@@ -96,8 +96,9 @@ data class DropState(val importing: Boolean = false, val refusal: String? = null
  * Adds one file or folder dropped on the library window through [library]'s own actions, which pick it
  * from [picker]. Exactly one regular CBZ or ZIP file or one folder on this computer is accepted. A
  * link is followed to what it leads to, as the picker follows it. Anything else, more than one item,
- * and a drop while an action or another drop runs or while a chapter is open, are refused before
- * anything is read or written.
+ * and a drop while an action or another drop runs, are refused before anything is read or written. A
+ * chapter open in a window of its own leaves the library free to add, so only a chapter [library]
+ * shows in place of the library refuses a drop.
  */
 class ChapterDrops internal constructor(
     private val library: LocalLibrary,

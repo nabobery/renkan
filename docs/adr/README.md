@@ -47,6 +47,7 @@ Architecture decision records capture durable technical choices and their conseq
 | [0043](./0043-desktop-helper-process-and-protocol.md) | A desktop helper process per source, a versioned frame protocol over its streams, and a supervisor that ends it without trusting it |
 | [0044](./0044-per-edition-reading-layout.md) | An optional reading layout per edition, kept on this device only and chosen before the layout a chapter carries or stored |
 | [0045](./0045-desktop-distribution-through-github-releases.md) | Desktop installers drafted as GitHub Releases with `SHA256SUMS`, an ad-hoc-signed DMG and an unsigned MSI, and signing left to a future owner-controlled job |
+| [0046](./0046-desktop-reader-windows.md) | A window for each chapter on the desktop, with the library window hidden while one is open and the last window quitting |
 | [0047](./0047-desktop-file-drops.md) | One file or folder dropped on the desktop library window, added by the same action and checks as a picked one |
 | [0048](./0048-closing-while-the-library-opens.md) | Closing the library while its database is still opening, cancelling the running action first and waiting for it only after the open ended |
 

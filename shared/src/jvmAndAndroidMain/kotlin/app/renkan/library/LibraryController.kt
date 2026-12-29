@@ -111,11 +111,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -289,6 +293,12 @@ class LibraryController internal constructor(
     private val openReaders = MutableStateFlow<List<ReaderHandle>>(emptyList())
     internal val readers = openReaders.asStateFlow()
 
+    // Only the latest request matters, so a slow window never holds up an open.
+    private val focusing = MutableSharedFlow<ReaderHandle>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** With [multipleReaders], the reader each [openChapter] opened or found open, whose window comes to the front. */
+    internal val focusRequests: SharedFlow<ReaderHandle> = focusing.asSharedFlow()
+
     private val owners = mutableSetOf<ReaderOwner>()
     private val stopLookups = CompletableDeferred<Unit>()
     private val importsOpening = mutableSetOf<CompletableDeferred<Unit>>()
@@ -383,7 +393,11 @@ class LibraryController internal constructor(
         commit(LocalEditionImport(folder.name, null, folder.reference, chapters), unreadable, listing.leftOut(imported), folder)
     }
 
-    override fun rescan() = start(Checking) {
+    override fun rescan() {
+        startRescan()
+    }
+
+    private fun startRescan() = startAction(Checking) {
         val db = database.await()
         val bound = db.read { reader -> reader.boundChapters() }
         val changed = mutableListOf<Pair<BoundChapter, LocalChapterImport>>()
@@ -420,7 +434,7 @@ class LibraryController internal constructor(
             }
             changed.forEach { (chapter, found) -> availability[chapter.id] = found.checkedAvailability() }
             afterCommit()
-            return@start "Updated ${chapters(changed.size)}."
+            return@startAction "Updated ${chapters(changed.size)}."
         }
         val unavailable = bound.count { availability[it.id] == Unavailable }
         val unverified = bound.count { availability[it.id] == Unverified }
@@ -435,14 +449,18 @@ class LibraryController internal constructor(
         }
     }
 
-    override fun relink(chapterId: ChapterId) = start(Relinking) {
+    override fun relink(chapterId: ChapterId) {
+        startRelink(chapterId)
+    }
+
+    private fun startRelink(chapterId: ChapterId) = startAction(Relinking) {
         val db = database.await()
-        val chapter = db.read { reader -> reader.boundChapter(chapterId) } ?: return@start "This chapter has no file to relink."
+        val chapter = db.read { reader -> reader.boundChapter(chapterId) } ?: return@startAction "This chapter has no file to relink."
         val kind = chapter.binding.kind ?: ChapterKind.Archive
-        val document = (if (kind == ChapterKind.Folder) picker.pickFolder() else picker.pickArchive()) ?: return@start null
+        val document = (if (kind == ChapterKind.Folder) picker.pickFolder() else picker.pickArchive()) ?: return@startAction null
         val found = indexChapter(document)
         if (document.reference != chapter.binding.accessReference && db.read { it.localFileBinding(document.reference) } != null) {
-            return@start "“${document.name}” is already in your library."
+            return@startAction "“${document.name}” is already in your library."
         }
         val samePages = chapter.current.isProvenBy(found)
         if (!samePages) {
@@ -453,7 +471,7 @@ class LibraryController internal constructor(
                 confirmLabel = "Use new pages",
                 dismissLabel = "Cancel",
             )
-            if (!accepted) return@start null
+            if (!accepted) return@startAction null
         }
         currentCoroutineContext().ensureActive()
         // Once written, the open reader must learn of the new binding, even if the action is cancelled meanwhile.
@@ -918,7 +936,10 @@ class LibraryController internal constructor(
 
     /** Opens [chapterId] as [LocalLibrary.openChapter] says, and also does nothing once the library is closing. */
     override fun openChapter(chapterId: ChapterId) {
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { openReader(chapterId) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val opened = openReader(chapterId)
+            if (multipleReaders && opened != null) focusing.emit(opened)
+        }
     }
 
     override fun closeChapter() = singleReader.close()
@@ -1026,8 +1047,12 @@ class LibraryController internal constructor(
         private val replace: (ReaderOwner, ChapterId) -> Unit,
         private val repair: (ReaderOwner, ChapterId) -> Unit,
         private val leave: (ReaderOwner) -> Unit,
+        private val rescanning: () -> Job?,
+        private val relinking: (ChapterId) -> Job?,
     ) : ReaderHandle {
         override suspend fun adjacent(from: ChapterId, forward: Boolean) = navigate(this, from, forward)
+        override fun rescan() = rescanning()
+        override fun relink(chapterId: ChapterId) = relinking(chapterId)
         override fun useNewPages(chapterId: ChapterId) = replace(this, chapterId)
         override fun downloadAgain(chapterId: ChapterId) = repair(this, chapterId)
         override fun close() = leave(this)
@@ -1048,7 +1073,7 @@ class LibraryController internal constructor(
         override val downloadAgain = request.asStateFlow()
     }
 
-    private fun newOwner() = ReaderOwner(::navigate, ::replacePages, ::repairDownload, ::closeReader)
+    private fun newOwner() = ReaderOwner(::navigate, ::replacePages, ::repairDownload, ::closeReader, ::startRescan, ::startRelink)
 
     /** Returns the handle to focus, whether this request opened it or found an existing reader. */
     internal suspend fun openReader(chapterId: ChapterId): ReaderHandle? =
@@ -1509,6 +1534,10 @@ class LibraryController internal constructor(
 
         private var claimed: CompletableDeferred<Unit>? = null
 
+        /** Whether the last [write] or [claim] was refused because a chapter was open, or closing, in a reader of its own. */
+        var refusedForReaders = false
+            private set
+
         /**
          * Runs [apply] while the library still shows the listing of [version] and no action runs, or
          * returns null. [probe] runs before that is decided, and [promote] decides with it.
@@ -1538,8 +1567,13 @@ class LibraryController internal constructor(
         private suspend fun <T> writeAdmitted(version: Long, probe: suspend () -> Unit, admit: () -> Boolean, apply: suspend () -> T): T? {
             listing.lock(this)
             probe()
+            refusedForReaders = false
             if (multipleReaders) synchronized(sessions) {
-                if (shutdown != null || owners.isNotEmpty() || openings.isNotEmpty() || importsOpening.isNotEmpty() || closings.isNotEmpty()) return null
+                if (shutdown != null) return null
+                if (owners.isNotEmpty() || openings.isNotEmpty() || importsOpening.isNotEmpty() || closings.isNotEmpty()) {
+                    refusedForReaders = true
+                    return null
+                }
                 restoring = this
             }
             var accepted = false
@@ -2291,6 +2325,12 @@ internal interface ReaderHandle {
     val unlisted: StateFlow<LibraryEdition?>
     val downloadAgain: StateFlow<DownloadAgainState?>
     suspend fun adjacent(from: ChapterId, forward: Boolean): ReaderHandle?
+
+    /** Checks the library's files as [LibraryController.rescan] does, returning the action once the library admits it, or null. */
+    fun rescan(): Job?
+
+    /** Relinks [chapterId] as [LibraryController.relink] does, returning the action once the library admits it, or null. */
+    fun relink(chapterId: ChapterId): Job?
     fun useNewPages(chapterId: ChapterId)
     fun downloadAgain(chapterId: ChapterId)
     fun close()

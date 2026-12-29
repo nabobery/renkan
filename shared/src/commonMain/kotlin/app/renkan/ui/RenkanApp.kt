@@ -116,6 +116,7 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  *
  * Supplying [settings] adds Settings under More for this device's download and refresh preferences.
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
+ * With [libraryQuestions] false, the library's question shows nowhere here, because the host shows it over every screen.
  * A launcher that provides [LocalSetupNotifications] shows the first-run welcome before the library, unless a share, an
  * open chapter, a restore or a picker comes first, as ADR 0037 describes.
  */
@@ -136,6 +137,7 @@ fun RenkanApp(
     notificationStatus: StateFlow<NotificationStatus>? = null,
     onOpenNotificationSettings: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
+    libraryQuestions: Boolean = true,
 ) {
     RenkanTheme(darkTheme = darkTheme) {
         val reader = key(library) { library?.reader?.collectAsState()?.value }
@@ -326,7 +328,7 @@ fun RenkanApp(
                         ),
                     )
                 }
-                state.question?.let { QuestionDialog(it) }
+                if (libraryQuestions) state.question?.let { QuestionDialog(it) }
             } else if (storage != null && shown == HomeRoute.Storage) {
                 backHandler(true, back)
                 key(storage) { DownloadStorageScreen(storage, onBack = back) }
@@ -410,6 +412,7 @@ fun RenkanApp(
                                     onScheduledBackups = schedule?.let { { navigate(HomeRoute.LibraryBackups) } },
                                     backupNotice = schedule?.state?.collectAsState()?.value?.notice,
                                     sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
+                                    showQuestion = libraryQuestions,
                                 )
                             }
                         }

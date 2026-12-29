@@ -105,6 +105,7 @@ private fun MergeProblem.explanation() = when (this) {
     MergeProblem.Unavailable -> "Renkan couldn't read your library. Try again."
     MergeProblem.NoRoomToImport -> "There isn't enough memory to import this now."
     MergeProblem.LibraryBusy -> "Your library was changing. Review the import again."
+    MergeProblem.ReadersOpen -> "Close the open chapters, then confirm the import again."
     MergeProblem.NotEnoughSpace -> NOT_ENOUGH_SPACE
 }
 
