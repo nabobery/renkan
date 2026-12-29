@@ -342,6 +342,8 @@ class DownloadAccountTest {
                 secrets.locked = null
                 queue.sourcesHaveChanged()
                 untilDownloaded(chapter)
+                assertEquals(listOf(0, 1, 2), kept(chapter), "every page was kept")
+                assertEquals(listOf(0, 1, 2), requested.map { it.second }, "each page was asked for once")
             }
         }
     }
