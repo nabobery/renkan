@@ -59,3 +59,22 @@ class EvidenceTest(unittest.TestCase):
             _, settings = suite.dump_roots()
         self.assertIn("global present", settings)
         self.assertIn("bootstrap.exe present", settings)
+
+
+class TableTest(unittest.TestCase):
+    def setUp(self):
+        suite.results.clear()
+        self.addCleanup(suite.results.clear)
+
+    def test_empty_results_fail(self):
+        self.assertEqual(suite.table(), 1)
+
+    def test_unverified_and_pass_succeed(self):
+        suite.results.append(("clipboard", "UNVERIFIED", "busy"))
+        suite.row("cleanup", True)
+        self.assertEqual(suite.table(), 0)
+
+    def test_any_failure_fails(self):
+        suite.row("packages", False)
+        suite.row("cleanup", True)
+        self.assertEqual(suite.table(), 1)

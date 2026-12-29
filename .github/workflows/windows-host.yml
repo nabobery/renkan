@@ -3,7 +3,7 @@ name: Windows host probe
 on:
   workflow_dispatch:
   push:
-    branches: ['**']
+    branches: [main]
     paths:
       - 'windowsHost/**'
       - .github/workflows/windows-host.yml
@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   probe:
     runs-on: windows-latest
@@ -24,6 +28,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Test the probe reporting
+        run: python -Es -X utf8 -m unittest discover -s windowsHost -b
 
       - name: Set up JDK 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -46,19 +53,22 @@ jobs:
         shell: pwsh
         run: |
           $report = 'build/windowsHost/results.md'
-          if (!(Test-Path $report)) {
+          $complete = (Test-Path $report -PathType Leaf) -and
+            ((Get-Content $report -Tail 1) -ceq '<!-- Windows host report complete -->')
+          if (!$complete) {
             New-Item -ItemType Directory -Force build/windowsHost | Out-Null
-            $stage = if ('${{ steps.build.outcome }}' -eq 'success') { 'Probe runner' } else { 'Setup or build' }
+            $stage = if ('${{ steps.build.outcome }}' -eq 'success') { 'Probe runner' } else { 'Setup, tests or build' }
             @"
           ## Windows host probe (hosted CI)
 
           | Check | Result | Detail |
           | --- | --- | --- |
-          | $stage | FAIL | No report produced. See the step log. |
-          | Suite | UNVERIFIED | No results available |
+          | $stage | FAIL | Missing or incomplete report. See the step log. |
+          | Suite | UNVERIFIED | No complete results available |
           "@ | Set-Content $report
           }
           Get-Content -Raw $report >> $env:GITHUB_STEP_SUMMARY
+          if (!$complete) { throw 'Missing or incomplete Windows host report' }
 
       - name: Upload hosted CI results
         if: always()

@@ -20,14 +20,17 @@ def run(suite, report):
             return 1
         rows.append(("LPAC startup", "PASS", f"{enclosing}, fresh JVM, job empty"))
         return suite.main()
-    except Exception as error:
+    except BaseException as error:
         if rows:
-            rows.append(("Suite", "FAIL", repr(error)))
+            failure = ("Suite", "FAIL", repr(error))
+            if failure not in suite.results:
+                rows.append(failure)
         else:
             rows.append(("LPAC startup", "FAIL", repr(error)))
             rows.append(("Suite", "UNVERIFIED", "Stopped before fixtures"))
         raise
     finally:
+        report.parent.mkdir(parents=True, exist_ok=True)
         with report.open("w", encoding="utf-8") as output:
             print("## Windows host probe (hosted CI)\n", file=output)
             print(f"Windows {platform.version()}, image {os.getenv('ImageVersion', 'unknown')}, "
@@ -36,6 +39,7 @@ def run(suite, report):
             print("| --- | --- | --- |", file=output)
             for name, status, detail in rows + suite.results:
                 print(f"| {cell(name)} | {status} | {cell(detail)} |", file=output)
+            print("\n<!-- Windows host report complete -->", file=output)
 
 
 if __name__ == "__main__":

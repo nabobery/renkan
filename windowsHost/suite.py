@@ -517,8 +517,8 @@ def main():
         sys.exit("Run with assertions enabled")
     try:
         run_suite()
-    except Exception as error:
-        row("suite", False, repr(error))
+    except BaseException as error:
+        row("Suite", False, repr(error))
         raise
     finally:
         code, log = launch("recover")
