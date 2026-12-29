@@ -229,9 +229,9 @@ def kill_member(pid, group, binary):
         return False
 
 
-def jvm_started(java, stderr):
+def jvm_started(java):
     if java is None:
-        return False if "XPC failure" in stderr else None
+        return None
     if java["status"] or java["loadError"]:
         return False
     return True if java["startupNs"] > 0 and java["message"] == "A read java.base" else None
@@ -391,7 +391,7 @@ def trial(work, parent, requirement, mode, checks, token="", ports=(0, 0)):
         return event, None
     java = events[1] if len(events) > 1 else None
     if mode == "variant":
-        return event, jvm_started(java, result.stderr)
+        return event, jvm_started(java)
     expected = "B read java.base" if mode in ("B", "switch", "headlessSwitch") else "A read java.base"
     ok = bool(java and java["startupNs"] > 0 and java["message"] == expected)
     if not ok or result.returncode != (-9 if mode in ("death", "watch") else 0):

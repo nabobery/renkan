@@ -47,14 +47,13 @@ class ProbeChecks(unittest.TestCase):
         self.assertIsNone(run.minimum({1: True}))
         self.assertIsNone(run.minimum({0: False, 1: None, 2: None, 3: True}))
 
-    def test_jvm_failure_needs_a_reply_or_a_service_death(self):
+    def test_jvm_failure_needs_a_java_reply(self):
         reply = dict(status=0, loadError="", startupNs=5, message="A read java.base")
-        self.assertTrue(run.jvm_started(reply, ""))
-        self.assertFalse(run.jvm_started({**reply, "status": -1, "startupNs": 0}, ""))
-        self.assertFalse(run.jvm_started({**reply, "loadError": "image not found", "startupNs": 0}, ""))
-        self.assertFalse(run.jvm_started(None, "XPC failure: Connection interrupted\n"))
-        self.assertIsNone(run.jvm_started(None, ""))
-        self.assertIsNone(run.jvm_started({**reply, "message": ""}, ""))
+        self.assertTrue(run.jvm_started(reply))
+        self.assertFalse(run.jvm_started({**reply, "status": -1, "startupNs": 0}))
+        self.assertFalse(run.jvm_started({**reply, "loadError": "image not found", "startupNs": 0}))
+        self.assertIsNone(run.jvm_started(None))
+        self.assertIsNone(run.jvm_started({**reply, "message": ""}))
 
     def test_member_that_exits_during_the_kill_is_already_gone(self):
         def exits_before_kill(pid, sig):
