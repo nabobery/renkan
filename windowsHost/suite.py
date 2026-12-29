@@ -26,6 +26,7 @@ if sys.platform == "win32":
 
 ROOT = Path(__file__).resolve().parents[1] / "build" / "windowsHost"
 EXE = ROOT / "launcher.exe"
+DUMP_SUFFIXES = (".dmp", ".mdmp", ".hdmp", ".dump", ".hprof", ".cab")
 MAPPINGS = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"
 SOCKET_DENIED = ("SocketException:Permission denied", "SocketException:Permission denied: getsockopt",
                  "SocketException:Permission denied: socket")
@@ -327,11 +328,13 @@ def junction_test():
         assert report["junction"] == "open" and (scratch / "junction/parent").read_bytes() == b"parent"
         exact = Path("\\\\?\\" + str(scratch)) / "marker. "
         exact.write_bytes(b"exact name")
-        (scratch / "marker.DMP").write_bytes(b"synthetic")
+        for suffix in DUMP_SUFFIXES:
+            (scratch / ("marker" + suffix.upper())).write_bytes(b"synthetic")
         code, log = launch("recover")
         row("exact name cleanup", not code and not exact.exists(), log[-120:] if code else "")
-        row("session dump detection", not code and log.splitlines().count("session dump found") == 1,
-            "synthetic .DMP marker")
+        detected = log.splitlines().count("session dump found")
+        row("session dump detection", not code and detected == len(DUMP_SUFFIXES),
+            f"{detected} of {len(DUMP_SUFFIXES)} synthetic dump and archive markers")
         row("junction cleanup", not code and "recovered" in log and clean()
             and marker.read_bytes() == b"parent", log[-120:] if code else "parent intact")
     finally:
@@ -376,7 +379,7 @@ def dump_snapshot(roots):
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(entry.path)
-                    elif entry.name.lower().endswith((".dmp", ".mdmp", ".hdmp", ".dump", ".hprof", ".cab")):
+                    elif entry.name.lower().endswith(DUMP_SUFFIXES):
                         dumps.add((entry.path, info.st_size, info.st_mtime_ns))
         except FileNotFoundError:
             continue
@@ -414,7 +417,7 @@ def crash_and_lifecycle():
     changed = (after | final) - before
     unavailable = (blocked | inaccessible) - hidden
     row("no new readable dump", crashed and not session_dumps and not changed and not unavailable,
-        f"{session_dumps} session .dmp, {len(changed)} new or changed, "
+        f"{session_dumps} session dumps or archives, {len(changed)} new or changed, "
         f"{len(unavailable)} newly inaccessible, {len(hidden)} inaccessible initially")
 
 

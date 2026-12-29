@@ -151,12 +151,20 @@ void children(HANDLE directory, Visit visit) {
     check(GetLastError() == ERROR_NO_MORE_FILES, "enumerate session");
 }
 
+inline bool isDumpName(const wstring& name) {
+    auto dot = name.rfind(L'.');
+    if (dot == wstring::npos) return false;
+    for (auto suffix : {L".dmp", L".mdmp", L".hdmp", L".dump", L".hprof", L".cab"}) {
+        if (_wcsicmp(name.c_str() + dot, suffix) == 0) return true;
+    }
+    return false;
+}
+
 inline void removeEntry(HANDLE entry, const wstring& name) {
     DWORD flags = attributes(entry);
     if ((flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
         children(entry, removeEntry);
-    } else if (!(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-               _wcsicmp(fs::path(name).extension().c_str(), L".dmp") == 0) {
+    } else if (!(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) && isDumpName(name)) {
         std::cout << "session dump found\n";
     }
     require(((attributes(entry) ^ flags) & FILE_ATTRIBUTE_REPARSE_POINT) == 0, "session entry changed");

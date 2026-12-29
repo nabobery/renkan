@@ -57,9 +57,11 @@ The LPAC probe sent an armed marker and raised a noncontinuable native exception
 
 ## Hosted CI evidence
 
-Hosted CI is unverified until the first [Windows host probe](../../.github/workflows/windows-host.yml) run. The Windows 11 observations above apply only to the physical machine.
+[Hosted CI run 52561898833](https://github.com/nabobery/renkan/actions/runs/52561898833/job/162631012384) at `14ac38cf` passed every check. The launcher was already in a job and successfully started the LPAC child. The clipboard control read the fixture and both confined processes received access denied. The four registry reads matched the physical machine's results.
 
-The workflow builds the trusted probe on `windows-latest` with Temurin 21. It runs `launcher.exe normal` first to create a profile, verify the suspended LPAC child in its job, start the JVM and confirm that the job empties. The launcher records whether it already belongs to a job. [Windows job nesting](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs) can conflict with the clipboard limits. A failed launch stops the workflow before fixtures and leaves the suite unverified. The error identifies the failed operation. An enclosing job alone does not establish the cause.
+The first over-limit poll recorded 2,097,282 bytes of job writes. The scratch file reached 2 MiB, 1 MiB over the threshold. The global LocalDumps key was present and the `bootstrap.exe` key was absent. The suite found no new or changed dumps or archives in the locations it scanned. That run checked only `.dmp` files during session cleanup, so it could have missed a HotSpot `.mdmp` file in scratch.
+
+The [workflow](../../.github/workflows/windows-host.yml) runs the Python unit tests and builds the trusted probe on `windows-latest` with Temurin 21. It runs `launcher.exe normal` first to create a profile, verify the suspended LPAC child in its job, start the JVM and confirm that the job empties. The launcher records whether it already belongs to a job. [Windows job nesting](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs) can conflict with the clipboard limits. A failed launch stops the workflow before fixtures and leaves the suite unverified. The error identifies the failed operation. An enclosing job alone does not establish the cause.
 
 The hosted CI job summary and `windows-host-results` artifact contain the same table. Match the commit and runner image to the run before comparing results. Only the report is uploaded.
 
@@ -68,14 +70,14 @@ The hosted CI job summary and `windows-host-results` artifact contain the same t
 | Registry reads | Compare the two user canaries and the two system values above after JVM startup. A successful read does not identify a key the loader needs. |
 | Clipboard and shared files | The disposable runner opts into the clipboard fixture. Check that the control could read it. The ordinary AppContainer must read the shared canary and LPAC must be denied. |
 | Scratch cutoff | Compare the first job write count above 1 MiB with the final length of the scratch file after termination. The probe attempts 2 MiB. Neither observation establishes a worst case. |
-| Crash and dumps | Check for the global and `bootstrap.exe` LocalDumps keys, session `.dmp` files seen during cleanup and changes in readable dump locations. The recovery test uses a separate synthetic `.DMP` marker. The workflow leaves WER settings unchanged. A clean scan covers only this crash and the locations observed. |
+| Crash and dumps | Check the global and `bootstrap.exe` LocalDumps keys. Session cleanup and the scan of readable locations both count `.dmp`, `.mdmp`, `.hdmp`, `.dump`, `.hprof` and `.cab` files. Recovery tests each suffix with a synthetic marker. The workflow leaves WER settings unchanged. A clean scan covers only this crash and the locations observed. |
 | Cleanup | Check the exact-name and junction tests, the parent marker and the final profile count. The walk uses the held directory handles. |
 
 [GitHub's hosted Windows runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) run as administrators. Non-admin use, Defender behaviour and clean installation remain unverified.
 
 ## Consequences
 
-The prototype does not establish a boundary for running extensions. The scope of registry reads, a successful clipboard control and a hard bound on writable storage remain open. [Windows local dumps](https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps) can be collected independently of reporting. [NOHEAP](https://learn.microsoft.com/en-us/windows/win32/api/werapi/nf-werapi-wersetflags) excludes heap information from reports. No per-process guarantee against local dumps was established. Do not change machine policy to run the helper.
+The prototype does not establish a boundary for running extensions. The scope of registry reads and a hard bound on writable storage remain open. [Windows local dumps](https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps) can be collected independently of reporting. [NOHEAP](https://learn.microsoft.com/en-us/windows/win32/api/werapi/nf-werapi-wersetflags) excludes heap information from reports. No per-process guarantee against local dumps was established. Do not change machine policy to run the helper.
 
 ## Running the checks
 
