@@ -4,7 +4,7 @@
 
 Accepted on desktop. Decides the linking that [ADR 0019](./0019-imported-titles-without-pages.md) leaves to a later decision. Narrows what ordinary Add and Read from a source do in [ADR 0011](./0011-source-instances-and-remote-editions.md), and what adding files does in [ADR 0004](./0004-device-local-file-access-and-relink.md), for titles that came from a backup.
 
-[ADR 0048](./0048-closing-while-the-library-opens.md) amends the order in which closing waits for a link, under **Linking**.
+[ADR 0048](./0048-closing-while-the-library-opens.md) amends the order in which closing waits for a link, under **Writing and closing**.
 
 [ADR 0032](./0032-reading-downloaded-chapters.md) amends **Chapters of a title linked to a source**: a chapter its source no longer lists opens when its current pages are completely downloaded, and still asks the source nothing.
 
