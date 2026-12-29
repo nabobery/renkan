@@ -144,6 +144,29 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(helper.manifest(self.data), helper.manifest(self.data))
         self.assertEqual(4, len(helper.manifest(self.data)))
 
+    def test_a_folder_that_is_a_link_is_refused(self):
+        elsewhere = Path(self.folder.name) / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "library.db").write_bytes(b"x")
+        self.data.symlink_to(elsewhere)
+        with self.assertRaises(OSError) as refused:
+            helper.manifest(self.data)
+        self.assertIn("is a link", str(refused.exception))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(2, helper.main(["helper", "manifest", str(self.data)]))
+        self.assertIn(f"{self.data} is a link to {elsewhere}", err.getvalue())
+
+    def test_a_folder_under_a_linked_parent_lists_the_folder_the_link_leads_to(self):
+        real = Path(self.folder.name) / "real-support"
+        (real / "Renkan" / "offline").mkdir(parents=True)
+        linked = Path(self.folder.name) / "support"
+        linked.symlink_to(real)
+        listed = helper.manifest(linked / "Renkan")
+        self.assertEqual(helper.manifest(real / "Renkan"), listed)
+        (real / "Renkan" / "library.db").write_bytes(b"x")
+        self.assertNotEqual(listed, helper.manifest(linked / "Renkan"))
+
 
 if __name__ == "__main__":
     unittest.main()

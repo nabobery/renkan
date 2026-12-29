@@ -6,7 +6,7 @@
   copy-running DB OUT  Copies the SQLite database DB, which a running app may write, to OUT as a plain file. Exits 0
                        when the copy saw no commit, and 3 when it may have, so that the caller copies again.
   manifest DIR         Prints every entry under the folder DIR with its type, mode, size, modification time and, for a
-                       file, the SHA-256 of its content, or "absent" when DIR does not exist.
+                       file, the SHA-256 of its content, or "absent" when DIR does not exist. Fails when DIR is a link.
 
 Any other failure exits 2.
 """
@@ -73,12 +73,17 @@ def sha256(path):
 
 
 def manifest(folder):
-    """One line per entry under FOLDER, FOLDER itself first, sorted by path. Links are listed, not followed."""
+    """One line per entry under FOLDER, FOLDER itself first, sorted by path. Links under FOLDER are listed, not
+    followed. Fails when FOLDER itself is a link: Renkan opens the folder a link leads to, which the list would miss.
+    Links among FOLDER's parents need no check, because the system follows them to the folder Renkan opens too."""
     root = Path(folder)
     try:
-        root.lstat()
+        status = root.lstat()
     except FileNotFoundError:
         return ["absent"]
+    if stat.S_ISLNK(status.st_mode):
+        raise OSError(f"{root} is a link to {os.readlink(root)}. Renkan would open the folder it leads to, which this "
+                      "check does not list; run it without the link")
     lines = []
     pending = [root]
     while pending:
