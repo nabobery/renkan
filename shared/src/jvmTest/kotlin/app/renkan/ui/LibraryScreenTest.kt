@@ -212,13 +212,16 @@ class LibraryScreenTest {
             calls += "bookmark ${chapterId.value} $bookmarked"
         }
 
-        /** While set, layouts are stored but shown only once it completes, as the library shows a queued change later. */
-        var layoutPublication: CompletableDeferred<Unit>? = null
+        /** The layouts saved so far, which [layoutsSaved] holds back while it is set, as a queue of earlier changes does. */
+        val savedLayouts = mutableMapOf<EditionId, ReadingLayout?>()
+        var layoutsSaved: CompletableDeferred<Unit>? = null
 
-        override suspend fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+        /** Shows the layout at once, as the library does, and saves it once [layoutsSaved] allows, whoever asked. */
+        override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
             calls += "layout ${editionId.value} ${layout?.let { "${it.mode} ${it.direction}" }}"
-            layoutPublication?.await()
             state.update { current -> current.copy(editions = current.editions.map { if (it.id == editionId) it.copy(readingLayout = layout) else it }) }
+            val save = { savedLayouts[editionId] = layout }
+            layoutsSaved?.invokeOnCompletion { save() } ?: save()
         }
 
         /** The chapters marked, as the screen passed them. */

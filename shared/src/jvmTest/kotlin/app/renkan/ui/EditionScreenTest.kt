@@ -144,10 +144,10 @@ class EditionScreenTest {
     }
 
     @Test
-    fun aChoiceMadeBeforeTheLastOneIsShownBuildsOnTheLastOneEvenAfterTheDialogReopens() = runComposeUiTest {
+    fun eachChoiceBuildsOnTheLastWhileSavingWaitsEvenAfterTheDialogReopens() = runComposeUiTest {
         val start = first.copy(readingLayout = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft))
         val library = fixtures.FakeLibrary(rows.copy(editions = listOf(start)))
-        val publication = CompletableDeferred<Unit>().also { library.layoutPublication = it }
+        val saving = CompletableDeferred<Unit>().also { library.layoutsSaved = it }
         setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(library = library) } }
         onNodeWithText("Standard").performClick()
         onNodeWithContentDescription("More actions for Standard").performClick()
@@ -160,15 +160,40 @@ class EditionScreenTest {
         onNodeWithContentDescription("More actions for Standard").performClick()
         onNodeWithText("Layout for this title…").performClick()
         onNodeWithText("Two pages").assertIsSelected()
-        onNodeWithText("Left to right").performClick()
-        publication.complete(Unit)
-        waitForIdle()
-        onNodeWithText("Two pages").assertIsSelected()
-        onNodeWithText("Left to right").performClick()
+        onNodeWithText("Left to right").assertIsSelected()
+        assertEquals(null, library.savedLayouts[first.id], "The fake saved a layout while saving was held.")
+        saving.complete(Unit)
         waitForIdle()
 
         assertEquals(ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight), library.state.value.editions.single().readingLayout)
-        assertTrue("layout e1 SinglePage LeftToRight" !in library.calls, "A choice was built from a layout that was already replaced: ${library.calls}")
+        assertEquals(ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight), library.savedLayouts[first.id])
+        assertEquals(listOf("layout e1 TwoPages RightToLeft", "layout e1 TwoPages LeftToRight"), library.calls.filter { it.startsWith("layout") }, "Each choice is one write.")
+    }
+
+    @Test
+    fun aChoiceMadeAfterLeavingAndReturningToTheTitleBuildsOnTheOneStillBeingSaved() = runComposeUiTest {
+        val start = first.copy(readingLayout = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft))
+        val library = fixtures.FakeLibrary(rows.copy(editions = listOf(start)))
+        val saving = CompletableDeferred<Unit>().also { library.layoutsSaved = it }
+        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(library = library) } }
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Layout for this title…").performClick()
+        onNodeWithText("Two pages").performClick()
+        onNodeWithText("Done").performClick()
+
+        onNodeWithText("Back to editions").performClick()
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Layout for this title…").performClick()
+        onNodeWithText("Two pages").assertIsSelected()
+        onNodeWithText("Left to right").performClick()
+        saving.complete(Unit)
+        waitForIdle()
+
+        assertEquals(ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight), library.state.value.editions.single().readingLayout)
+        assertEquals(ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight), library.savedLayouts[first.id])
+        assertEquals(listOf("layout e1 TwoPages RightToLeft", "layout e1 TwoPages LeftToRight"), library.calls.filter { it.startsWith("layout") }, "Each choice is one write.")
     }
 
     @Test

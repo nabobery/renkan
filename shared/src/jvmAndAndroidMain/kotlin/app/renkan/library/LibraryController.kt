@@ -650,14 +650,42 @@ class LibraryController internal constructor(
         null
     }
 
-    override suspend fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
-        val shown = CompletableDeferred<Unit>()
-        edit(shown) { db ->
-            db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
+    /**
+     * Shows [layout] for [editionId] at once and opens its chapters with it until the queued change saves it. A
+     * change that fails, or that a closing library refuses, is forgotten, and the listing that follows shows what is stored.
+     */
+    override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+        val request = LayoutRequest(layout)
+        synchronized(layoutRequests) { layoutRequests[editionId] = request }
+        mutableState.update { it.withLayoutRequests() }
+        edit(refused = { forget(editionId, request) }) { db ->
+            try {
+                db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
+            } finally {
+                forget(editionId, request)
+            }
             null
         }
-        shown.await()
     }
+
+    /** A layout asked for an edition and not saved yet, where null asks for none. */
+    private class LayoutRequest(val layout: ReadingLayout?)
+
+    /** The layouts asked for and not saved yet, by edition. A later request replaces an earlier one. */
+    private val layoutRequests = HashMap<EditionId, LayoutRequest>()
+
+    private fun forget(editionId: EditionId, request: LayoutRequest) {
+        synchronized(layoutRequests) { if (layoutRequests[editionId] === request) layoutRequests.remove(editionId) }
+    }
+
+    private fun layoutRequest(editionId: EditionId): LayoutRequest? = synchronized(layoutRequests) { layoutRequests[editionId] }
+
+    private fun List<LibraryEdition>.withLayoutRequests(): List<LibraryEdition> = map { it.withLayoutRequest() }
+
+    private fun LibraryEdition.withLayoutRequest(): LibraryEdition = layoutRequest(id)?.let { copy(readingLayout = it.layout) } ?: this
+
+    private fun LibraryState.withLayoutRequests(): LibraryState =
+        copy(editions = editions.withLayoutRequests(), removed = removed.withLayoutRequests(), unlisted = unlisted?.withLayoutRequest())
 
     override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) = edit { db ->
         db.write { it.setBookmark(chapterId, bookmarked) }
@@ -862,16 +890,19 @@ class LibraryController internal constructor(
 
     /**
      * Queues [apply], which returns what to show once it committed, or null to leave the notice as
-     * it is. [shown] completes once the listing that follows it is shown, or it failed or was refused.
+     * it is. [refused] runs instead when the library is closing and takes no more changes.
      */
-    private fun edit(shown: CompletableDeferred<Unit>? = null, apply: suspend (LibraryDatabase) -> Outcome?) {
+    private fun edit(refused: () -> Unit = {}, apply: suspend (LibraryDatabase) -> Outcome?) {
         synchronized(admission) { unshownEdits++ }
-        queue(Edit(alone = false, apply, shown))
+        queue(Edit(alone = false, apply, refused))
     }
 
     /** Queues an [edit] that is accepted already. Only a library that is closing refuses one, and it shows nothing more. */
     private fun queue(edit: Edit) {
-        if (edits.trySend(edit).isFailure) finish(edit)
+        if (edits.trySend(edit).isFailure) {
+            edit.refused()
+            finish(edit)
+        }
     }
 
     /**
@@ -897,7 +928,6 @@ class LibraryController internal constructor(
             unshownEdits--
             if (edit.alone && --admitted == 0) mutableState.update { it.copy(savingEditionChange = false) }
         }
-        edit.shown?.complete(Unit)
     }
 
     private suspend fun apply(edit: Edit) {
@@ -927,7 +957,7 @@ class LibraryController internal constructor(
     }
 
     /** A queued change to how the library is organized, which runs [alone] when no action may run with it. */
-    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?, val shown: CompletableDeferred<Unit>? = null)
+    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?, val refused: () -> Unit = {})
 
     /** What a change leaves shown: its [notice], and the edition it removed, which [undo] restores. */
     private class Outcome(val notice: String, val undo: EditionId? = null)
@@ -1445,7 +1475,13 @@ class LibraryController internal constructor(
      */
     private class CarriedLayout(val layout: Pair<ReadingMode, ReadingDirection>?, val atEnd: Boolean)
 
-    private fun LibraryReader.chosenLayout(chapterId: ChapterId): ReadingLayout? = chapterEdition(chapterId)?.let(::readingLayout)
+    /** The layout asked for [chapterId]'s edition and not saved yet, or else the one stored for it. */
+    private fun LibraryReader.chosenLayout(chapterId: ChapterId): ReadingLayout? {
+        val edition = chapterEdition(chapterId) ?: return null
+        // A request is forgotten only once its write committed, and this read never overlaps that write.
+        layoutRequest(edition)?.let { return it.layout }
+        return readingLayout(edition)
+    }
 
     /**
      * The current revision of [chapterId], where reading starts in it, its layout, and its pages. A
@@ -1929,9 +1965,9 @@ class LibraryController internal constructor(
     )
 
     private fun LibraryState.showing(listed: Listing): LibraryState = copy(
-        editions = listed.editions.withAvailability(),
-        removed = listed.removed,
-        unlisted = singleReader.edition.value,
+        editions = listed.editions.withAvailability().withLayoutRequests(),
+        removed = listed.removed.withLayoutRequests(),
+        unlisted = singleReader.edition.value?.withLayoutRequest(),
         categories = listed.categories,
         categoriesCurrent = true,
         updatingPrivacy = false,
