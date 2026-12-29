@@ -1207,6 +1207,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
 
         session.readToTheEnd(600)
+        session.settle()
         assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Reading to the end did not complete the chapter.")
         session.scrollBy(-300f)
         session.settle()
@@ -1217,6 +1218,116 @@ class ReaderSessionTest {
         assertTrue(saves.updates.last().completed, "A later place was saved without the completion.")
         assertReleased(resources)
         assertEquals(imaging.produced.get(), imaging.disposed.get())
+    }
+
+    @Test
+    fun endDrawnWhileTheDragIsHeldCompletesTheChapterOnlyOnceItIsReleasedWithoutAnotherFrame() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+
+        session.readToTheEnd(600)
+        assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The end drawn while the drag was held was saved.")
+        assertTrue(!session.savedAsRead)
+        session.settle()
+        saves.awaitUpdates(1)
+        session.close()
+
+        val update = saves.updates.single()
+        assertTrue(update.completed, "Releasing the drag did not complete the chapter from the frame drawn while it was held.")
+        assertEquals(PageAnchor(PageId("p7"), 0.0), update.position.anchor)
+        assertEquals(PageAnchor(PageId("p7"), 0.0), update.furthest)
+    }
+
+    @Test
+    fun dragHeldAtTheEndAndBroughtBackSavesNeitherTheEndNorTheCompletion() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+
+        session.readToTheEnd(600)
+        assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The end drawn while the drag was held was saved.")
+        assertEquals(-300f, session.scrollBy(-300f))
+        session.settle()
+        saves.awaitUpdates(1)
+        assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "A frame after the drag came back completed the chapter.")
+        session.close()
+
+        val update = saves.updates.single()
+        assertTrue(!update.completed, "The end the drag left before its release completed the chapter.")
+        assertEquals(PageAnchor(PageId("p6"), 0.5), update.position.anchor)
+        assertEquals(PageAnchor(PageId("p6"), 0.5), update.furthest, "The furthest place reached the end the drag left before its release.")
+    }
+
+    @Test
+    fun completionEarnedWhileTheDragIsHeldThatFailsToSaveIsSentAgainWithTheNextSettle() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+
+        session.readToTheEnd(600)
+        assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The end drawn while the drag was held was saved.")
+        session.settle()
+        val failed = session.showing { it.notice != null }
+        assertEquals(1, saves.attempts.get())
+        saves.failWith = null
+        session.settle()
+        session.showing { it.notice == null }
+        val savedAsRead = session.savedAsRead
+        session.close()
+
+        assertTrue(notSaved in failed.notice!!, failed.notice)
+        val update = saves.updates.single()
+        assertTrue(update.completed, "The completion that failed to save was not sent again.")
+        assertEquals(PageAnchor(PageId("p7"), 0.0), update.position.anchor)
+        assertTrue(savedAsRead)
+    }
+
+    @Test
+    fun pagesReplacedWhileTheDragIsHeldAtTheEndCompleteTheChapterOnlyOnceTheReplacementDrawsTheEnd() = runBlocking {
+        val saves = Saves()
+        val gate = CompletableDeferred<Unit>()
+        val replacement = FakePages(held = pages.associate { it.entryName to gate })
+        val loads = AtomicInteger()
+        val session = session(pages, saves = saves, load = {
+            LoadedChapter(chapterId, 3, revision(pages), null, if (loads.getAndIncrement() == 0) FakePages() else replacement)
+        })
+        session.setViewport(400, 600)
+
+        session.readToTheEnd(600)
+        assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The end drawn while the drag was held was saved.")
+        session.reopen()
+        withTimeout(5_000) { while (replacement.reads.isEmpty()) delay(5) }
+        session.showing { shown -> shown.pages.all { it.tiles.isEmpty() } }
+        session.settle()
+        saves.awaitUpdates(1)
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The end drawn before its pages were replaced completed the chapter.")
+
+        gate.complete(Unit)
+        assertTrue(session.drawFramesUntil { saves.completions > 0 }, "The replaced pages did not complete the chapter once they drew the end.")
+        session.close()
+
+        assertTrue(!saves.updates.first().completed, "The release completed the chapter from the pages that were replaced.")
+        assertEquals(PageAnchor(PageId("p7"), 0.0), saves.updates.first { it.completed }.position.anchor)
+    }
+
+    @Test
+    fun progressResetWhileTheDragIsHeldAtTheEndSavesAndCompletesNothing() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, saves = saves, generation = 3)
+        session.setViewport(400, 600)
+
+        session.readToTheEnd(600)
+        assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The end drawn while the drag was held was saved.")
+        assertTrue(session.markReset(4))
+        session.settle()
+        val reset = session.showing { it.notice != null }
+        assertTrue(!session.drawFramesUntil(300) { saves.attempts.get() > 0 }, "A place was saved after progress started over.")
+        session.close()
+
+        assertTrue("reset" in reset.notice!!, reset.notice)
+        assertEquals(0, saves.attempts.get())
+        assertTrue(!session.savedAsRead)
     }
 
     @Test
@@ -1234,6 +1345,7 @@ class ReaderSessionTest {
         session.rendered(viewHeight)
 
         session.scrollBy(100_000f)
+        session.settle()
         session.rendered(viewHeight)
         withTimeout(3_000) { while (pagesObject.reading.get() > 0 || imaging.open.get() > 0) delay(5) }
         assertEquals(listOf(chapter.first().entryName, chapter.last().entryName), pagesObject.reads.toList())
@@ -1270,6 +1382,8 @@ class ReaderSessionTest {
         assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "Moving back completed the chapter.")
 
         assertEquals(0f, session.scrollBy(40f))
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "Moving forward at the end completed the chapter before the movement settled.")
+        session.settle()
         assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Moving forward at the end did not complete the chapter.")
         session.close()
         assertEquals(1, saves.completions)
@@ -1283,11 +1397,13 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         assertEquals(590f, session.scrollBy(590f))
+        session.settle()
         session.rendered(600)
         withTimeout(3_000) { while (imaging.decodes.none { it.page == "1.png" && it.bottom == 1200 }) delay(5) }
 
         assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed before the view reached its end.")
         assertEquals(10f, session.scrollBy(50f))
+        session.settle()
         assertTrue(session.drawFramesUntil { saves.completions > 0 })
         session.close()
     }
@@ -1305,6 +1421,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
 
         session.readToTheEnd(600)
+        session.settle()
         val failed = session.showing { it.problem != null }
         val problem = assertNotNull(failed.problem)
         assertTrue("Page 2" in problem.message, problem.message)
@@ -1318,6 +1435,7 @@ class ReaderSessionTest {
         session.retry()
         session.showing { it.problem == null }
         session.scrollBy(100_000f)
+        session.settle()
         assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "A retry that read the page did not complete the chapter.")
         session.close()
 
@@ -1401,6 +1519,7 @@ class ReaderSessionTest {
         })
         session.setViewport(400, 600)
         session.readToTheEnd(600)
+        session.settle()
         session.showing { it.problem != null }
         assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 })
 
@@ -1421,14 +1540,17 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
         session.rendered(600)
 
         assertTrue(session.drawFramesUntil(5_000) { pagesObject.reads.count { it == "3.png" } == 1 && pagesObject.reading.get() == 1 }, "The checks did not get there.")
         session.scrollBy(-300f)
+        session.settle()
         withTimeout(3_000) { while (pagesObject.reading.get() > 0) delay(5) }
         assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "The chapter completed after the person left its end.")
 
         session.scrollBy(300f)
+        session.settle()
         assertTrue(session.drawFramesUntil(5_000) { pagesObject.reads.count { it == "3.png" } == 2 && pagesObject.reading.get() == 1 }, "The checks did not get there.")
         session.close()
 
@@ -1449,6 +1571,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
         session.rendered(600)
 
         assertTrue(session.drawFramesUntil(5_000) { pagesObject.reads.containsAll(pages.map { it.entryName }) && pagesObject.reading.get() == 0 && imaging.open.get() == 0 }, "The checks did not get there.")
@@ -1463,6 +1586,7 @@ class ReaderSessionTest {
         session.retry()
         session.showing { it.problem == null }
         session.scrollBy(100_000f)
+        session.settle()
         assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "A retry with fewer pixels on show did not complete the chapter.")
         session.close()
 
@@ -1622,6 +1746,7 @@ class ReaderSessionTest {
             repeat(2) {
                 session.scrollBy(-10f)
                 session.scrollBy(10f)
+                session.settle()
                 assertTrue(!session.drawFramesUntil(300) { firstPageDecodes.get() > 1 || chapterPages.reads.count { it == "0.png" } > 1 }, "Two checks ran at once: ${chapterPages.reads}")
             }
             gate.countDown()
@@ -1661,6 +1786,7 @@ class ReaderSessionTest {
             withTimeout(10_000) { held.await() }
             session.showing { shown -> shown.pages.all { it.tiles.isNotEmpty() } }
             assertEquals(0f, session.scrollBy(100f))
+            session.settle()
             assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed while a visible band was still decoding.")
 
             gate.countDown()
@@ -1704,6 +1830,7 @@ class ReaderSessionTest {
             withTimeout(10_000) { held.await() }
             session.showing { shown -> shown.pages.single().tiles.isNotEmpty() }
             assertEquals(0f, session.scrollBy(40f))
+            session.settle()
             assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed before its last band was drawn.")
 
             gate.countDown()
@@ -1731,6 +1858,7 @@ class ReaderSessionTest {
                 session.setViewport(1024, 768)
                 session.rendered(768)
                 assertEquals(steps, steps.map { session.scrollBy(it) })
+                session.settle()
                 assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Stopping at $steps did not complete the chapter.")
 
                 // The half-pixel last band takes the view's last row, and the band above it ends there.
@@ -2076,6 +2204,7 @@ class ReaderSessionTest {
             assertEquals(0, saves.attempts.get(), "Opening at the end saved a place in $mode.")
 
             if (mode == ReadingMode.Continuous) assertEquals(0f, session.scrollBy(40f)) else assertEquals(PageTurn.Arrived, session.turn(forward = true))
+            session.settle()
             assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Moving forward at the end did not complete the chapter in $mode.")
             session.close()
         }
@@ -2091,6 +2220,7 @@ class ReaderSessionTest {
             session.setViewport(1024, 904)
             session.rendered(904)
             assertEquals(1144.5f, session.scrollBy(2_000f))
+            session.settle()
             assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Reaching the end did not complete the chapter.")
 
             val last = (session.view.value as ReaderView.Showing).pages.last()
@@ -2336,6 +2466,7 @@ class ReaderSessionTest {
                 session.setViewport(1024, 768)
                 session.rendered(768)
                 session.scrollBy(2_000f)
+                session.settle()
                 val completed = session.drawFramesUntil { saves.completions > 0 }
                 val (first, last) = (session.view.value as ReaderView.Showing).pages.let { it.first() to it.last() }
                 readings += "$height: completed $completed, first page ends at ${first.top + first.height}, last page from ${last.top}"
@@ -2358,7 +2489,9 @@ class ReaderSessionTest {
             session.setViewport(1024, 768)
             session.coveredOrFailed(768)
             session.scrollBy(2_000f)
+            session.settle()
             assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
+            assertTrue(imaging.decodes.any { imaging.failing(it) }, "The first page's last band never failed to decode.")
         } finally {
             session.close()
         }
@@ -2388,6 +2521,7 @@ class ReaderSessionTest {
             assertEquals(PageAnchor(PageId("p1"), 0.5), saves.updates.last().position.anchor, "A place inside the thin page is not kept.")
 
             session.scrollBy(10_000f)
+            session.settle()
             assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Reaching the thin last page did not complete the chapter.")
             val last = (session.view.value as ReaderView.Showing).pages.last()
             assertEquals(900f, last.top + last.height)
@@ -2471,6 +2605,7 @@ class ReaderSessionTest {
             session.setViewport(1200, 899)
             session.rendered(899)
             session.scrollBy(1f)
+            session.settle()
             assertTrue(session.drawFramesUntil { saves.completions > 0 })
         } finally {
             session.close()
@@ -2981,6 +3116,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
         assertTrue(session.drawFramesUntil { (session.view.value as ReaderView.Showing).problem != null }, "The skipped pages were not checked.")
         assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark })
         session.markRead()
@@ -2998,6 +3134,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(40f)
+        session.settle()
         assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "It was offered while the page was on its way.")
         held.complete(Unit)
         assertTrue(session.drawFramesUntil { saves.completions > 0 })
@@ -3038,6 +3175,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.showing { "2 pages" in it.problem?.message.orEmpty() }
         session.scrollBy(100_000f)
+        session.settle()
         session.showing { it.offersReadMark }
 
         imaging.failing = { false }
@@ -3061,6 +3199,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.showing { it.problem != null }
         session.scrollBy(100_000f)
+        session.settle()
         session.showing { it.offersReadMark && it.problem != null }
 
         session.retry()
@@ -3107,6 +3246,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.showing { it.problem != null }
         session.scrollBy(100_000f)
+        session.settle()
         session.showing { it.offersReadMark }
         session.markRead()
         session.showing { it.notice != null }
@@ -3244,6 +3384,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
 
         assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Checking the skipped pages did not complete the chapter.")
         assertTrue(!session.showing().offersReadMark)
@@ -3287,6 +3428,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
 
         assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The copy that completed was not checked from its files.")
         assertTrue(!session.showing().offersReadMark)
@@ -3355,6 +3497,7 @@ class ReaderSessionTest {
         assertEquals(setOf(ReaderAction.DownloadAgain, ReaderAction.Retry), problem.actions)
         assertTrue("source" !in problem.message, problem.message)
         session.scrollBy(100_000f)
+        session.settle()
         assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "A damaged page completed the chapter.")
         // A complete copy completes like a file, so the read mark is not offered either.
         assertTrue(!session.showing().offersReadMark)

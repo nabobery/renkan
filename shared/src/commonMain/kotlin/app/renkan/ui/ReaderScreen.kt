@@ -178,7 +178,11 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
     }
     val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
     LaunchedEffect(scrolling, reader) {
-        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
+        var wasScrolling = false
+        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress ->
+            if (wasScrolling && !inProgress) reader.settle()
+            wasScrolling = inProgress
+        }
     }
     Scaffold(
         modifier = modifier,
