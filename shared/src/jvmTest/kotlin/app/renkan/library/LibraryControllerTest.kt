@@ -2237,6 +2237,36 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun anEditAcceptedWhileAnUnstoppableOpenIsPendingIsSavedBeforeClosingEnds() = library {
+        val opening = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // The file opens on a thread that cancelling does not stop, as a real open does.
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                opening.countDown()
+                check(release.await(10, SECONDS))
+                return BundledSQLiteDriver().open(fileName)
+            }
+        }
+        val controller = open(database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
+        try {
+            check(opening.await(10, SECONDS))
+            controller.createCategory("Later")
+            val closing = controller.closeInBackground()
+            assertNull(withTimeoutOrNull(300) { closing.join() }, "Closing ended while the database was still opening")
+            release.countDown()
+            withTimeout(5_000) { closing.join() }
+
+            assertFalse(closing.isCancelled)
+            val names = withLibrary(databasePath) { db -> db.read { reader -> reader.categories().map { it.name } } }
+            assertEquals(listOf("Later"), names)
+        } finally {
+            release.countDown()
+            controller.close()
+        }
+    }
+
+    @Test
     fun aLibraryWhoseScopeIsAlreadyCancelledDoesNotLeaveCallersWaitingForItsDatabase() = library {
         val opens = AtomicInteger()
         val cancelled = CoroutineScope(SupervisorJob().apply { cancel() })
