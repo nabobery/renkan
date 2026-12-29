@@ -2253,6 +2253,9 @@ class LibraryControllerTest {
             check(opening.await(10, SECONDS))
             controller.createCategory("Later")
             val closing = controller.closeInBackground()
+            // Closing takes no more changes just before it waits for the queued ones.
+            val edits = controller.privateField("edits") as Channel<*>
+            withTimeout(5_000) { until { edits.isClosedForSend } }
             assertNull(withTimeoutOrNull(300) { closing.join() }, "Closing ended while the database was still opening")
             release.countDown()
             withTimeout(5_000) { closing.join() }
