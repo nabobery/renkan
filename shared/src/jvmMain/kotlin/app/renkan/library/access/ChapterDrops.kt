@@ -255,7 +255,9 @@ class ChapterDrops internal constructor(
 }
 
 /** Looking up a dropped or chosen path failed, and [refusal] tells the person why. It is an [IOException], as reading the path would fail. */
-internal class PathLookupException(val refusal: String, cause: Throwable? = null) : IOException(refusal, cause)
+internal open class PathLookupException(val refusal: String, cause: Throwable? = null) : IOException(refusal, cause)
+
+private class PathLookupTimeout(refusal: String) : PathLookupException(refusal), LocationTimeout
 
 private fun Path.displayName(): String = fileName?.toString() ?: toString()
 
@@ -295,9 +297,9 @@ internal suspend fun <T : Any> lookUpPath(
         neverStarted = state.compareAndSet(LookupState.Waiting, LookupState.Abandoned)
     }
     if (found != null) return found
-    throw PathLookupException(
+    throw PathLookupTimeout(
         if (neverStarted) {
-            "Renkan is still waiting for a drive or network share. Try again shortly."
+            LocationTimeout.NOTICE
         } else {
             "“$name” can't be reached. Check that its drive or network share is connected."
         },

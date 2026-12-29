@@ -19,6 +19,7 @@ import app.renkan.library.access.GrantStore
 import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
+import app.renkan.library.access.LocationTimeout
 import app.renkan.library.access.TreeAccess
 import app.renkan.library.access.TreeJournal
 import app.renkan.library.access.TreePermissions
@@ -2024,6 +2025,7 @@ class LibraryController internal constructor(
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
         // Before files, since a source that did not answer fails as an IOException too.
         is SourceFailure -> failure.sourceProblem().explanation()
+        is LocationTimeout -> LocationTimeout.NOTICE
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
     }

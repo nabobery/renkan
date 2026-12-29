@@ -8,6 +8,7 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -38,14 +39,14 @@ class PathChapterPickerTest {
     /** Blocks until [released], as reading a path on a share that stopped answering does. */
     private fun stall(): LocalDocument {
         started.complete(Unit)
-        released.await()
+        check(released.await(5, TimeUnit.SECONDS))
         throw NoSuchFileException("released")
     }
 
     /** Hands each lookup over only once it has started, so its timeout can't end it while it still waits for a thread. */
     private val startedBeforeHandedOver = java.util.concurrent.Executor { task ->
         PATH_LOOKUPS.asExecutor().execute(task)
-        runBlocking { started.await() }
+        runBlocking { withTimeout(5_000) { started.await() } }
     }
 
     private val chosen = root.resolve("Share/Chapter.cbz")
@@ -60,22 +61,45 @@ class PathChapterPickerTest {
     }
 
     @Test
-    fun aChosenFileOnAShareThatStopsAnsweringEndsTheAddWithANotice() = runBlocking {
+    fun aChosenFileOnAShareThatStopsAnsweringEndsTheAddWithANotice() {
+        assertAddNotice(stalledPicker(), "Renkan is still waiting for a drive or network share. Try again shortly.")
+    }
+
+    @Test
+    fun aChoiceThatNeverGetsALookupThreadShowsTheSameNotice() {
+        val picker = PathChapterPicker({ chosen }, { chosen }, { error("Unexpected lookup") }, 200.milliseconds) { }
+        assertAddNotice(picker, "Renkan is still waiting for a drive or network share. Try again shortly.")
+    }
+
+    @Test
+    fun aFileSystemErrorDoesNotExposeThePathOrReason() {
+        val picker = PathChapterPicker({ chosen }, { chosen }, {
+            throw java.nio.file.FileSystemException(it.toString(), null, "private reason")
+        }, 200.milliseconds) { it.run() }
+        assertAddNotice(picker, "Renkan couldn't read the files.")
+    }
+
+    @Test
+    fun aPlainReadFailureKeepsTheGeneralNotice() {
+        val picker = PathChapterPicker({ throw IOException("Can't read $chosen") }, { null })
+        assertAddNotice(picker, "Renkan couldn't read the files.")
+    }
+
+    private fun assertAddNotice(picker: ChapterPicker, expected: String) = runBlocking {
         val library = LibraryController(
-            root.resolve("library.db").toString(), PackageFormat.Jar, PathDocuments(), stalledPicker(), NoGrants, scope, LocalChapterIndexer(), afterCommit = {},
+            root.resolve("library.db").toString(), PackageFormat.Jar, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), afterCommit = {},
         )
         try {
-            withTimeout(20_000) {
+            withTimeout(5_000) {
                 library.state.first { it.loaded && it.activity == null }
                 library.addFile()
-                started.await()
-                val end = withTimeout(5_000) { library.state.first { it.activity == null && it.notice != null } }
-                assertEquals("Renkan couldn't read the files.", end.notice)
+                val end = library.state.first { it.activity == null && it.notice != null }
+                assertEquals(expected, end.notice)
                 assertTrue(end.editions.isEmpty())
             }
         } finally {
             released.countDown()
-            library.close()
+            withTimeout(5_000) { library.close() }
         }
     }
 

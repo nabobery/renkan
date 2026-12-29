@@ -85,6 +85,12 @@ interface ChapterPicker {
     suspend fun pickFolder(): LocalDocument?
 }
 
+internal interface LocationTimeout {
+    companion object {
+        const val NOTICE = "Renkan is still waiting for a drive or network share. Try again shortly."
+    }
+}
+
 /** The platform did not let this app keep reading the chosen document after a restart. */
 class AccessNotKeptException(val name: String) : IOException("Lasting access to $name was not granted.")
 
