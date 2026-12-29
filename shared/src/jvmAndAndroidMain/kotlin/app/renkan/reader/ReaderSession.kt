@@ -151,8 +151,8 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * the next frame that draws the end checks the pages still without evidence. Checks never overlap,
  * even while a cancelled one finishes a decode. In a column, a frame drawn while the person still
  * scrolls completes nothing: [settle] completes the chapter from the latest such frame, so a release
- * needs no frame after it, unless the view left the end or was laid out again since. Closing first
- * saves neither that place nor the completion.
+ * needs no frame after it, unless the view left the end, was laid out again or lost its bands since.
+ * Closing first saves neither that place nor the completion.
  * Nothing is asked of a chapter's source only to complete it, so there the checks read just the
  * pages that failed before a [retry]. Of a download they also read the pages in its files, once the
  * files were looked up again, and a complete download completes as a file does. While the person
@@ -870,6 +870,7 @@ class ReaderSession internal constructor(
         checks?.cancel()
         checks = null
         endShown = false
+        heldFrame = null
         (state.value as? ReaderView.Showing)?.let { shown -> state.value = shown.copy(pages = shown.pages.map { if (it.number - 1 in except) it else it.copy(tiles = emptyList()) }, frame = ++frame) }
     }
 

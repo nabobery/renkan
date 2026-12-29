@@ -1284,6 +1284,34 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun pagesReplacedWhileTheDragIsHeldAtTheEndCompleteTheChapterOnlyOnceTheReplacementDrawsTheEnd() = runBlocking {
+        val saves = Saves()
+        val gate = CompletableDeferred<Unit>()
+        val replacement = FakePages(held = pages.associate { it.entryName to gate })
+        val loads = AtomicInteger()
+        val session = session(pages, saves = saves, load = {
+            LoadedChapter(chapterId, 3, revision(pages), null, if (loads.getAndIncrement() == 0) FakePages() else replacement)
+        })
+        session.setViewport(400, 600)
+
+        session.readToTheEnd(600)
+        assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The end drawn while the drag was held was saved.")
+        session.reopen()
+        withTimeout(5_000) { while (replacement.reads.isEmpty()) delay(5) }
+        session.showing { shown -> shown.pages.all { it.tiles.isEmpty() } }
+        session.settle()
+        saves.awaitUpdates(1)
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The end drawn before its pages were replaced completed the chapter.")
+
+        gate.complete(Unit)
+        assertTrue(session.drawFramesUntil { saves.completions > 0 }, "The replaced pages did not complete the chapter once they drew the end.")
+        session.close()
+
+        assertTrue(!saves.updates.first().completed, "The release completed the chapter from the pages that were replaced.")
+        assertEquals(PageAnchor(PageId("p7"), 0.0), saves.updates.first { it.completed }.position.anchor)
+    }
+
+    @Test
     fun progressResetWhileTheDragIsHeldAtTheEndSavesAndCompletesNothing() = runBlocking {
         val saves = Saves()
         val session = session(pages, saves = saves, generation = 3)
