@@ -328,6 +328,15 @@ class LibraryController internal constructor(
     /** Closing of the library, after which no chapter opens. Guarded by [sessions]. */
     private var shutdown: Job? = null
 
+    /** A layout asked for an edition and not saved yet, where null asks for none. */
+    private class LayoutRequest(val layout: ReadingLayout?)
+
+    /**
+     * The layouts asked for and not saved yet, by edition. A later request replaces an earlier one. Its lock is held
+     * while a request is recorded and its change queued, so changes are saved in the order they were asked for.
+     */
+    private val layoutRequests = HashMap<EditionId, LayoutRequest>()
+
     /** Changes to how the library is organized, which [editor] applies in the order they were asked for. */
     private val edits = Channel<Edit>(Channel.UNLIMITED)
     private val editor: Job
@@ -656,23 +665,22 @@ class LibraryController internal constructor(
      */
     override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
         val request = LayoutRequest(layout)
-        synchronized(layoutRequests) { layoutRequests[editionId] = request }
-        mutableState.update { it.withLayoutRequests() }
-        edit(refused = { forget(editionId, request) }) { db ->
-            try {
-                db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
-            } finally {
-                forget(editionId, request)
+        synchronized(layoutRequests) {
+            layoutRequests[editionId] = request
+            edit(refused = { forget(editionId, request) }) { db ->
+                try {
+                    // Written while no listing is read, so every listing read before it was shown while the request was kept.
+                    listing.withLock {
+                        db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
+                    }
+                } finally {
+                    forget(editionId, request)
+                }
+                null
             }
-            null
         }
+        mutableState.update { it.withLayoutRequests() }
     }
-
-    /** A layout asked for an edition and not saved yet, where null asks for none. */
-    private class LayoutRequest(val layout: ReadingLayout?)
-
-    /** The layouts asked for and not saved yet, by edition. A later request replaces an earlier one. */
-    private val layoutRequests = HashMap<EditionId, LayoutRequest>()
 
     private fun forget(editionId: EditionId, request: LayoutRequest) {
         synchronized(layoutRequests) { if (layoutRequests[editionId] === request) layoutRequests.remove(editionId) }
