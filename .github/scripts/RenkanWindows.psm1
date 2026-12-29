@@ -404,6 +404,15 @@ function Invoke-RenkanLaunch {
         if (Test-LibraryHeld) { throw 'library.db is still open after Renkan quit' }
         if (Test-OfflineStoreHeld) { throw 'The downloads lock is still held after Renkan quit' }
         Write-Host 'Renkan quit with exit code 0 and library.lock is free'
+        if ($ExpectLibraryOpen) {
+            # A copy taken while the app ran can hold pages of a transaction that later rolled back, so check the
+            # library the app closed as well.
+            if (Test-Path "$(Get-RenkanLibrary)-journal") { throw 'Renkan left a rollback journal beside library.db' }
+            $report = & python .github/scripts/check_library_upgrade.py settled (Get-RenkanLibrary) (Get-RenkanDataDirectory) | Out-String
+            $status = $LASTEXITCODE
+            Write-Host $report.Trim()
+            if ($status -ne 0) { throw "The library Renkan closed is not settled (exit $status)" }
+        }
     } finally {
         Get-Process Renkan -ErrorAction SilentlyContinue | Stop-Process -Force
         foreach ($stream in 'out', 'err') {

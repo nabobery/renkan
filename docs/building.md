@@ -500,7 +500,7 @@ The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the sa
 3. Installs 1.0.1 over 1.0.0 and checks that Windows Installer and Installed apps list only 1.0.1, then opens 1.0.1 on the library.
 4. Uninstalls 1.0.1 and checks that nothing named Renkan is installed and that the library file is unchanged.
 
-Each launch checks that the app accepted the library and that closing its window quits with exit code 0 and frees `library.lock`. The app takes the lock on `offline\owner.lock` when its window shows, and only after the library opened and passed its checks and any upgrade, so the job waits until another process holds that lock and then checks that `library.db` is open too. The file being open isn't enough by itself, because the app opens it before checking it. The app takes that lock before it settles its downloads against the files it finds, so each launch then copies the library as a plain file, without SQLite's locks, and waits until the copy shows the settled state: no download left being deleted, and a file of the recorded size for every kept page. Only then does it close the window, and it fails if the app lets go of the lock first. After each launch on the version 23 library, `.github/scripts/check_library_upgrade.py` checks that it has the current schema version, the same tables and indexes as the new library, SQLite's integrity and foreign key checks pass, and every row of the version 23 library is still there. Downloaded chapters are the exception: the app settles them against the files it finds when its window shows, so their rows may change or go, but none may appear. It also checks that 1.0.1 leaves the library exactly as 1.0.0 left it. The job uploads the installer logs, the library snapshots and a capture of each window. The launch on a new library fails if its window can't be captured or doesn't show Renkan's background and logo. The other captures are best effort: a failed one only warns.
+Each launch checks that the app accepted the library and that closing its window quits with exit code 0 and frees `library.lock`. The app takes the lock on `offline\owner.lock` when its window shows, and only after the library opened and passed its checks and any upgrade, so the job waits until another process holds that lock and then checks that `library.db` is open too. The file being open isn't enough by itself, because the app opens it before checking it. The app takes that lock before it settles its downloads against the files it finds, so each launch then copies the library as a plain file, without SQLite's locks, and waits until the copy shows the settled state: no download left being deleted, and a file of the recorded size for every kept page. Only then does it close the window, and it fails if the app lets go of the lock first. After each launch on the version 23 library, `.github/scripts/check_library_upgrade.py` checks that it has the current schema version, the same tables and indexes as the new library, SQLite's integrity and foreign key checks pass, and every row of the version 23 library is still there. Downloaded chapters are the exception: the app settles them against the files it finds when its window shows, so a page whose file is missing and a download that was being deleted may go, and a kept download's state may change, but no row may appear and no other download may go. It also checks that 1.0.1 leaves the library exactly as 1.0.0 left it. The job uploads the installer logs, the library snapshots and a capture of each window. The launch on a new library fails if its window can't be captured or doesn't show Renkan's background and logo. The other captures are best effort: a failed one only warns.
 
 The workflow does not show:
 
@@ -511,6 +511,54 @@ The workflow does not show:
 - What the window shows. The job reads no text in it, so a message in the window is seen only in the uploaded captures.
 
 The Apple and Windows workflows can also be started manually from the Actions tab. A pushed `v*` tag runs the Desktop release workflow, described under [Releases](#releases).
+
+### Checking the installed macOS app
+
+No hosted workflow installs the macOS app, because hosted macOS runners are scarce. Before a release, run the same install and upgrade check as the Windows workflow on a Mac with a logged-in desktop:
+
+```sh
+tools/desktop/macos-installed-check.sh
+```
+
+It packages a DMG at version 1.0.0 and one at 1.0.1 from the checked-out commit, and writes the frozen version 23 library with `:shared:writeLibraryUpgradeFixture`. Before any launch it checks that this library has schema version 23 and Renkan's application ID, passes SQLite's integrity check, and holds as many rows in each table as the frozen library and each of its download cases, so an empty or unrelated file cannot pass as an upgrade. It prints the commit, the macOS version and architecture, the build JDK and the SHA-256 of each DMG. It then:
+
+1. Mounts the 1.0.0 DMG and checks that its app is 1.0.0, built for this Mac, ad-hoc signed and sound under `codesign --verify --deep --strict`, and carries its own Java runtime. It records whether Gatekeeper rejects it. It copies the app into a scratch `Applications` folder and checks the copy the same way.
+2. Opens 1.0.0 on a new library and checks that it has the current schema version.
+3. Replaces that library with the version 23 library, opens 1.0.0 on it and checks the upgrade as the Windows workflow does.
+4. Replaces the app with 1.0.1, checks that `library.db` did not change, opens 1.0.1 on the library and checks that it leaves the library exactly as 1.0.0 left it.
+
+Each launch starts the app's own launcher with a scratch home, through `-Duser.home` in `JAVA_TOOL_OPTIONS`, and without `JAVA_HOME` or any JDK on `PATH`. It waits for a window on screen, activating the app as a click on its Dock icon does while none is, which can switch Spaces. It sends every event to the launched process by its PID, never to the app's path, because an event to a path that Launch Services does not see running starts another copy with the real home, and it fails if another copy of the scratch app runs. It checks that the process runs on the Java runtime inside the app, and checks that the app accepted the library: the launched process itself holds `library.lock` and `offline/owner.lock` and has `library.db` open, and its downloads have settled in a copy of the library taken while it runs. It then asks the app to quit with the Apple event that the Quit menu item sends, and checks that it exits with 0, frees both locks and leaves no rollback journal, and that the closed `library.db` itself is settled. The library checks are `.github/scripts/check_library_upgrade.py`, which the Windows workflow uses too. `tools/desktop/macos_installed_check.py` asks who holds each lock with `fcntl`'s `F_GETLK`, which takes no lock, copies the library while the app runs, and lists the real library folder.
+
+Everything the check writes goes to `build/macos-installed-check/`: the log, the library snapshots, the app's output and, when the app running the check has the Screen Recording permission, a capture of each window. Without the permission it only warns. Before the build it lists every entry under the real library folder, `~/Library/Application Support/Renkan`, with its mode, size, modification time and the SHA-256 of each file, or records that the folder is absent. It fails before the build if that folder or anything in it is a link, because the app opens and writes what a link leads to. It lists the folder again at the end, also when the check fails or its log stops taking output, and fails if anything differs, reporting that apart from any other failure. macOS itself still records the scratch app, for example in Launch Services. `RENKAN_GRADLE` replaces `tools/gradle.sh` as the command that runs Gradle, `RENKAN_UPGRADE_FIXTURE` names a version 23 library to use instead of writing one, and `RENKAN_LIBRARY_CHECKER` names another copy of the checker. The helper's tests need no app: `python3 -B -m unittest tools/desktop/test_macos_installed_check.py`.
+
+The check does not show:
+
+- That Gatekeeper lets a person open the app. The scratch copy is not quarantined, so macOS never asks.
+- That the app runs on a Mac without a JDK. The app runs on its own runtime, but the Mac that runs the check has a JDK installed.
+- That it runs for another user account, or from `/Applications`.
+- An upgrade from a DMG that an earlier commit built. Both DMGs come from the same commit.
+- What the window shows. It checks only that the app shows a window, and reads nothing in any capture.
+
+### Checking the installed macOS app by hand
+
+These checks need a person in front of the app. Use a DMG built from the release commit, downloaded or copied so that it is quarantined, on a standard macOS user account with no library yet. Keep a folder with two CBZ chapters of one title, each with at least 20 pages, and, outside that folder, a CBZ chapter of another title.
+
+1. **First launch.** Open the DMG, drag Renkan to Applications and open it. macOS says it cannot check the app. Open System Settings → Privacy & Security, choose **Open Anyway** for Renkan and confirm. Renkan opens on an empty library. Quit it and open it again: it opens without asking.
+2. **Picker.** Choose **Add CBZ file** and add the other title's chapter, then **Add folder** and add the folder. The folder is one edition with both chapters of the first title, and the other title is separate.
+3. **Drops.** Drop one CBZ file from Finder on the library window, then one folder. Each is added as the picker adds it. Drop two files at once: Renkan says "Drop one file or folder at a time." and adds neither.
+4. **Two reader windows.** Open both chapters of the first title. Each opens in its own window. In the first, scroll to page 8 and stop. In the second, choose **Reading mode** → **Single page** and turn to page 5.
+   - Resize each window, and move it between displays if you have two. Each keeps its page.
+   - Click between the windows and press Page Down in each. Only the front window moves, and it saves its new page. Turn the first back to page 8 and the second back to page 5.
+   - In the first window, choose **Next chapter**. The second chapter's window comes forward, still at page 5, and the first window keeps its chapter.
+   - Close the first window, quit Renkan with ⌘Q, and open it again from Applications. Open both chapters: the first opens at page 8 in a column and the second at page 5, one page at a time.
+5. **Layout for a title.** Close every reader window, because opening a chapter that is open brings its window forward unchanged. Open the first title, then **More actions** → **Layout for this title…**, and choose **Two pages**, **Right to left**. Open each chapter: both open in that layout at their saved place, and close them again. Choose **Reset layout**: the chapters open in their own saved layouts again, and no place changed.
+6. **Relink.** Quit Renkan, move one chapter's CBZ to another folder and open Renkan. Open the chapter: it offers **Relink**. Choose the moved file. The chapter opens at its saved page.
+7. **Backups.** Open **More** → **Backups**, choose a folder, turn on encrypted copies and choose **Back up daily**. Save the recovery secret Renkan shows. Choose **Back up now**: a copy appears in the folder. Quit and open Renkan: the Keychain may ask once, and choosing **Always Allow** lets it read the secret.
+8. **Restore.** Open **More** → **Check a backup** and choose a Mihon or Komikku backup. Review what it holds. For a fresh restore, use a new user account, or quit Renkan, move `~/Library/Application Support/Renkan` aside and open Renkan again. Choose the backup again, review it and confirm the fresh restore.
+9. **Sources.** The desktop app lists no **Sources** or **Extension repositories**, because it has no sources yet. Before linking any file, open a title the restore added from a source: under its name it says "From a backup · " and the source's name, then "Not connected · This backup contains no pages.", and its menu offers no **Link to its source**. Its chapters offer no **Select chapters**. Then link a file to one restored chapter with **More actions** → **Link a file…**.
+10. **Recovery.** Quit Renkan, move the library folder aside again and open Renkan, so the library is empty. Open **Backups** → **Recover a library**, choose the copy folder from step 7 and enter the recovery secret if it asks for it. Renkan recovers the titles and reading places, without access to files.
+
+Record the macOS version, the Mac's architecture, the DMG's SHA-256 and the commit with the results.
 
 ## Releases
 
