@@ -343,7 +343,8 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     @Test
     fun theWatchdogAndTeardownRunWhileEveryIoThreadIsBlocked() = test {
         val held = CountDownLatch(1)
-        val threads = maxOf(64, Runtime.getRuntime().availableProcessors())
+        val threads = System.getProperty("kotlinx.coroutines.io.parallelism")?.toIntOrNull()
+            ?: maxOf(64, Runtime.getRuntime().availableProcessors())
         val blocked = CountDownLatch(threads)
         // Callers blocked in reads and writes hold the shared IO threads like these.
         val blockers = List(threads) {
