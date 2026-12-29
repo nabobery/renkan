@@ -7,6 +7,8 @@
                                   schema version, the same tables and indexes as the app's own new library
                                   FRESH, sound, and every row of SEED still there.
   unchanged BEFORE AFTER          Checks that AFTER holds exactly the tables and rows BEFORE held.
+  settled DB DATA                 Checks that DB, a copy of the library in the folder DATA, is in the state the app's
+                                  reconciliation of downloads leaves it in. Exits with 4 while it is not.
 
 The current schema version is LibrarySchema.VERSION in the source this script was checked out with.
 """
@@ -15,6 +17,7 @@ import json
 import re
 import sqlite3
 import sys
+import uuid
 from pathlib import Path
 
 SCHEMA_SOURCE = Path(__file__).resolve().parents[2] / "shared/src/commonMain/kotlin/app/renkan/library/storage/LibrarySchema.kt"
@@ -182,6 +185,62 @@ def unchanged(before_path, after_path):
     report(problems, f"The library holds the same {sum(len(table['rows']) for table in after['tables'].values())} rows as before")
 
 
+class NotSettled(Exception):
+    pass
+
+
+def is_copy_id(name):
+    try:
+        return str(uuid.UUID(name)) == name
+    except ValueError:
+        return False
+
+
+def settled_state_problems(db, data):
+    """What OfflineStore.reconcile has yet to settle in the library DB for the downloads in DATA/offline."""
+    offline = Path(data) / "offline"
+    connection = sqlite3.connect(f"{Path(db).resolve(strict=True).as_uri()}?mode=ro", uri=True)
+    try:
+        states = dict(connection.execute("SELECT id, state FROM offline_copy"))
+        pages = connection.execute(
+            """
+            SELECT o.copy_id, p.ordinal, o.byte_count FROM offline_page o
+            JOIN offline_copy c ON c.id = o.copy_id JOIN page p ON p.id = o.page_id
+            WHERE c.state <> 'releasing' ORDER BY o.copy_id, p.ordinal
+            """
+        ).fetchall()
+    finally:
+        connection.close()
+    problems = [f"Download {copy} is still being deleted" for copy, state in sorted(states.items()) if state == "releasing"]
+    kept = {}
+    for copy, ordinal, size in pages:
+        kept.setdefault(copy, {})[str(ordinal)] = size
+        page = offline / copy / str(ordinal)
+        if not page.is_file() or page.is_symlink():
+            problems.append(f"Page {ordinal} of download {copy} has no file")
+        elif page.stat().st_size != size:
+            problems.append(f"Page {ordinal} of download {copy} has {page.stat().st_size} bytes, not {size}")
+    if offline.is_dir():
+        for entry in sorted(offline.iterdir()):
+            if not is_copy_id(entry.name):
+                continue
+            if states.get(entry.name) in (None, "releasing") or not entry.is_dir() or entry.is_symlink():
+                problems.append(f"{entry.name} in offline is not a kept download's folder")
+                continue
+            names = kept.get(entry.name, {})
+            for page in sorted(entry.iterdir()):
+                if page.name not in names or not page.is_file() or page.stat().st_size != names[page.name]:
+                    problems.append(f"{entry.name}/{page.name} in offline is not a kept page")
+    return problems
+
+
+def settled(db, data):
+    problems = settled_state_problems(db, data)
+    if problems:
+        raise NotSettled("\n".join(problems))
+    print("The downloads are settled: every kept page has its file and nothing is left to delete")
+
+
 def report(problems, success):
     if problems:
         raise CheckFailed("\n".join(problems))
@@ -189,13 +248,17 @@ def report(problems, success):
 
 
 def main(argv):
-    commands = {"snapshot": (snapshot, 2), "fresh": (fresh, 1), "upgraded": (upgraded, 3), "unchanged": (unchanged, 2)}
+    commands = {"snapshot": (snapshot, 2), "fresh": (fresh, 1), "upgraded": (upgraded, 3), "unchanged": (unchanged, 2), "settled": (settled, 2)}
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][1]:
         print(__doc__, file=sys.stderr)
         return 2
     command, _ = commands[argv[1]]
     try:
         command(*argv[2:])
+    except NotSettled as waiting:
+        for problem in str(waiting).splitlines():
+            print(f"Not settled yet: {problem}")
+        return 4
     except (CheckFailed, OSError, sqlite3.Error) as failure:
         for problem in str(failure).splitlines():
             print(f"::error::{problem}")

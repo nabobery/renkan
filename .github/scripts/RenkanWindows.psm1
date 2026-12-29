@@ -256,8 +256,63 @@ function Test-OfflineStoreHeld {
     }
 }
 
+# The file change counter in the header of the SQLite database at $Path, read without taking SQLite's locks.
+function Get-ChangeCounter([string] $Path) {
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $header = New-Object byte[] 28
+        if ($stream.Read($header, 0, 28) -ne 28) { return $null }
+        ([uint32] $header[24] -shl 24) -bor ([uint32] $header[25] -shl 16) -bor ([uint32] $header[26] -shl 8) -bor [uint32] $header[27]
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# Copies the library the running app holds to $Destination and returns whether the copy is consistent. A SQLite
+# connection would take a shared lock, and the app's writes give up at once on a lock because it sets no busy timeout,
+# so the file is read as a plain file. In rollback journal mode a commit writes a journal before it changes the file and
+# raises the change counter, so a copy with no journal before or after it and one counter throughout saw no commit.
+function Copy-RunningLibrary([string] $Destination) {
+    $library = Get-RenkanLibrary
+    if (Test-Path "$library-wal") { throw 'The library is in WAL mode, so a copy of library.db alone is not the library' }
+    if (Test-Path "$library-journal") { return $false }
+    $counter = Get-ChangeCounter $library
+    $source = [System.IO.File]::Open($library, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $target = [System.IO.File]::Create($Destination)
+        try { $source.CopyTo($target) } finally { $target.Dispose() }
+    } finally {
+        $source.Dispose()
+    }
+    $null -ne $counter -and -not (Test-Path "$library-journal") -and (Get-ChangeCounter $library) -eq $counter -and (Get-ChangeCounter $Destination) -eq $counter
+}
+
+# Waits until the running app has settled its downloads against the files in its data folder, as OfflineStore.reconcile
+# does after it takes the downloads' lock, so that closing the window cannot cut that short. Fails if the lock is let
+# go first, because the store closes when reconciliation fails.
+function Wait-DownloadsSettled([string] $Label) {
+    $copy = Join-Path (Get-RenkanWork) "$Label.settling.db"
+    $deadline = (Get-Date).AddSeconds(60)
+    $report = 'no consistent copy of the library was taken'
+    while ($true) {
+        if (-not (Test-OfflineStoreHeld)) { throw 'Renkan let go of the downloads lock, so it closed its downloads, before they were settled' }
+        if (Copy-RunningLibrary $copy) {
+            $report = & python .github/scripts/check_library_upgrade.py settled $copy (Get-RenkanDataDirectory) | Out-String
+            $status = $LASTEXITCODE
+            if ($status -eq 0) { break }
+            if ($status -ne 4) { Write-Host $report; throw "Could not check whether the downloads are settled (exit $status)" }
+        }
+        if ((Get-Date) -gt $deadline) { Write-Host $report; throw 'Renkan did not settle its downloads within 60 seconds' }
+        Start-Sleep -Seconds 1
+    }
+    if (-not (Test-OfflineStoreHeld)) { throw 'Renkan let go of the downloads lock while its downloads settled' }
+    Write-Host $report.Trim()
+    Remove-Item $copy
+}
+
 # Launches the installed Renkan and checks that its window shows. With -ExpectLibraryOpen it also checks that the app
-# accepted the library: it holds the downloads' lock, taken only after the library opened, and library.db is open.
+# accepted the library: it holds the downloads' lock, taken only after the library opened, and library.db is open, and
+# waits until it settled its downloads.
 # Then it closes the window as a person would and checks that it quits with 0 and frees library.lock.
 function Invoke-RenkanLaunch {
     param(
@@ -321,6 +376,7 @@ function Invoke-RenkanLaunch {
             if (-not $accepted) { throw 'Renkan did not open its downloads within 60 seconds of its window showing, so it did not accept the library' }
             if (-not (Test-LibraryHeld)) { throw 'Renkan holds the downloads lock but not library.db' }
             Write-Host 'Renkan accepted the library: it holds the downloads lock and library.db'
+            Wait-DownloadsSettled $Label
         }
 
         # Closing the window quits as a person would: the library closes, the lock is released and the process exits with 0.

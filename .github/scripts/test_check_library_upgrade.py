@@ -106,6 +106,96 @@ class UpgradedTest(unittest.TestCase):
         self.assertIn("Rows of reading_progress changed", out)
 
 
+KEPT = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+RELEASING = "3f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+
+
+class SettledTest(unittest.TestCase):
+    """The state OfflineStore.reconcile leaves: no download being deleted, and a file of its size for every kept page."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.data = Path(self.directory.name)
+        self.db = self.data / "library.db"
+        connection = sqlite3.connect(self.db)
+        connection.executescript(
+            f"""
+            CREATE TABLE page (id TEXT PRIMARY KEY, ordinal INTEGER);
+            CREATE TABLE offline_copy (id TEXT PRIMARY KEY, state TEXT);
+            CREATE TABLE offline_page (copy_id TEXT, page_id TEXT, byte_count INTEGER);
+            INSERT INTO page VALUES ('p41', 0), ('p42b1', 0);
+            INSERT INTO offline_copy VALUES ('{KEPT}', 'partial'), ('{RELEASING}', 'releasing');
+            INSERT INTO offline_page VALUES ('{KEPT}', 'p41', 3), ('{RELEASING}', 'p42b1', 3);
+            """
+        )
+        connection.close()
+        (self.data / "offline").mkdir()
+        (self.data / "offline" / "owner.lock").write_bytes(b"")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def execute(self, sql):
+        connection = sqlite3.connect(self.db)
+        connection.execute(sql)
+        connection.commit()
+        connection.close()
+
+    def page_file(self, copy_id, ordinal, size):
+        folder = self.data / "offline" / copy_id
+        folder.mkdir(exist_ok=True)
+        (folder / str(ordinal)).write_bytes(b"x" * size)
+
+    def run_settled(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = checker.main(["check_library_upgrade.py", "settled", str(self.db), str(self.data)])
+        return status, out.getvalue()
+
+    def forget_releasing(self):
+        self.execute(f"DELETE FROM offline_page WHERE copy_id = '{RELEASING}'")
+        self.execute(f"DELETE FROM offline_copy WHERE id = '{RELEASING}'")
+
+    def test_waits_on_a_kept_page_without_its_file(self):
+        self.forget_releasing()
+        status, out = self.run_settled()
+        self.assertEqual(4, status, out)
+        self.assertIn(f"Page 0 of download {KEPT} has no file", out)
+
+    def test_waits_on_a_download_being_deleted(self):
+        self.page_file(KEPT, 0, 3)
+        status, out = self.run_settled()
+        self.assertEqual(4, status, out)
+        self.assertIn(f"Download {RELEASING} is still being deleted", out)
+
+    def test_waits_on_a_page_file_of_another_size(self):
+        self.forget_releasing()
+        self.page_file(KEPT, 0, 2)
+        status, out = self.run_settled()
+        self.assertEqual(4, status, out)
+        self.assertIn("has 2 bytes, not 3", out)
+
+    def test_waits_on_the_folder_of_a_forgotten_download(self):
+        self.forget_releasing()
+        self.page_file(KEPT, 0, 3)
+        self.page_file(RELEASING, 0, 3)
+        status, out = self.run_settled()
+        self.assertEqual(4, status, out)
+        self.assertIn(f"{RELEASING} in offline is not a kept download's folder", out)
+
+    def test_accepts_kept_pages_with_their_files(self):
+        self.forget_releasing()
+        self.page_file(KEPT, 0, 3)
+        status, out = self.run_settled()
+        self.assertEqual(0, status, out)
+
+    def test_accepts_downloads_whose_missing_pages_were_dropped(self):
+        self.forget_releasing()
+        self.execute("DELETE FROM offline_page")
+        status, out = self.run_settled()
+        self.assertEqual(0, status, out)
+
+
 class SnapshotTest(unittest.TestCase):
 
     def test_reads_a_library_without_changing_it(self):
