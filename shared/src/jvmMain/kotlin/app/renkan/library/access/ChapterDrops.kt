@@ -297,7 +297,7 @@ internal suspend fun <T : Any> lookUpPath(
     if (found != null) return found
     throw PathLookupException(
         if (neverStarted) {
-            "Renkan is still waiting for an earlier drop's drive or network share. Try again shortly."
+            "Renkan is still waiting for a drive or network share. Try again shortly."
         } else {
             "“$name” can't be reached. Check that its drive or network share is connected."
         },
