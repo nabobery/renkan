@@ -209,8 +209,13 @@ launch() {
     wait_settled "$label"
 
     kill -0 "$pid" 2>/dev/null || fail "Renkan quit before it was asked to"
-    # The Quit menu item and the Dock send the same Apple event.
-    osascript -e "tell application \"$app\" to quit" || fail "Could not ask Renkan to quit"
+    # The Quit menu item and the Dock send the same Apple event. Renkan's quit handler cancels the system's quit and
+    # closes the library before it exits itself, so the event's reply is "User canceled" (-128).
+    local reply
+    reply=$(osascript -e "tell application \"$app\" to quit" 2>&1) || case "$reply" in
+        *'(-128)'*) ;;
+        *) echo "$reply"; fail "Could not ask Renkan to quit" ;;
+    esac
     deadline=$((SECONDS + 60))
     while kill -0 "$pid" 2>/dev/null; do
         [ "$SECONDS" -lt "$deadline" ] || fail "Renkan did not quit within 60 seconds of being asked"
