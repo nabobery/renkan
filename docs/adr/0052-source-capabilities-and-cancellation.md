@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR 0054](./0054-refusals-need-the-brokers-evidence.md) for which refusals an extension may report.
 
 ## Context
 
@@ -24,12 +24,6 @@ An extension may start and list titles but lack filters. A site may need approva
 The gateway preserves a known cause when calls overlap. A generic failure can take the reason the broker observed, as in [ADR 0015](./0015-website-sources.md). Screens use local wording for the operation. They never interpolate an extension's diagnostic text. Extensions cannot claim that the device denied permission, that its key store failed or that the person cancelled.
 
 The session waits for startup's result. Within a single request, only a start withdrawn by the session manager can be prepared again automatically. A deadline inside a source becomes `TimedOut` while the caller remains active. Cancellation of the caller propagates through the gateway. Leaving or replacing a request invalidates its result. Search resumes work paused for navigation under [ADR 0013](./0013-discovery-across-sources.md). A separately cancelled call stays stopped until the person asks again.
-
-## Amendment on evidence for a refusal
-
-Renkan accepts an extension's report of an unapproved site or a refused address only when the broker refused that kind of request during the call. A request to sign in needs an HTTP `401` and an account refusal needs a `403`, whether the source uses websites or a configured server. Renkan checks the opening answer and the whole of each later answer, including an image body. Its own checks, such as finding that a server key is missing, still give their own reasons.
-
-Fetches carry no call ID, so an observation during overlapping calls to the same source counts for both. An earlier observation cannot support a later call. A claim without matching evidence becomes a generic failure, which the gateway can still explain using a site refusal or sign-in request it saw during the call. After setup, only the broker supplies the sites to offer for approval.
 
 ## Consequences
 
