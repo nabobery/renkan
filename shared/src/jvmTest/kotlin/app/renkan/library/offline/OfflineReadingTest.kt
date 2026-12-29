@@ -28,6 +28,8 @@ import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.long
+import app.renkan.library.storage.withRawConnection
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -256,7 +258,8 @@ class OfflineReadingTest {
         assertTrue(!rows.readsSources)
         assertNull(library.openReader(missing))
         val damaged = file(kept, 1)
-        damaged.writeBytes(damaged.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
+        val original = damaged.readBytes()
+        damaged.writeBytes(original.copyOf().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
         val handle = assertNotNull(library.openReader(kept))
         val reader = assertNotNull(handle.reader.value)
         reader.setViewport(400, 600)
@@ -265,6 +268,68 @@ class OfflineReadingTest {
         val problem = assertNotNull(reader.failed().problem)
         assertContains(problem.message, "damaged")
         assertTrue("Download it again" !in problem.message)
+        assertContains(problem.actions, ReaderAction.Retry)
+        damaged.writeBytes(original)
+        reader.retry()
+        assertShows(2, reader.drawn())
+    }
+
+    @Test
+    fun openingADesktopDownloadLeavesProgressAndHistoryUntouched() = offlineTest(multipleReaders = true, readsSources = false) {
+        val chapter = chapters().second.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        state { it.editions.single().chapters.first().download == ChapterDownload.Complete }
+        val handle = assertNotNull(library.openReader(chapter))
+        val reader = assertNotNull(handle.reader.value)
+        reader.setViewport(400, 600)
+        assertShows(1, reader.drawn())
+        library.close()
+        withRawConnection(root.resolve("library.db").toString()) {
+            assertEquals(0, it.long("SELECT count(*) FROM reading_progress"))
+            assertEquals(0, it.long("SELECT count(*) FROM reading_history"))
+        }
+    }
+
+    private suspend fun ChapterReader.assertDesktopDownloadUnavailable(previous: ReaderView? = null) {
+        val result = withTimeout(20_000) { view.first { it !== previous && it !is ReaderView.Opening } }
+        assertEquals(
+            ReaderView.Failed("This download can't be read on this device. Sources aren't available here.", setOf(ReaderAction.Retry)),
+            assertIs<ReaderView.Failed>(result),
+        )
+    }
+
+    @Test
+    fun desktopRefusesAListedDownloadThatLostAPageAtStartupEvenOnRetry() {
+        lateinit var lost: Path
+        offlineRuns(
+            {
+                val chapter = chapters().second.first()
+                assertEquals(ChapterDownloadResult.Complete, download(chapter))
+                lost = file(chapter, 1)
+            },
+            {
+                Files.delete(lost)
+                library.showStored(null)
+                val chapter = state { it.editions.isNotEmpty() }.editions.single().chapters.first()
+                assertEquals(ChapterDownload.Complete, chapter.download)
+                val reader = open(chapter.id)
+                reader.assertDesktopDownloadUnavailable()
+                assertEquals(listOf(0, 2), kept(chapter.id))
+                val failure = reader.view.value
+                reader.retry()
+                reader.assertDesktopDownloadUnavailable(previous = failure)
+            },
+            readsSources = false,
+        )
+    }
+
+    @Test
+    fun desktopOffersOnlyRetryIfAListedDownloadDisappearsBeforeOpening() = offlineTest(readsSources = false) {
+        val chapter = chapters().second.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        state { it.editions.single().chapters.first().download == ChapterDownload.Complete }
+        store().release(assertNotNull(copy(chapter)).id)
+        open(chapter).assertDesktopDownloadUnavailable()
     }
 
     @Test
