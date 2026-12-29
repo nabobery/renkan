@@ -32,6 +32,7 @@ mountpoint=$work/mount
 real_data="$HOME/Library/Application Support/Renkan"
 pid=
 mounted=
+real_listed=
 real_checked=
 
 fail() {
@@ -50,6 +51,11 @@ compare_real() {
         diff "$work/real-before.txt" "$work/real-after.txt" | head -n 40 >&2 || true
         return 1
     fi
+    if [ "$(cat "$work/real-before.txt")" = absent ]; then
+        echo "The real library folder at $real_data was absent before the run and still is"
+    else
+        echo "The real library folder at $real_data lists the same entries, modes, sizes, modification times and contents as before the run"
+    fi
 }
 
 cleanup() {
@@ -59,11 +65,11 @@ cleanup() {
         kill -9 "$pid" 2>/dev/null || true
     fi
     if [ -n "$mounted" ]; then hdiutil detach -quiet "$mountpoint" || hdiutil detach -force -quiet "$mountpoint" || true; fi
-    if [ -z "$real_checked" ] && [ -f "$work/real-before.txt" ]; then
+    if [ -n "$real_listed" ] && [ -z "$real_checked" ]; then
         local real=0
         compare_real || real=$?
         case "$real" in
-            0) echo "The real library folder at $real_data lists the same entries, modes, sizes, times and contents as before the run" >&2 ;;
+            0) ;;
             1) echo "FAILED, separately from the failure above: the real library folder changed" >&2 ;;
             *) echo "FAILED, separately from the failure above: could not check the real library folder" >&2 ;;
         esac
@@ -86,6 +92,7 @@ mkdir -p "$work/tmp" "$home" "$apps" "$mountpoint"
 exec > >(tee "$work/run.log") 2>&1
 # Everything under the real library folder, which nothing here may change, or that it is absent.
 python3 "$helper" manifest "$real_data" >"$work/real-before.txt" || fail "Could not list the real library folder at $real_data"
+real_listed=1
 
 # Packages the DMG for version $1, with any further Gradle arguments, and copies it to $work/$2.dmg.
 package() {
@@ -98,17 +105,23 @@ package() {
     cp "${dmgs[0]}" "$work/$name.dmg"
 }
 
+# Fails unless the library at $work/library-v23.db is the frozen version 23 library, before any app opens it.
+check_seed() {
+    [ -f "$work/library-v23.db" ] || fail "No version 23 library was written"
+    check snapshot "$work/library-v23.db" "$work/seed.json" || fail "Could not read $work/library-v23.db"
+    check seed "$work/seed.json" || fail "$work/library-v23.db is not the frozen version 23 library"
+}
+
 step "Packaging $first_version and $upgrade_version from the same commit"
 if [ -n "${RENKAN_UPGRADE_FIXTURE:-}" ]; then
     cp "$RENKAN_UPGRADE_FIXTURE" "$work/library-v23.db"
+    check_seed
     package "$first_version" first
 else
     package "$first_version" first "-Prenkan.upgradeFixture=$work/library-v23.db" :shared:writeLibraryUpgradeFixture
+    check_seed
 fi
 package "$upgrade_version" upgrade
-[ -f "$work/library-v23.db" ] || fail "No version 23 library was written"
-check snapshot "$work/library-v23.db" "$work/seed.json"
-check seed "$work/seed.json" || fail "$work/library-v23.db is not the frozen version 23 library"
 
 # Fails unless the app at $1 is version $2, built for this Mac, ad-hoc signed, sound, and carries its own Java runtime.
 check_app() {
@@ -339,5 +352,5 @@ echo "Revision: $revision"
 echo "OS: $os"
 echo "$first_sha  Renkan-$first_version.dmg"
 echo "$upgrade_sha  Renkan-$upgrade_version.dmg"
-echo "Installed $first_version, opened a new library and then the version 23 library, replaced the app with $upgrade_version and opened the library again, which it left unchanged. The real library folder at $real_data lists the same entries, modes, sizes, modification times and contents as before the run, or is still absent."
+echo "Installed $first_version, opened a new library and then the version 23 library, replaced the app with $upgrade_version and opened the library again, which it left unchanged."
 echo "Log, snapshots and any window captures: $work"

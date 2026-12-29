@@ -25,15 +25,8 @@ class NotConsistent(Exception):
     pass
 
 
-# struct flock: l_start, l_len, l_pid, l_type, l_whence on macOS; l_type, l_whence, l_start, l_len, l_pid on Linux.
-if sys.platform == "darwin":
-    _FLOCK = "qqihh"
-    _pack = lambda kind: struct.pack(_FLOCK, 0, 0, 0, kind, os.SEEK_SET)
-    _unpack = lambda raw: (lambda start, length, pid, kind, whence: (kind, pid))(*struct.unpack(_FLOCK, raw))
-else:
-    _FLOCK = "hh4xqqi4x"
-    _pack = lambda kind: struct.pack(_FLOCK, kind, os.SEEK_SET, 0, 0, 0)
-    _unpack = lambda raw: (lambda kind, whence, start, length, pid: (kind, pid))(*struct.unpack(_FLOCK, raw))
+# struct flock on macOS: l_start, l_len, l_pid, l_type, l_whence.
+_FLOCK = "qqihh"
 
 
 def holder(lock):
@@ -42,7 +35,8 @@ def holder(lock):
     Java's FileChannel.tryLock takes a POSIX record lock with fcntl, so F_GETLK reports it and its owner without
     taking a lock that could beat the app's own single tryLock. F_GETLK ignores this process's own locks."""
     with open(lock, "rb") as file:
-        kind, pid = _unpack(fcntl.fcntl(file.fileno(), fcntl.F_GETLK, _pack(fcntl.F_WRLCK)))
+        answer = fcntl.fcntl(file.fileno(), fcntl.F_GETLK, struct.pack(_FLOCK, 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET))
+    _, _, pid, kind, _ = struct.unpack(_FLOCK, answer)
     return None if kind == fcntl.F_UNLCK else pid
 
 

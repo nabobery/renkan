@@ -28,10 +28,18 @@ SCHEMA_SOURCE = Path(__file__).resolve().parents[2] / "shared/src/commonMain/kot
 # The schema version of LibraryMigrationTest's frozen library, which :shared:writeLibraryUpgradeFixture writes.
 SEED_VERSION = 23
 
-# Tables that frozen library fills, so that an upgrade of an empty or unrelated file cannot pass as an upgrade of it.
+# Every table that frozen library fills, so that an upgrade of an empty or unrelated file cannot pass as an upgrade of it.
 SEED_FILLED = (
-    "series", "edition", "chapter", "page", "reading_progress", "chapter_completion", "category", "edition_category",
-    "local_file_binding", "source_instance", "imported_edition", "offline_copy", "offline_page", "download_request",
+    "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter",
+    "chapter_bookmark", "chapter_completion", "device_setting", "disconnected_remote_edition",
+    "disconnected_saved_search", "download_request", "download_rule", "edition", "edition_category",
+    "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
+    "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition",
+    "imported_edition_category", "imported_saved_search", "imported_source", "local_file_binding",
+    "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress",
+    "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin", "saved_search",
+    "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin",
+    "source_repository",
 )
 
 # Tables the app settles against the files it finds whenever its window shows, with the columns it may change on a row
