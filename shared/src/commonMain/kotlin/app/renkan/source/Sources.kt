@@ -236,6 +236,16 @@ sealed interface SourceStanding {
     data class OtherExtension(val origin: SourceOrigin, val address: String, val before: String) : SourceStanding
 }
 
+internal val SourceStanding.status: SourceStatus?
+    get() = when (this) {
+        SourceStanding.Ready -> null
+        SourceStanding.RuntimeUnsupported -> SourceStatus.Unsupported
+        is SourceStanding.KeyStoreUnavailable -> problem.sourceProblem.status
+        is SourceStanding.OtherExtension -> SourceStatus.Denied
+        SourceStanding.Off, SourceStanding.KeyMissing, SourceStanding.ExtensionMissing, SourceStanding.OffWithoutExtension,
+        SourceStanding.ExtensionDamaged, SourceStanding.ExtensionUnreadable, SourceStanding.ExtensionsUnavailable -> SourceStatus.Unavailable
+    }
+
 /**
  * Whether what the person already sees of the source may go on. A damaged or unreadable file only
  * keeps its extension from starting, not from finishing what it was started for.

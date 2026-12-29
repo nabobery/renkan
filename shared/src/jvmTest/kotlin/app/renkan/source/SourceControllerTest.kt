@@ -71,6 +71,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -293,6 +295,101 @@ class SourceControllerTest {
         assertEquals("the-key", secrets.key(first.id))
         val second = setUp(1)
         assertEquals(listOf(first.id, second.id), until { it.sources.size == 2 }.sources.map { it.id })
+    }
+
+    @Test
+    fun unsupportedStartupIsDistinctFromAnUnsupportedOperation() = sourcesTest {
+        val source = setUp()
+        browsing { it.offers != null }
+        server.titles = { _, _ -> throw SourceFailure(SourceProblem.Unsupported, "private") }
+        sources.list(SourceQuery.Latest)
+        withTimeout(3_000) {
+            assertEquals(SourceProblem.Unsupported, browsing { !it.loading }.problem)
+            assertEquals(SourceStanding.Ready, sources.state.value.sources.single().standing)
+            runner.started.single().crashed = true
+            runner.starting = { throw SourceFailure(SourceProblem.Unsupported, "private startup") }
+            sources.browse(source.id)
+            val failed = browsing { !it.loading && it.offersProblem != null }
+            assertEquals(SourceProblem.HostUnsupported, failed.problem)
+            assertEquals(SourceProblem.HostUnsupported, failed.offersProblem)
+            assertFalse("private" in failed.toString())
+        }
+    }
+
+    @Test
+    fun aSearchDeadlineIsRetriedOnlyOnRequest() = sourcesTest {
+        setUp()
+        val original = server.titles
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            entered.complete(Unit)
+            release.await()
+            throw SourceFailure(SourceProblem.TimedOut, "private")
+        }
+        sources.search("seed")
+        withTimeout(3_000) {
+            entered.await()
+            server.titles = original
+            release.complete(Unit)
+            val result = found { it.sources.singleOrNull()?.status == PageStatus.TimedOut }.sources.single()
+            sources.resumeSearch()
+            assertEquals(PageStatus.TimedOut, sources.found.value.sources.single().status)
+            sources.retrySearch(result.source)
+            assertEquals(1, found { it.sources.single().status == PageStatus.More }.sources.single().pages)
+        }
+    }
+
+    @Test
+    fun cancelledCallsSettleQuietlyAndDoNotReplaceTheList() = sourcesTest {
+        setUp()
+        val first = browsing { it.offers != null }
+        val entered = CompletableDeferred<Unit>()
+        val cancel = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            entered.complete(Unit)
+            cancel.await()
+            throw CancellationException("private")
+        }
+        sources.more()
+        withTimeout(3_000) {
+            entered.await()
+            cancel.complete(Unit)
+            val stopped = browsing { !it.loading }
+            assertEquals(SourceProblem.Cancelled, stopped.problem)
+            assertEquals(first.titles, stopped.titles)
+            server.abilities = { throw CancellationException() }
+            sources.loadFilters()
+            assertEquals(first.offers, browsing { it.offersProblem == SourceProblem.Cancelled }.offers)
+            server.chapters = { throw CancellationException() }
+            sources.open(first.titles.single())
+            assertEquals(SourceProblem.Cancelled, browsing { it.opened?.loading == false }.opened?.problem)
+            assertNull(sources.state.value.notice)
+        }
+    }
+
+    @Test
+    fun aDeadlineInTheSourceSettlesTheCurrentListAndCanBeRetried() = sourcesTest {
+        setUp()
+        val original = server.titles
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            entered.complete(Unit)
+            release.await()
+            withTimeout(1L) { awaitCancellation() }
+        }
+        sources.more()
+        withTimeout(3_000) {
+            entered.await()
+            server.titles = original
+            release.complete(Unit)
+            val timedOut = browsing { !it.loading }
+            assertEquals(SourceProblem.TimedOut, timedOut.problem)
+            assertEquals(1, timedOut.titles.size)
+            sources.retry()
+            assertNull(browsing { it.titles.size == 2 }.problem)
+        }
     }
 
     @Test
@@ -862,6 +959,19 @@ class SourceControllerTest {
             }
         }
         assertEquals(3, library.state.value.editions.single().chapters.size)
+    }
+
+    @Test
+    fun aCheckWhoseSourceCallIsCancelledSaysItWasNotChecked() = sourcesTest {
+        setUp()
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.chapters != null }
+        sources.add()
+        val edition = library { it.editions.isNotEmpty() }.editions.single().id
+        server.chapters = { throw CancellationException("The source's own call was cancelled.") }
+        sources.refresh(edition)
+        val checked = withTimeout(5_000) { library.state.first { "wasn't checked" in it.notice.orEmpty() } }
+        assertEquals("“Title 1” wasn't checked. ${SourceProblem.Cancelled.explanation()}", checked.notice)
     }
 
     @Test

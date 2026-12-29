@@ -268,6 +268,16 @@ class SourceReadingTest {
     }
 
     @Test
+    fun aSourceThatCannotStartOnThisDeviceSaysSoInTheReader() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        server.pages = { throw SourceFailure(SourceProblem.Unsupported, "untrusted detail", notStarted = true) }
+        val reader = app.open(one.id)
+        val failed = withTimeout(20_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
+        assertEquals(SourceProblem.HostUnsupported.explanation(), failed.message)
+    }
+
+    @Test
     fun goingBackEndsARequestTheServerNeverAnswers() = sourceTest {
         val app = app()
         val (one, two) = app.addedChapters(app.addSource(secrets))

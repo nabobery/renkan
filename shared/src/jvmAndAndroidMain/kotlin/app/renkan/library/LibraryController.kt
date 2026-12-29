@@ -98,6 +98,7 @@ import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
 import app.renkan.source.SourceFailure
 import app.renkan.source.explanation
+import app.renkan.source.sourceProblem
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -2022,7 +2023,7 @@ class LibraryController internal constructor(
         is CategoryNameTakenException -> "A category named “${failure.name}” already exists."
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
         // Before files, since a source that did not answer fails as an IOException too.
-        is SourceFailure -> failure.problem.explanation()
+        is SourceFailure -> failure.sourceProblem().explanation()
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
     }
