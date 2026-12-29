@@ -51,7 +51,7 @@ class CapacityObservationTest {
     }
 
     @Test
-    fun concurrentDesktopRunnerRefusesAndLockCanBeReacquired() {
+    fun concurrentDesktopRunnerRefusesAndLockCanBeReacquired() = withLockOfItsOwn {
         DesktopRunLock.acquire().use {
             val failure = assertFailsWith<IllegalStateException> { DesktopRunLock.acquire() }
             assertTrue(failure.message.orEmpty().contains("Another desktop capacity runner"))
@@ -60,12 +60,29 @@ class CapacityObservationTest {
     }
 
     @Test
-    fun aRefusedRunnerInTheSameProcessLeavesTheLockHeldForOtherProcesses() {
+    fun aRefusedRunnerInTheSameProcessLeavesTheLockHeldForOtherProcesses() = withLockOfItsOwn {
         DesktopRunLock.acquire().use {
             assertFailsWith<IllegalStateException> { DesktopRunLock.acquire() }
             assertEquals("BLOCKED", lockFromAnotherProcess())
         }
         assertEquals("ACQUIRED", lockFromAnotherProcess())
+    }
+
+    /**
+     * Runs [block] with [DesktopRunLock] in a directory of its own. Its file is otherwise in the user's temporary
+     * directory, where the test runs of every other checkout on the machine take it too.
+     */
+    private fun withLockOfItsOwn(block: () -> Unit) {
+        val dir = Files.createTempDirectory("capacity-lock")
+        val original = System.getProperty("java.io.tmpdir")
+        try {
+            System.setProperty("java.io.tmpdir", dir.toString())
+            assertEquals(dir.resolve("renkan-capacity.lock"), DesktopRunLock.path)
+            block()
+        } finally {
+            System.setProperty("java.io.tmpdir", original)
+            dir.toFile().deleteRecursively()
+        }
     }
 
     private fun lockFromAnotherProcess(): String {
