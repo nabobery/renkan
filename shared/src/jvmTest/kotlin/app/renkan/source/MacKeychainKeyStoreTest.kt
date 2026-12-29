@@ -2,7 +2,9 @@ package app.renkan.source
 
 import app.renkan.library.storage.SourceInstanceId
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -300,11 +302,17 @@ class MacKeychainKeyStoreTest {
     }
 
     @Test
-    fun keyStaysInTheLoginKeychainWhicheverKeychainIsTheDefault() = runBlocking {
+    fun keyStaysInTheLoginKeychainWhicheverKeychainIsTheDefault() {
+        keyStaysInTheLoginKeychain(IDENTITY)
+        // As the tests run on Windows, whose files have no `fileKey`.
+        keyStaysInTheLoginKeychain { IDENTITY(WithoutFileKey(it)) }
+    }
+
+    private fun keyStaysInTheLoginKeychain(identify: FileIdentity) = runBlocking {
         val (home, paths) = home()
         val security = FakeSecurity(paths)
         val (login, other) = paths.map(security.keychains::getValue)
-        fun secrets() = DesktopSourceSecrets(home.resolve("source-secrets"), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security)))
+        fun secrets() = DesktopSourceSecrets(home.resolve("source-secrets"), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home, identify) }, security)))
         val one = SourceInstanceId(Uuid.random().toString())
         val two = SourceInstanceId(Uuid.random().toString())
         secrets().write(one, "first")
@@ -329,7 +337,7 @@ class MacKeychainKeyStoreTest {
     fun loginKeychainThatCannotBeConfirmedIsUnavailable() {
         val (home, paths) = home()
         val security = FakeSecurity(paths)
-        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security))
+        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home, IDENTITY) }, security))
         // Another keychain answering for the login keychain's path is not it.
         security.pathOf = { paths[1] }
         assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
@@ -338,11 +346,11 @@ class MacKeychainKeyStoreTest {
 
         // A login keychain file that Security.framework doesn't know as a keychain.
         val unknown = FakeSecurity(paths.drop(1)).apply { default = keychains.values.single() }
-        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, unknown)).load())
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home, IDENTITY) }, unknown)).load())
 
         // No login keychain at all.
         Files.delete(Path.of(paths[0]))
-        assertNull(loginKeychain(home))
+        assertNull(loginKeychain(home, IDENTITY))
         assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
         assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         assertEquals(0, security.adds + unknown.adds)
@@ -356,8 +364,8 @@ class MacKeychainKeyStoreTest {
         val login = Path.of(paths[0])
         Files.delete(login)
         Files.createSymbolicLink(login, Path.of(paths[1]))
-        assertNull(loginKeychain(home))
-        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security)).load())
+        assertNull(loginKeychain(home, IDENTITY))
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home, IDENTITY) }, security)).load())
         assertEquals(0, security.open)
     }
 
@@ -370,15 +378,39 @@ class MacKeychainKeyStoreTest {
             Files.delete(login)
             Files.createSymbolicLink(login, Path.of(paths[1]))
         }
-        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) }, security))
+        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home, IDENTITY) }, security))
         assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
         assertEquals(0, security.adds)
         assertEquals(0, security.open)
+    }
+
+    @Test
+    fun loginKeychainWhoseFileCannotBeToldApartIsUnavailable() {
+        // As on Windows, whose files have no `fileKey`.
+        val (home, paths) = home()
+        val security = FakeSecurity(paths)
+        assertNull(loginKeychain(home) { null })
+        val store = MacKeychainKeyStore("install", SecurityKeychain({ loginKeychain(home) { null } }, security))
+        assertEquals(WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable), store.load())
+        assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
+        assertEquals(0, security.adds)
+        assertEquals(0, security.open)
+
+        // The store's own choice tells files apart by `fileKey`, which macOS always has.
+        val fileKey = Files.readAttributes(Path.of(paths[0]), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+        assertEquals(fileKey != null, loginKeychain(home) != null)
+    }
+
+    private class WithoutFileKey(attributes: BasicFileAttributes) : BasicFileAttributes by attributes {
+        override fun fileKey(): Any? = null
     }
 
     private companion object {
         const val SUCCESS = 0
         const val ITEM_NOT_FOUND = -25300
         const val DUPLICATE_ITEM = -25299
+
+        /** Windows has no `fileKey`, so these tests, which run there too, fall back to what every platform gives. */
+        val IDENTITY: FileIdentity = { it.fileKey() ?: it.creationTime() }
     }
 }

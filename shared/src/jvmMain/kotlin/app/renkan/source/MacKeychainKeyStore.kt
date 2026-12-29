@@ -305,17 +305,18 @@ internal object NativeSecurity : SecurityCalls {
 
 /**
  * A keychain file named [path], whose folder is resolved and whose own name is no link, and the file it was when
- * found. The path is used only while it still names that file.
+ * found. The path is used only while it still names that file, as [identify] tells files apart. macOS gives every file
+ * a `fileKey`, its device and inode. A file [identify] gives no identity for can't be told apart and is never used.
  */
-internal class KeychainFile private constructor(val path: String, private val identity: Any) {
+internal class KeychainFile private constructor(val path: String, private val identity: Any, private val identify: FileIdentity) {
     /** Whether [path] still names the same regular file, read without following a link. */
-    fun isUnchanged(): Boolean = identityOf(Path.of(path)) == identity
+    fun isUnchanged(): Boolean = identityOf(Path.of(path), identify) == identity
 
     internal companion object {
         /** The regular file [name] in [folder], or null when there is none, it is a link, or it can't be told apart. */
-        fun at(folder: Path, name: String): KeychainFile? = try {
+        fun at(folder: Path, name: String, identify: FileIdentity = BasicFileAttributes::fileKey): KeychainFile? = try {
             val file = folder.toRealPath().resolve(name)
-            identityOf(file)?.let { KeychainFile(file.toString(), it) }
+            identityOf(file, identify)?.let { KeychainFile(file.toString(), it, identify) }
         } catch (_: IOException) {
             null
         } catch (_: InvalidPathException) {
@@ -323,16 +324,19 @@ internal class KeychainFile private constructor(val path: String, private val id
         }
 
         /** A file that is not there yet, for tests of a keychain path that has none. */
-        fun absent(path: Path): KeychainFile = KeychainFile(path.toString(), Any())
+        fun absent(path: Path): KeychainFile = KeychainFile(path.toString(), Any(), BasicFileAttributes::fileKey)
 
-        private fun identityOf(file: Path): Any? = try {
-            Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).takeIf { it.isRegularFile }?.fileKey()
+        private fun identityOf(file: Path, identify: FileIdentity): Any? = try {
+            Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).takeIf { it.isRegularFile }?.let(identify)
         } catch (_: IOException) {
             null
         }
     }
 }
 
+/** What tells one file from another, or null when nothing does. */
+internal typealias FileIdentity = (BasicFileAttributes) -> Any?
+
 /** The login keychain in [home]. It is the only keychain the store uses, whichever keychain is the default. */
-internal fun loginKeychain(home: Path = Path.of(System.getProperty("user.home"))): KeychainFile? =
-    KeychainFile.at(home.resolve("Library/Keychains"), "login.keychain-db")
+internal fun loginKeychain(home: Path = Path.of(System.getProperty("user.home")), identify: FileIdentity = BasicFileAttributes::fileKey): KeychainFile? =
+    KeychainFile.at(home.resolve("Library/Keychains"), "login.keychain-db", identify)
