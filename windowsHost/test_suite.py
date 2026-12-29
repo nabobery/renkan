@@ -1,0 +1,61 @@
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+
+import suite
+
+
+class EvidenceTest(unittest.TestCase):
+    def setUp(self):
+        suite.results.clear()
+        self.addCleanup(suite.results.clear)
+
+    def test_registry_rows_keep_all_three_observations(self):
+        control = dict.fromkeys(("registry default", "registry profile", "HKLM version", "HKLM code page"), "open")
+        ordinary = {**control, "registry default": "win5"}
+        limited = {**ordinary, "HKLM code page": "win5"}
+        suite.compare(control, ordinary, limited)
+        observations = {name: (status, detail) for name, status, detail in suite.results if name in control}
+        self.assertEqual(observations, {
+            "registry default": ("PASS", "open -> win5 -> win5"),
+            "registry profile": ("PASS", "open -> open -> open"),
+            "HKLM version": ("PASS", "open -> open -> open"),
+            "HKLM code page": ("FAIL", "open -> open -> win5"),
+        })
+
+    def test_scratch_reports_first_poll_and_final_file_separately(self):
+        log = ("write limit exceeded at 1200000 bytes\nwrite limit exceeded at 1600000 bytes\n"
+               "reap 0.1 ms active=0 exit=77\nscratch file bytes=2097152\n")
+        with patch.object(suite, "launch", return_value=(1, log)), patch.object(suite, "clean", return_value=True):
+            suite.scratch_test()
+        name, status, detail = suite.results[0]
+        self.assertEqual((name, status), ("scratch cutoff", "PASS"))
+        self.assertIn("1200000", detail)
+        self.assertIn("151424 over", detail)
+        self.assertIn("2097152", detail)
+        self.assertIn("1048576 over", detail)
+
+    def test_missing_cutoff_cannot_pass_on_exit_code_alone(self):
+        with patch.object(suite, "launch", return_value=(1, "reap 1 ms active=0 exit=77\n")):
+            suite.scratch_test()
+        self.assertEqual(suite.results[0][1], "FAIL")
+
+    def test_dump_in_removed_session_is_visible(self):
+        log = ("crash=armed\nHotSpot fatal exception 0xE0524B4E in checks.dll\n"
+               "reap 1 ms active=0 exit=1\nsession dump found\n")
+        with patch.object(suite, "launch", return_value=(0, log)), patch.object(suite, "clean", return_value=True), \
+                patch.object(suite, "dump_roots", return_value=(set(), "global absent")), \
+                patch.object(suite, "lifecycle"):
+            suite.crash_and_lifecycle()
+        self.assertEqual(suite.results[0][1], "PASS")
+        self.assertEqual(suite.results[-1][1], "FAIL")
+        self.assertIn("1 session", suite.results[-1][2])
+
+    def test_local_dump_key_can_exist_without_custom_folder(self):
+        registry = Mock()
+        registry.OpenKey.side_effect = [MagicMock(), MagicMock()]
+        registry.QueryValueEx.side_effect = FileNotFoundError
+        with patch.object(suite, "winreg", registry, create=True), \
+                patch.dict(suite.os.environ, LOCALAPPDATA="user", ProgramData="system"):
+            _, settings = suite.dump_roots()
+        self.assertIn("global present", settings)
+        self.assertIn("bootstrap.exe present", settings)

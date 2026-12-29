@@ -151,10 +151,13 @@ void children(HANDLE directory, Visit visit) {
     check(GetLastError() == ERROR_NO_MORE_FILES, "enumerate session");
 }
 
-inline void removeEntry(HANDLE entry, const wstring&) {
+inline void removeEntry(HANDLE entry, const wstring& name) {
     DWORD flags = attributes(entry);
     if ((flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
         children(entry, removeEntry);
+    } else if (!(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+               _wcsicmp(fs::path(name).extension().c_str(), L".dmp") == 0) {
+        std::cout << "session dump found\n";
     }
     require(((attributes(entry) ^ flags) & FILE_ATTRIBUTE_REPARSE_POINT) == 0, "session entry changed");
     FILE_DISPOSITION_INFO remove{TRUE};

@@ -28,7 +28,7 @@ Assign the job at process creation with `PROC_THREAD_ATTRIBUTE_JOB_LIST`. Set `P
 - Remove the session contents, delete the profile and verify that its registry mapping and package directory are gone before removing the session directory. Repeat cleanup at startup for directories left by a crash. Never reuse a session.
 - Refuse a redirected root. Enumerate each held directory with `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`. Open each exact child name with `NtOpenFile` relative to that handle, without delete sharing or following reparse points. Check the reparse attribute again before deletion through the same child handle. Remove a junction itself and leave its target alone. Stop on any cleanup failure.
 
-## Observations
+## Physical machine observations
 
 On Windows build 26300 with Temurin 21, both the ordinary AppContainer and LPAC with registry access read the runtime, wrote a private marker in a directory named `読` and returned one frame. With the same probe unconfined, the parent fixtures were readable. Under confinement, reads of the database, staged page, picked archive, sibling file, backup, secret, temporary file and diagnostic file failed with access denied. So did a runtime write, a preferences write, opening an unrelated pipe and event, and an outbound TCP connection. The inherited event was unavailable. Child creation failed. The DNS name resolved only in the control.
 
@@ -55,6 +55,24 @@ The confined probe could not create a junction. The unconfined trusted probe pla
 
 The LPAC probe sent an armed marker and raised a noncontinuable native exception. HotSpot recorded exception `0xE0524B4E` in `checks.dll` in the process-specific fatal log. The child exited with code 1 and the job emptied. Cleanup removed the log. After the crash and again after the lifecycle checks, the suite found no new or changed dump or report archive in readable parts of the local CrashDumps directory, user and system WER trees, configured local dump locations or the prototype build directory. The checks compare file metadata and skip reparse points. Some existing WER directories were inaccessible. A separate fail-fast experiment reached the termination deadline, so it provides no evidence about dump collection after an unhandled Windows fault.
 
+## Hosted CI evidence
+
+Hosted CI is unverified until the first [Windows host probe](../../.github/workflows/windows-host.yml) run. The Windows 11 observations above apply only to the physical machine.
+
+The workflow builds the trusted probe on `windows-latest` with Temurin 21. It runs `launcher.exe normal` first to create a profile, verify the suspended LPAC child in its job, start the JVM and confirm that the job empties. The launcher records whether it already belongs to a job. [Windows job nesting](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs) can conflict with the clipboard limits. A failed launch stops the workflow before fixtures and leaves the suite unverified. The error identifies the failed operation. An enclosing job alone does not establish the cause.
+
+The hosted CI job summary and `windows-host-results` artifact contain the same table. Match the commit and runner image to the run before comparing results. Only the report is uploaded.
+
+| Hosted CI check | What to look for |
+| --- | --- |
+| Registry reads | Compare the two user canaries and the two system values above after JVM startup. A successful read does not identify a key the loader needs. |
+| Clipboard and shared files | The disposable runner opts into the clipboard fixture. Check that the control could read it. The ordinary AppContainer must read the shared canary and LPAC must be denied. |
+| Scratch cutoff | Compare the first job write count above 1 MiB with the final length of the scratch file after termination. The probe attempts 2 MiB. Neither observation establishes a worst case. |
+| Crash and dumps | Check for the global and `bootstrap.exe` LocalDumps keys, session `.dmp` files seen during cleanup and changes in readable dump locations. The recovery test uses a separate synthetic `.DMP` marker. The workflow leaves WER settings unchanged. A clean scan covers only this crash and the locations observed. |
+| Cleanup | Check the exact-name and junction tests, the parent marker and the final profile count. The walk uses the held directory handles. |
+
+[GitHub's hosted Windows runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) run as administrators. Non-admin use, Defender behaviour and clean installation remain unverified.
+
 ## Consequences
 
 The prototype does not establish a boundary for running extensions. The scope of registry reads, a successful clipboard control and a hard bound on writable storage remain open. [Windows local dumps](https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps) can be collected independently of reporting. [NOHEAP](https://learn.microsoft.com/en-us/windows/win32/api/werapi/nf-werapi-wersetflags) excludes heap information from reports. No per-process guarantee against local dumps was established. Do not change machine policy to run the helper.
@@ -67,4 +85,4 @@ Run `windowsHost\run.cmd` as an ordinary user. It compares the same probe unconf
 
 The suite uses a TCP handshake to `1.1.1.1:443`, a lookup of `example.org`, a local listener, a transient Java preferences value and the registry fixtures above. It removes the fixtures on exit and removes preferences keys it created if they remain empty. An unavailable internet or DNS control leaves its check unverified.
 
-Only on a disposable runner, set `RENKAN_CLIPBOARD_FIXTURE=1` to replace the clipboard with private test text and empty it afterwards. If another program holds the clipboard, the check is reported as unverified. Otherwise the suite leaves the clipboard untouched and reports that check as unverified. Unverified checks are listed separately and do not affect the exit code. Hosted and clean-install results remain unverified.
+Only on a disposable runner, set `RENKAN_CLIPBOARD_FIXTURE=1` to replace the clipboard with private test text and empty it afterwards. If another program holds the clipboard, the check is reported as unverified. Without the opt-in the suite leaves the clipboard untouched and reports that check as unverified. Unverified checks are listed separately and do not affect the exit code.

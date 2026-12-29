@@ -1,9 +1,9 @@
 import ctypes as c
 from ctypes import wintypes as w
 from contextlib import ExitStack, contextmanager
-import msvcrt
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import stat
@@ -14,14 +14,18 @@ import sys
 import tempfile
 import time
 import uuid
-import winreg
+
+if sys.platform == "win32":
+    import msvcrt
+    import winreg
+
+    K = c.WinDLL("kernel32", use_last_error=True)
+    K.CreateEventW.restype = K.CreateNamedPipeW.restype = K.OpenProcess.restype = w.HANDLE
+    K.CloseHandle.argtypes = [w.HANDLE]
+    K.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 
 ROOT = Path(__file__).resolve().parents[1] / "build" / "windowsHost"
 EXE = ROOT / "launcher.exe"
-K = c.WinDLL("kernel32", use_last_error=True)
-K.CreateEventW.restype = K.CreateNamedPipeW.restype = K.OpenProcess.restype = w.HANDLE
-K.CloseHandle.argtypes = [w.HANDLE]
-K.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 MAPPINGS = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"
 SOCKET_DENIED = ("SocketException:Permission denied", "SocketException:Permission denied: getsockopt",
                  "SocketException:Permission denied: socket")
@@ -323,8 +327,11 @@ def junction_test():
         assert report["junction"] == "open" and (scratch / "junction/parent").read_bytes() == b"parent"
         exact = Path("\\\\?\\" + str(scratch)) / "marker. "
         exact.write_bytes(b"exact name")
+        (scratch / "marker.DMP").write_bytes(b"synthetic")
         code, log = launch("recover")
         row("exact name cleanup", not code and not exact.exists(), log[-120:] if code else "")
+        row("session dump detection", not code and log.splitlines().count("session dump found") == 1,
+            "synthetic .DMP marker")
         row("junction cleanup", not code and "recovered" in log and clean()
             and marker.read_bytes() == b"parent", log[-120:] if code else "parent intact")
     finally:
@@ -337,14 +344,22 @@ def dump_roots():
     roots = {local / "CrashDumps", local / "Microsoft/Windows/WER",
              Path(os.environ["ProgramData"]) / "Microsoft/Windows/WER", ROOT}
     config = r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
-    for key in (config, config + r"\bootstrap.exe"):
+    status = []
+    for scope, key in (("global", config), ("bootstrap.exe", config + r"\bootstrap.exe")):
         try:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_QUERY_VALUE) as settings:
-                folder, _ = winreg.QueryValueEx(settings, "DumpFolder")
-                roots.add(Path(winreg.ExpandEnvironmentStrings(folder)))
+                try:
+                    folder, _ = winreg.QueryValueEx(settings, "DumpFolder")
+                except FileNotFoundError:
+                    status.append(scope + " present")
+                else:
+                    roots.add(Path(winreg.ExpandEnvironmentStrings(folder)))
+                    status.append(scope + " present with DumpFolder")
         except FileNotFoundError:
-            pass
-    return roots
+            status.append(scope + " absent")
+        except PermissionError:
+            status.append(scope + " inaccessible")
+    return roots, ", ".join(status)
 
 
 def dump_snapshot(roots):
@@ -370,15 +385,37 @@ def dump_snapshot(roots):
     return dumps, inaccessible
 
 
-def crash_test():
-    roots = dump_roots()
+def scratch_test():
+    code, log = launch("scratch")
+    poll = re.search(r"^write limit exceeded at (\d+) bytes$", log, re.MULTILINE)
+    file = re.search(r"^scratch file bytes=(\d+)$", log, re.MULTILINE)
+    limit = 1024 * 1024
+    if poll and file:
+        writes, size = int(poll[1]), int(file[1])
+        detail = (f"first over-limit job poll {writes} bytes ({writes - limit} over), "
+                  f"final file {size} bytes ({max(0, size - limit)} over), {timing(log)}")
+        passed = code != 0 and writes > limit and "active=0 exit=77" in log and clean()
+        row("scratch cutoff", passed, detail)
+    else:
+        row("scratch cutoff", False, log[-400:])
+
+
+def crash_and_lifecycle():
+    roots, settings = dump_roots()
     before, hidden = dump_snapshot(roots)
     code, log = launch("crash")
     crashed = (not code and "crash=armed" in log and "active=0 exit=1" in log and clean()
                and "HotSpot fatal exception 0xE0524B4E in checks.dll" in log)
-    row("native crash", crashed, timing(log) if crashed else repr(log[-250:]))
+    row("native crash", crashed, (timing(log) if crashed else repr(log[-250:])) + ", LocalDumps " + settings)
+    session_dumps = log.splitlines().count("session dump found")
     after, blocked = dump_snapshot(roots)
-    return roots, before, hidden, after - before, blocked - hidden, crashed
+    lifecycle()
+    final, inaccessible = dump_snapshot(roots)
+    changed = (after | final) - before
+    unavailable = (blocked | inaccessible) - hidden
+    row("no new readable dump", crashed and not session_dumps and not changed and not unavailable,
+        f"{session_dumps} session .dmp, {len(changed)} new or changed, "
+        f"{len(unavailable)} newly inaccessible, {len(hidden)} inaccessible initially")
 
 
 def lifecycle():
@@ -469,19 +506,13 @@ def run_suite():
         ordinary = confined("check", fixture)
         limited = confined("lpac", fixture)
         compare(before, ordinary, limited)
-    code, log = launch("scratch")
-    row("scratch cutoff", code != 0 and "write limit exceeded" in log and "active=0 exit=77" in log
-        and clean(), timing(log))
-    roots, before, hidden, changed, unavailable, crashed = crash_test()
-    lifecycle()
-    after, blocked = dump_snapshot(roots)
-    changed.update(after - before)
-    unavailable.update(blocked - hidden)
-    row("no new readable dump", crashed and not changed and not unavailable,
-        f"{len(changed)} new or changed, {len(unavailable)} newly inaccessible, {len(hidden)} inaccessible initially")
+    scratch_test()
+    crash_and_lifecycle()
 
 
 def main():
+    if sys.platform != "win32":
+        sys.exit("The Windows host suite requires Windows")
     if not __debug__:
         sys.exit("Run with assertions enabled")
     try:

@@ -92,10 +92,27 @@ void barrier(DWORD pid) {
     throw std::runtime_error("parent survived barrier");
 }
 
+Handle openScratch(HANDLE session) {
+    auto scratch = openChild(session, L"\u8aad", FILE_LIST_DIRECTORY);
+    require(!(attributes(scratch.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected scratch");
+    return scratch;
+}
+
+void reportScratchSize(const fs::path& directory) try {
+    auto session = openDirectory(directory);
+    auto scratch = openScratch(session.get());
+    auto file = openChild(scratch.get(), L"large", FILE_READ_DATA);
+    require(!(attributes(file.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected scratch file");
+    LARGE_INTEGER size;
+    check(GetFileSizeEx(file.get(), &size), "scratch file size");
+    std::cout << "scratch file bytes=" << size.QuadPart << "\n";
+} catch (const std::exception& error) {
+    std::cerr << "scratch size unavailable: " << error.what() << "\n";
+}
+
 void verifyCrash(const fs::path& directory, DWORD pid) {
     auto session = openDirectory(directory);
-    auto scratch = openChild(session.get(), L"\u8aad", FILE_LIST_DIRECTORY);
-    require(!(attributes(scratch.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected scratch");
+    auto scratch = openScratch(session.get());
     auto file = openChild(scratch.get(), L"hs_err_pid" + std::to_wstring(pid) + L".log", FILE_READ_DATA);
     require(!(attributes(file.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected crash log");
     char bytes[4096];
@@ -241,6 +258,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess, directory);
     } catch (...) {
         reap(owner, pi.hProcess);
+        if (mode == "scratch") reportScratchSize(directory);
         throw;
     }
     reap(owner, pi.hProcess);
