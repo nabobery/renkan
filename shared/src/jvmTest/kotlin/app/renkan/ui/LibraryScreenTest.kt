@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
@@ -28,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ComposeUiTest
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -39,6 +41,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -114,6 +117,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -866,6 +873,179 @@ class LibraryScreenTest {
             .requestFocus().performKeyInput { pressKey(Key.Enter) }
         onNodeWithText("Cancel").assertIsDisplayed().performClick()
         assertEquals(listOf("create Travel"), library.calls)
+    }
+
+    private val travel = LibraryCategory(CategoryId("travel"), "Fixture Travel", hidden = false)
+
+    private fun categoryNames(body: ComposeUiTest.(FakeLibrary) -> Unit) = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(reading, travel)))
+        setContent { Box(Modifier.size(360.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+        onNodeWithContentDescription("Library menu").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Categories").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        body(library)
+    }
+
+    /** Opens the name dialog from [opener] with the keyboard, then closes it by Cancel, Escape or [save]. */
+    private fun ComposeUiTest.closeNameDialogEachWay(opener: () -> SemanticsNodeInteraction, save: () -> Unit) {
+        for (close in listOf("Cancel", "Escape", "Save")) {
+            opener().requestFocus().performKeyInput { pressKey(Key.Enter) }
+            val name = onNode(hasSetTextAction()).assertIsFocused()
+            when (close) {
+                "Cancel" -> onNodeWithText("Cancel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+                "Escape" -> name.performKeyInput { pressKey(Key.Escape) }
+                else -> save()
+            }
+            onNode(hasSetTextAction()).assertDoesNotExist()
+            opener().assertIsDisplayed().assertIsFocused()
+        }
+    }
+
+    @Test
+    fun closingTheAddCategoryDialogReturnsFocusToAddCategory() = categoryNames { library ->
+        closeNameDialogEachWay({ onNodeWithText("Add category") }) {
+            onNode(hasSetTextAction()).performTextInput("Comics")
+            onNodeWithText("Add").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(listOf("create Comics"), library.calls)
+    }
+
+    @Test
+    fun closingTheRenameDialogReturnsFocusToItsRenameButton() = categoryNames { library ->
+        closeNameDialogEachWay({ onNodeWithContentDescription("Rename Fixture Travel") }) {
+            onNode(hasSetTextAction()).performTextReplacement("Trips")
+            onNodeWithText("Rename").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    /** Keeps the typed name when the listing changes between composing the dialog and pressing [button]. */
+    private fun ComposeUiTest.saveIsRejectedWhileTheListingIsStale(library: FakeLibrary, draft: String, button: String) =
+        saveIsRejectedAfter(library, draft, button) { it.copy(listingVersion = it.listingVersion + 1) }
+
+    /** Keeps the dialog and the typed name when [change] lands just before [button] is pressed. */
+    private fun ComposeUiTest.saveIsRejectedAfter(library: FakeLibrary, draft: String, button: String, change: (LibraryState) -> LibraryState) {
+        onNode(hasSetTextAction()).performTextReplacement(draft)
+        val save = onNodeWithText(button).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+        runOnIdle {
+            library.state.value = change(library.state.value)
+            save()
+        }
+        assertEquals(emptyList(), library.calls)
+        onNode(hasSetTextAction()).assert(hasText(draft))
+    }
+
+    @Test
+    fun addingWhilePrivacyIsUpdatingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithText("Add category").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedAfter(library, "Comics", "Add") { it.copy(updatingPrivacy = true) }
+        onNodeWithText("Add").performClick()
+        assertEquals(emptyList(), library.calls)
+        library.state.value = library.state.value.copy(updatingPrivacy = false)
+        onNodeWithText("Add").performClick()
+        assertEquals(listOf("create Comics"), library.calls)
+    }
+
+    @Test
+    fun renamingWhilePrivacyIsUpdatingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithContentDescription("Rename Fixture Travel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedAfter(library, "Trips", "Rename") { it.copy(updatingPrivacy = true) }
+        onNodeWithText("Rename").performClick()
+        assertEquals(emptyList(), library.calls)
+        library.state.value = library.state.value.copy(updatingPrivacy = false)
+        onNodeWithText("Rename").performClick()
+        assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    /** Shows [before] to the first read once [armed], and [after] to every later read. */
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    private class ChangingAfterFirstRead(private val before: LibraryState, private val after: LibraryState) : StateFlow<LibraryState> {
+        var armed = false
+        private var reads = 0
+        override val value: LibraryState get() = if (!armed || reads++ == 0) before else after
+        override val replayCache: List<LibraryState> get() = listOf(value)
+        override suspend fun collect(collector: FlowCollector<LibraryState>): Nothing {
+            collector.emit(value)
+            awaitCancellation()
+        }
+    }
+
+    @Test
+    fun aCategoryNameIsSavedExactlyWhenTheOneAdmissionCheckAcceptsIt() {
+        val accepted = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(reading))
+        val changes = listOf(
+            accepted to accepted.copy(listingVersion = 2),
+            accepted to accepted.copy(updatingPrivacy = true),
+            accepted.copy(listingVersion = 2) to accepted,
+            accepted.copy(updatingPrivacy = true) to accepted,
+        )
+        for ((before, after) in changes) {
+            val fake = FakeLibrary(accepted)
+            val state = ChangingAfterFirstRead(before, after)
+            val actions = DialogActions(object : LocalLibrary by fake {
+                override val state: StateFlow<LibraryState> = state
+            }, version = 1)
+            var closed = false
+            runComposeUiTest {
+                setContent { CategoryNameDialog(null, listOf(reading), actions) { closed = true } }
+                onNode(hasSetTextAction()).performTextInput("Comics")
+                val save = onNodeWithText("Add").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+                runOnIdle {
+                    state.armed = true
+                    save()
+                }
+            }
+            val admitted = before == accepted
+            assertEquals(if (admitted) listOf("create Comics") else emptyList(), fake.calls, "$before then $after")
+            assertEquals(admitted, closed, "$before then $after")
+        }
+    }
+
+    @Test
+    fun addingUnderAStaleListingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithText("Add category").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedWhileTheListingIsStale(library, "Comics", "Add")
+        onNodeWithText("Add").performClick()
+        assertEquals(listOf("create Comics"), library.calls)
+    }
+
+    @Test
+    fun renamingUnderAStaleListingKeepsTheDialogAndItsDraft() = categoryNames { library ->
+        onNodeWithContentDescription("Rename Fixture Travel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        saveIsRejectedWhileTheListingIsStale(library, "Trips", "Rename")
+        onNodeWithText("Rename").performClick()
+        assertEquals(listOf("rename travel Trips"), library.calls)
+    }
+
+    @Test
+    fun aRenameButtonPushedOutOfViewMeanwhileIsScrolledBackAndFocused() = runComposeUiTest {
+        val many = List(18) { LibraryCategory(CategoryId("c$it"), "Shelf $it", hidden = false) }
+        val library = FakeLibrary(LibraryState(loaded = true, categories = many))
+        var fontScale by mutableStateOf(1f)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
+                Box(Modifier.size(360.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) }
+            }
+        }
+        onNodeWithContentDescription("Library menu").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Categories").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasScrollToNodeAction() and hasAnyAncestor(isDialog())).performScrollToNode(hasContentDescription("Rename Shelf 16"))
+        onNodeWithContentDescription("Rename Shelf 16").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).assertIsFocused()
+        fontScale = 2f
+        onNodeWithText("Cancel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        onNodeWithContentDescription("Rename Shelf 16").assertIsDisplayed().assertIsFocused()
+    }
+
+    @Test
+    fun aCategoryRemovedWhileBeingRenamedReturnsFocusToAddCategory() = categoryNames { library ->
+        onNodeWithContentDescription("Rename Fixture Travel").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).assertIsFocused()
+        library.state.value = library.state.value.copy(categories = listOf(reading))
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        onNodeWithContentDescription("Rename Fixture Travel").assertDoesNotExist()
+        onNodeWithText("Add category").assertIsDisplayed().assertIsFocused()
+        assertEquals(emptyList(), library.calls)
     }
 
     @Test
@@ -2258,6 +2438,40 @@ class LibraryScreenTest {
             onNodeWithText("Use new pages").performClick()
         }
         assertEquals(listOf(true), answers)
+    }
+
+    @Test
+    fun escapeAnswersNoToTheQuestionWithoutLeavingTheOpenEdition() {
+        val answers = mutableListOf<Boolean>()
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Standard").performClick()
+            onNodeWithText("Ch. 43").assertIsDisplayed()
+            library.state.value = library.state.value.copy(
+                activity = LibraryActivity.Relinking,
+                question = LibraryQuestion("Use these pages?", "They don't match.", "Use new pages", "Keep current") { answers += it },
+            )
+            onNodeWithText("Keep current").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Escape) }
+            runOnIdle { assertEquals(listOf(false), answers) }
+            library.state.value = library.state.value.copy(activity = null, question = null)
+            onNodeWithText("Use these pages?").assertDoesNotExist()
+            onNodeWithText("Ch. 43").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun escapeAnswersNoToTheQuestionOverTheLibrary() {
+        val answers = mutableListOf<Boolean>()
+        val question = LibraryQuestion("Use these pages?", "They don't match.", "Use new pages", "Cancel") { answers += it }
+        val library = FakeLibrary(
+            LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Relinking, question = question),
+        )
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Use new pages").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Escape) }
+        }
+        assertEquals(listOf(false), answers)
     }
 
     @Test
