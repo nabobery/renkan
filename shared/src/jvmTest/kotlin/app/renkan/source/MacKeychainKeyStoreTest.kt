@@ -88,12 +88,8 @@ class MacKeychainKeyStoreTest {
     fun statusesMapToTheThreeAnswers() {
         val expected = mapOf(
             ITEM_NOT_FOUND to WrappingKeyLookup.Missing,
-            -25308 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Locked),
-            -25315 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Locked),
             -25316 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Locked),
             -67869 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Locked),
-            -25293 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
-            -128 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
             -25243 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
             -60005 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
             -60006 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
@@ -175,7 +171,7 @@ class MacKeychainKeyStoreTest {
         val expected = mapOf(true to KeyStoreProblem.Locked, false to KeyStoreProblem.Denied, null to KeyStoreProblem.Unavailable)
         for ((locked, problem) in expected) {
             keychain.locked = locked
-            for (status in listOf(-128, -25293)) {
+            for (status in listOf(-128, -25293, -25308, -25315)) {
                 keychain.findStatus = status
                 assertEquals(WrappingKeyLookup.Unavailable(problem), store.load(), "find $status, locked $locked")
                 keychain.addStatus = status
@@ -219,14 +215,14 @@ class MacKeychainKeyStoreTest {
 
     @Test
     fun saveThatTheKeychainRefusesThrowsAndNeverReadsAsMissing() {
-        keychain.addStatus = -25308
+        keychain.addStatus = -67869
         assertEquals(KeyStoreProblem.Locked, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         keychain.addStatus = -128
         assertEquals(KeyStoreProblem.Denied, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         // An item that is there to add over and then can't be read again is never changed.
         keychain.addStatus = DUPLICATE_ITEM
         assertEquals(KeyStoreProblem.Unavailable, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
-        keychain.findAnswers += KeychainAnswer(-25308)
+        keychain.findAnswers += KeychainAnswer(-25316)
         assertEquals(KeyStoreProblem.Locked, assertFailsWith<SourceSecretsUnavailableException> { store.save(key) }.problem)
         assertEquals(0, keychain.writes)
     }

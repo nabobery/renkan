@@ -85,19 +85,22 @@ internal class MacKeychainKeyStore(internal val account: String, private val cal
         private const val ITEM_NOT_FOUND = -25300
         private const val DUPLICATE_ITEM = -25299
 
-        /** Statuses that say the keychain is locked, or could only be read by asking the person. */
+        /** Statuses that say the keychain is locked whatever its access lists allow. */
         private val LOCKED = setOf(
-            -25308, // errSecInteractionNotAllowed
-            -25315, // errSecInteractionRequired
             -25316, // errSecDataNotAvailable
             -67869, // errSecDatabaseLocked
         )
 
         /**
-         * `errSecUserCanceled` and `errSecAuthFailed`. With interaction off, a locked keychain answers these to a lookup
-         * and to an add, as an access list that refuses this build may, so the keychain's lock state decides.
+         * With interaction off, a locked keychain answers these to a lookup and to an add, as an access list that refuses
+         * this build may, so the keychain's lock state decides.
          */
-        private val LOCKED_OR_REFUSED = setOf(-128, -25293)
+        private val LOCKED_OR_REFUSED = setOf(
+            -128, // errSecUserCanceled
+            -25293, // errSecAuthFailed
+            -25308, // errSecInteractionNotAllowed
+            -25315, // errSecInteractionRequired
+        )
 
         /** Statuses that say the person, an access list or the system refused this app. */
         private val DENIED = setOf(
