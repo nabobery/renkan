@@ -178,6 +178,26 @@ internal class SourceRelayTest : SourceNetworkFixture() {
     }
 
     @Test
+    fun oneSignInRequestSupportsBothOverlappingCalls() = running { relay ->
+        val first = guest.next
+        val abilities = async { assertFailsWith<SourceFailure> { relay.abilities() } }
+        first.reading.await()
+        val second = Pipe()
+        guest.next = second
+        val titles = async { assertFailsWith<SourceFailure> { relay.titles(SourceQuery.Popular, 1) } }
+        second.reading.await()
+
+        respond = { it.answer(401, byteArrayOf()) }
+        relay.fetch(1).closed.await()
+        FramedOutput(second.output).fail(SourceFailure(SourceProblem.SignInNeeded))
+        assertEquals(SourceProblem.SignInNeeded, titles.await().problem)
+
+        FramedOutput(first.output).fail(SourceFailure(SourceProblem.SignInNeeded))
+        assertEquals(SourceProblem.SignInNeeded, abilities.await().problem)
+        assertEquals(1, seen.size)
+    }
+
+    @Test
     fun openingWithoutAnAnswerTimesOutAndClosesTheLine() = running { relay ->
         val line = Pipe()
         val failure = assertFailsWith<SourceFailure> { relay.awaitOpen(line, 100.milliseconds) }
