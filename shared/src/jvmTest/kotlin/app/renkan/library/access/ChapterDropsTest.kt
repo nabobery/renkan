@@ -549,39 +549,49 @@ class ChapterDropsTest {
     @Test
     fun aDropWhoseActionLosesToAFolderAddIsRefused() = one({ side ->
         val gated = GatedChecks(side, scope)
-        val dropped = archive("A.cbz", "a")
-        assertTrue(gated.drops.drop(listOf(dropped)))
-        gated.checking.await()
-        // A person adds a folder while the drop is still being checked, and its dialog stays open.
         val dialog = CompletableDeferred<Unit>()
-        side.dialogs.hold = dialog
-        side.dialogs.answers.addLast(folder("Pages", "b"))
-        side.library.addFolder()
-        side.dialogs.shown.await()
-        gated.checked.complete(Unit)
-        // The folder's dialog stays open until the drop has asked for its own add, so that add finds the folder's running.
-        gated.addAsked.await()
-        dialog.complete(Unit)
-        gated.drops.state.first { !it.importing }
-        val end = side.idle()
-        assertEquals(BUSY, gated.drops.state.value.refusal)
-        assertEquals(listOf("Pages"), end.editions.map { it.seriesTitle })
-        assertFalse(side.boundTo(dropped))
+        // Released however the test ends, so no lookup or dialog stays blocked behind it.
+        try {
+            val dropped = archive("A.cbz", "a")
+            assertTrue(gated.drops.drop(listOf(dropped)))
+            gated.checking.await()
+            // A person adds a folder while the drop is still being checked, and its dialog stays open.
+            side.dialogs.hold = dialog
+            side.dialogs.answers.addLast(folder("Pages", "b"))
+            side.library.addFolder()
+            side.dialogs.shown.await()
+            gated.checked.complete(Unit)
+            // The folder's dialog stays open until the drop has asked for its own add, so that add finds the folder's running.
+            gated.addAsked.await()
+            dialog.complete(Unit)
+            gated.drops.state.first { !it.importing }
+            val end = side.idle()
+            assertEquals(BUSY, gated.drops.state.value.refusal)
+            assertEquals(listOf("Pages"), end.editions.map { it.seriesTitle })
+            assertFalse(side.boundTo(dropped))
+        } finally {
+            gated.checked.complete(Unit)
+            dialog.complete(Unit)
+        }
     })
 
     @Test
     fun aLateRefusalOfAnEarlierDropLeavesTheLaterRefusalShown() = one({ side ->
         val gated = GatedChecks(side, scope)
-        val notes = files.resolve("notes.txt")
-        Files.writeString(notes, "hello")
-        assertTrue(gated.drops.drop(listOf(notes)))
-        gated.checking.await()
-        assertFalse(gated.drops.drop(listOf(archive("chapter.cbz", "a"))))
-        assertEquals(BUSY, gated.drops.state.value.refusal)
-        gated.checked.complete(Unit)
-        gated.drops.state.first { !it.importing }
-        assertEquals(BUSY, gated.drops.state.value.refusal)
-        assertTrue(side.idle().editions.isEmpty())
+        try {
+            val notes = files.resolve("notes.txt")
+            Files.writeString(notes, "hello")
+            assertTrue(gated.drops.drop(listOf(notes)))
+            gated.checking.await()
+            assertFalse(gated.drops.drop(listOf(archive("chapter.cbz", "a"))))
+            assertEquals(BUSY, gated.drops.state.value.refusal)
+            gated.checked.complete(Unit)
+            gated.drops.state.first { !it.importing }
+            assertEquals(BUSY, gated.drops.state.value.refusal)
+            assertTrue(side.idle().editions.isEmpty())
+        } finally {
+            gated.checked.complete(Unit)
+        }
     })
 
     /** Lookups of what was dropped that block until [released], as a share that stopped answering does. */
@@ -612,19 +622,21 @@ class ChapterDropsTest {
     }
 
     @Test
-    fun whatWasDroppedIsLookedUpOffTheWindowThreadAndAnUnreachableShareIsRefused() = one({ side ->
+    fun whatWasDroppedIsLookedUpOffTheWindowThread() = one({ side ->
         val stalled = StalledLookups()
         try {
             windowThread { windowScope, window ->
-                val drops = ChapterDrops(side.library, side.picker, windowScope, { stalled.stall() }, lookupTimeout = 200.milliseconds)
+                // No timeout can end the lookup first: it stays blocked until the test releases it.
+                val drops = ChapterDrops(side.library, side.picker, windowScope, { stalled.stall() }, lookupTimeout = Duration.INFINITE)
                 val dropped = files.resolve("Share/Chapter.cbz")
                 assertTrue(withContext(windowScope.coroutineContext) { drops.drop(listOf(dropped)) })
                 stalled.started.await()
                 assertTrue(stalled.threads.none { it === window }, "The lookup ran on the window thread.")
-                // The window thread stays free while the share doesn't answer.
+                // The window thread still runs work while the lookup is blocked.
                 withContext(windowScope.coroutineContext) { assertTrue(drops.state.value.importing) }
+                stalled.released.countDown()
                 val end = withTimeout(5_000) { drops.state.first { !it.importing } }
-                assertEquals("“Chapter.cbz” can't be reached. Check that its drive or network share is connected.", end.refusal)
+                assertEquals("“Chapter.cbz” can't be found.", end.refusal)
                 assertEquals(0, side.dialogs.asked)
                 assertTrue(side.idle().editions.isEmpty())
             }
@@ -652,7 +664,7 @@ class ChapterDropsTest {
     })
 
     @Test
-    fun aShareThatStopsAnsweringWhileItsDropIsPickedEndsTheAction() {
+    fun aShareThatStopsAnsweringWhileItsDropIsPickedIsRefusedAsUnreachable() {
         val stalled = StalledLookups()
         one({ side ->
             // Released before the library closes, which waits for the action.
@@ -662,8 +674,9 @@ class ChapterDropsTest {
                     assertTrue(withContext(windowScope.coroutineContext) { drops.drop(listOf(archive("Chapter.cbz", "a"))) })
                     stalled.started.await()
                     assertTrue(stalled.threads.none { it === window }, "The description ran on the window thread.")
-                    withTimeout(5_000) { drops.state.first { !it.importing } }
-                    assertEquals("Renkan couldn't read the files.", side.idle().notice)
+                    val end = withTimeout(5_000) { drops.state.first { !it.importing } }
+                    assertEquals("“Chapter.cbz” can't be reached. Check that its drive or network share is connected.", end.refusal)
+                    assertNull(side.idle().notice, "The library showed a general failure beside the drop's refusal.")
                     assertTrue(side.idle().editions.isEmpty())
                     assertEquals(0, side.dialogs.asked)
                 }
@@ -672,6 +685,44 @@ class ChapterDropsTest {
             }
         }, describe = { stalled.stall() }, lookupTimeout = 200.milliseconds)
     }
+
+    private fun describeFails(failure: Exception, refusal: String) = one({ side ->
+        val end = Outcome(side.library.state.value)
+        assertTrue(side.drops.drop(listOf(archive("Chapter.cbz", "a"))))
+        val shown = withTimeout(5_000) { side.drops.state.first { !it.importing } }
+        assertEquals(refusal, shown.refusal)
+        assertNull(side.idle().notice, "The library showed a general failure beside the drop's refusal.")
+        assertEquals(end.editions, Outcome(side.idle()).editions)
+        assertEquals(0, side.dialogs.asked, "A failed description opened the dialog instead.")
+    }, describe = { throw failure })
+
+    @Test
+    fun aShareThatRefusesAccessWhileItsDropIsPickedSaysSo() =
+        describeFails(AccessDeniedException("/Volumes/Share/Chapter.cbz"), "Renkan isn't allowed to read “Chapter.cbz”.")
+
+    @Test
+    fun aShareThatDisconnectsWhileItsDropIsPickedGivesTheSystemsReason() =
+        describeFails(FileSystemException("/Volumes/Share/Chapter.cbz", null, "Host is down"), "Renkan can't read “Chapter.cbz”: Host is down.")
+
+    @Test
+    fun lookupsThatNeverReturnHoldAtMostTheirOwnThreads() = one({ side ->
+        val stalled = StalledLookups()
+        try {
+            val drops = ChapterDrops(side.library, side.picker, scope, { stalled.stall() }, lookupTimeout = 50.milliseconds)
+            repeat(5) { index ->
+                assertTrue(drops.drop(listOf(files.resolve("Dead/$index.cbz"))))
+                val end = withTimeout(5_000) { drops.state.first { !it.importing } }
+                assertEquals("“$index.cbz” can't be reached. Check that its drive or network share is connected.", end.refusal)
+            }
+            assertEquals(PATH_LOOKUP_THREADS, stalled.threads.size, "Abandoned lookups held more threads than their budget.")
+        } finally {
+            stalled.released.countDown()
+        }
+        // The lookups queued behind the blocked ones run once threads free up, after their callers gave up, and read nothing.
+        withContext(PATH_LOOKUPS) {}
+        withContext(PATH_LOOKUPS) {}
+        assertEquals(PATH_LOOKUP_THREADS, stalled.threads.size, "A lookup whose caller gave up still read the path.")
+    })
 
     @Test
     fun aDroppedFileListIsReadAsPaths() {
