@@ -807,6 +807,16 @@ class ReaderWindowsTest {
     }
 
     @Test
+    fun aDropOnTheLibraryBringsItForwardOnlyUntilQuittingBegins() {
+        val f = Fixture()
+        f.windows.libraryTookDrop()
+        assertEquals(1, f.windows.raised[DesktopWindows.LIBRARY], "A drop didn't give the library the keyboard back.")
+        f.windows.beginQuit()
+        f.windows.libraryTookDrop()
+        assertEquals(1, f.windows.raised[DesktopWindows.LIBRARY], "A drop brought the library forward after quitting began.")
+    }
+
+    @Test
     fun closingTheFocusedReaderAfterQuittingBeganLeavesAMinimizedLibraryDown() = runComposeUiTest {
         val f = Fixture()
         val (_, reader) = f.reader("Ch. 1", "c1", showing(1))

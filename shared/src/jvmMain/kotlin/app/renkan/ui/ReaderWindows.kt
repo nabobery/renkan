@@ -121,6 +121,9 @@ class DesktopWindows internal constructor(
 
     internal val quittingBegun: Boolean get() = quitting
 
+    /** Something was dropped on the library window, which takes the keyboard back unless quitting began. */
+    fun libraryTookDrop() = raise(LIBRARY)
+
     /**
      * The library lists [open] as its readers now. This one step decides what a closed reader window
      * leaves: what it started passes to the library window, which shows while that action runs, and
