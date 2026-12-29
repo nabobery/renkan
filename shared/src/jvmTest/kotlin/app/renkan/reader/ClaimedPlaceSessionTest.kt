@@ -481,6 +481,7 @@ class ClaimedPlaceSessionTest {
             session.onShowDrawn()
 
             assertEquals(0f, session.scrollBy(40f))
+            session.settle()
             assertNull(session.showing().claimedPage, "The offer still shows after the person reached the chapter's end.")
             assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Reaching the end did not complete the chapter.")
         } finally {
@@ -512,6 +513,7 @@ class ClaimedPlaceSessionTest {
             session.showing { it.claimedPage == null }
 
             assertEquals(0f, session.scrollBy(40f))
+            session.settle()
             barrier.complete(Unit)
             withTimeout(5_000) { rechecked.await() }
 
@@ -572,6 +574,7 @@ class ClaimedPlaceSessionTest {
             assertEquals(0, saves.completions, "A save carried the chapter as completed.")
 
             assertEquals(0f, session.scrollBy(40f))
+            session.settle()
             assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The person's own forward scroll at the end did not complete the chapter.")
             assertEquals(PageId("p4"), saves.updates.first { it.completed }.position.anchor.pageId, "The completed place is not the page the jump showed.")
         } finally {
@@ -598,6 +601,7 @@ class ClaimedPlaceSessionTest {
             assertTrue(!session.drawFramesUntil(1_500) { saves.attempts.get() > 0 }, "The first scroll saved a place or completed the chapter.")
 
             assertEquals(0.2f, session.scrollBy(40f), 0.0001f)
+            session.settle()
             assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The second scroll did not complete the chapter.")
             val anchor = saves.updates.first { it.completed }.position.anchor
             assertEquals(PageId("p1"), anchor.pageId)

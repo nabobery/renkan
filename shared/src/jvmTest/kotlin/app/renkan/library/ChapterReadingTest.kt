@@ -709,6 +709,7 @@ class ChapterReadingTest {
         reader.drawn()
 
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         assertTrue(progress().completed)
@@ -716,6 +717,30 @@ class ChapterReadingTest {
         val read = withTimeout(10_000) { library.state.first { state -> state.editions.single().chapters.single().read } }
         assertTrue(read.editions.single().chapters.single().read)
         assertEquals(0, resources.tileBytes.inUse)
+    }
+
+    @Test
+    fun closingWhileADragHoldsTheEndCompletesNothingAndReopensAtTheLastSettledPlace() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+
+        reader.scrollBy(10_000f)
+        reader.drawn()
+        val held = withTimeoutOrNull(1_000) { reader.drawFramesUntil { (reader as ReaderSession).savedAsRead } }
+        assertNull(held, "The end drawn while the drag was held completed the chapter.")
+        close()
+        val reopened = open().firstShown()
+        close()
+
+        assertEquals(2, reopened.pages.first().number)
+        assertEquals(-300f, reopened.pages.first().top)
+        val progress = progress()
+        assertTrue(!progress.completed, "Closing while the drag held the end completed the chapter.")
+        assertEquals(0.5, assertNotNull(progress.position).anchor.offset)
+        assertEquals(progress.position?.anchor, progress.furthest, "The furthest place reached the end the drag never settled at.")
     }
 
     @Test
@@ -760,6 +785,7 @@ class ChapterReadingTest {
         reader.drawn()
         idle()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         library.close()
@@ -871,6 +897,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         withTimeout(10_000) { library.state.first { it.onlyChapter().read } }
@@ -888,6 +915,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         startOver(reader.chapterId)
 
@@ -911,6 +939,7 @@ class ChapterReadingTest {
         documents.entered.await()
 
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         val read = withTimeout(10_000) { library.state.first { state -> state.editions.flatMap { it.chapters }.single { it.title == "Chapter" }.read } }
@@ -1069,6 +1098,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         reader.scrollBy(-300f)
         reader.settle()
@@ -1121,6 +1151,7 @@ class ChapterReadingTest {
         }
         idle()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         val shown = reader.view.value as ReaderView.Showing
         close()
@@ -1146,6 +1177,7 @@ class ChapterReadingTest {
         val reader = open()
         withTimeout(10_000) { while (documents.failedReads.get() < 1) delay(10) }
         reader.scrollBy(10_000f)
+        reader.settle()
         val missing = withTimeout(10_000) { reader.view.first { (it as? ReaderView.Showing)?.problem != null } } as ReaderView.Showing
         assertTrue(ReaderAction.Retry in missing.problem!!.actions, "${missing.problem}")
 
