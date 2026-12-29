@@ -589,7 +589,7 @@ internal class RestoreController(
             s.publish(RestoreFrame())
             reviewed.apply(db, rows)
         }
-        return applied ?: throw PreviewRefusal(PreviewProblem.Unavailable)
+        return applied ?: throw PreviewRefusal(if (gate.refusedForReaders) PreviewProblem.ReadersOpen else PreviewProblem.Unavailable)
     }
 
     /**

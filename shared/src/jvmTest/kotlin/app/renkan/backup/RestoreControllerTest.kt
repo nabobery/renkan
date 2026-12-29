@@ -4,9 +4,12 @@ import androidx.sqlite.SQLiteException
 import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.proto
 import app.renkan.library.LibraryController
+import app.renkan.library.ReaderHandle
+import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportGroup
 import app.renkan.library.storage.ImportOutcome
@@ -17,7 +20,12 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import java.io.InputStream
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
@@ -33,6 +41,8 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -127,6 +137,7 @@ internal class RestoreFixture(
     merge: MergePolicy? = null,
     val libraryDispatcher: CountingDispatcher? = null,
     reading: app.renkan.reader.PageReading? = null,
+    multipleReaders: Boolean = false,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val libraryScope = libraryDispatcher?.let { CoroutineScope(SupervisorJob() + it) } ?: scope
@@ -135,7 +146,7 @@ internal class RestoreFixture(
         override suspend fun pickArchive() = pickArchive.invoke()
         override suspend fun pickFolder() = error("Unexpected folder")
     }, NoGrants, libraryScope, app.renkan.library.index.LocalChapterIndexer(), {}, reading,
-        open = { app.renkan.library.storage.LibraryDatabase.open(it, driver, PackageFormat.Apk) })
+        open = { app.renkan.library.storage.LibraryDatabase.open(it, driver, PackageFormat.Apk) }, multipleReaders = multipleReaders)
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
     var scratch = 1024L
@@ -680,6 +691,41 @@ class RestoreControllerTest {
         assertEquals(0, maps)
         assertEquals(1, driver.writes)
         assertTrue(library.openDatabase().read { it.imports.receipts().single().attempt == attempt })
+    }
+
+    @Test
+    fun aFreshRestoreRefusedForAChapterOpeningInItsOwnWindowSaysToCloseIt() = libraryTest { path ->
+        withTimeout(15_000) {
+            val pages = Files.createTempDirectory("renkan-fresh-reading")
+            val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(pages, Long.MAX_VALUE)), DesktopPageImaging())
+            val f = RestoreFixture(path, reading = reading, multipleReaders = true)
+            try {
+                f.ready()
+                with(f) {
+                    val w = window(bytes)
+                    w.choose()
+                    val confirm = w.review()
+                    // The write's last check runs once it holds the listing, so a chapter that starts to open then waits for it.
+                    val opening = CompletableDeferred<Deferred<ReaderHandle?>>()
+                    probe = { request ->
+                        if (request.phase == RestorePhase.Commit && !opening.isCompleted) {
+                            opening.complete(scope.async(start = CoroutineStart.UNDISPATCHED) { library.openReader(ChapterId("unlisted")) })
+                        }
+                        RestoreSpace(64L shl 20, scratch)
+                    }
+                    confirm.confirm()
+                    val refused = w.frame.first { (it.state as? BackupState.Idle)?.problem != null }
+                    assertEquals(PreviewProblem.ReadersOpen, (refused.state as BackupState.Idle).problem)
+                    assertEquals(RestoreStep.Refused, refused.step)
+                    assertEquals(0, driver.writes)
+                    assertEquals(null, opening.await().await())
+                    assertTrue(library.openDatabase().read { it.imports.isFresh() })
+                }
+            } finally {
+                f.end()
+                pages.toFile().deleteRecursively()
+            }
+        }
     }
 
     @Test
