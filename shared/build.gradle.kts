@@ -198,6 +198,16 @@ providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
     }
 }
 
+// The real keychain tests make and delete a keychain file of their own, so they run only when asked for and never
+// stand in for an earlier run.
+providers.gradleProperty("renkan.realKeychain").orNull?.let { realKeychain ->
+    tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+        systemProperty("renkan.realKeychain", realKeychain)
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
     providers.environmentVariable("RENKAN_EXPORT_SAMPLES").orNull == "1"
 ) {

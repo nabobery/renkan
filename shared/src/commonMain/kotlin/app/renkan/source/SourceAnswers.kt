@@ -79,7 +79,43 @@ enum class SourceProblem {
 
     /** The source's extension uses the Keiyoushi Runtime, beside which no source runs yet. */
     RuntimeUnsupported,
+
+    /**
+     * This device's key store is locked, so how the person signs in to the source can't be read. Renkan says so itself;
+     * an extension never can, so its explanation can be trusted.
+     */
+    KeyStoreLocked,
+
+    /** This device's key store refused Renkan access. Renkan says so itself, as for [KeyStoreLocked]. */
+    KeyStoreDenied,
+
+    /** This system's key store can't be used, or there is none Renkan supports. Renkan says so itself, as for [KeyStoreLocked]. */
+    KeyStoreUnavailable,
 }
+
+/** Why the key store could not answer now. Each may pass, so none of them means there is no secret. */
+enum class KeyStoreProblem(internal val reason: String) {
+    /** The store is locked, as before the person signs in to it. */
+    Locked("is locked"),
+
+    /** The person or the system refused Renkan access. */
+    Denied("refused access"),
+
+    /** The store is not running or failed. */
+    Unavailable("cannot be reached"),
+}
+
+/** What a source whose secret the key store could not give fails with. */
+val KeyStoreProblem.sourceProblem: SourceProblem
+    get() = when (this) {
+        KeyStoreProblem.Locked -> SourceProblem.KeyStoreLocked
+        KeyStoreProblem.Denied -> SourceProblem.KeyStoreDenied
+        KeyStoreProblem.Unavailable -> SourceProblem.KeyStoreUnavailable
+    }
+
+/** Why the key store could not answer, when that is what kept a source from answering, or null. */
+val SourceProblem.keyStoreProblem: KeyStoreProblem?
+    get() = KeyStoreProblem.entries.firstOrNull { it.sourceProblem == this }
 
 /** A failure that says why a source did not answer. */
 interface HasSourceProblem {
@@ -106,4 +142,7 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.FiltersChanged -> "The source no longer offers a filter this search uses. Choose the filters again."
     SourceProblem.OriginNotApproved -> "The source needs a site you haven't allowed. Choose which sites it may use under Sources, then try again."
     SourceProblem.RuntimeUnsupported -> "This source's extension uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+    SourceProblem.KeyStoreLocked -> "This device's key store is locked, so Renkan can't read how you sign in to this source. Unlock it, then try again."
+    SourceProblem.KeyStoreDenied -> "The system key store refused Renkan, so Renkan can't read how you sign in to this source. Try again, or check that you're signed in to the same user account as before."
+    SourceProblem.KeyStoreUnavailable -> "This device's key store can't be used, so Renkan can't read how you sign in to this source."
 }

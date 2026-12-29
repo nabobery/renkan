@@ -16,3 +16,16 @@ interface SourceSecrets {
     @Throws(IOException::class)
     suspend fun delete(id: SourceInstanceId)
 }
+
+/**
+ * The key store could not give the key now, so a secret may still be kept and a later call may read it. Its message
+ * names only the [problem], never a secret, a path or anything the store printed.
+ */
+class SourceSecretsUnavailableException(val problem: KeyStoreProblem) : IOException("This device's key store ${problem.reason}.")
+
+/** The [KeyStoreProblem] behind this failure, when a key store that could not answer caused it, or null. */
+fun Throwable.keyStoreProblem(): KeyStoreProblem? = generateSequence(this) { it.cause }.take(MAX_CAUSES).firstNotNullOfOrNull { failure ->
+    (failure as? SourceSecretsUnavailableException)?.problem ?: (failure as? HasSourceProblem)?.problem?.keyStoreProblem
+}
+
+private const val MAX_CAUSES = 8

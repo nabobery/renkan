@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -138,7 +139,9 @@ class SourceControllerTest {
 
         /** Runs once the file of the active version was checked. */
         @Volatile var whenChecked: suspend () -> Unit = {}
-        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> code.also { whenChecked(); if (!readable) throw IOException("unreadable") } } }, secrets)
+        /** The sessions of the gateway the sources run through, which a restart ends. */
+        private var sessions = SourceSessions(runner, scope)
+        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, sessions, { ActivePackages { _, _ -> code.also { whenChecked(); if (!readable) throw IOException("unreadable") } } }, secrets)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         private val reading = PageReading(resources, DesktopPageImaging())
         val databasePath: String = root.resolve("library.db").toString()
@@ -148,7 +151,21 @@ class SourceControllerTest {
             open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
         )
         val installed = MutableStateFlow(extensions)
-        val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, CoroutineScope(scope.coroutineContext + dispatcher))
+        private val controllerScope = CoroutineScope(scope.coroutineContext + dispatcher)
+        var sources = controller(gateway, secrets)
+            private set
+
+        private fun controller(gateway: SourceGateway, secrets: SourceSecrets) =
+            SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, controllerScope)
+
+        /** Starts the sources again with [secrets], as Renkan does when it starts, and with nothing read before. */
+        suspend fun restart(secrets: SourceSecrets) {
+            sources.close()
+            sessions.end { true }
+            sessions = SourceSessions(runner, scope)
+            val gateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, sessions, { ActivePackages { _, _ -> code.also { whenChecked(); if (!readable) throw IOException("unreadable") } } }, secrets)
+            sources = controller(gateway, secrets)
+        }
 
         /** Says that the extensions changed, as their controller does. */
         fun extensionsChanged() {
@@ -1188,6 +1205,50 @@ class SourceControllerTest {
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
         assertEquals("new-key", runner.started.last().start.access.secret)
+    }
+
+    @Test
+    fun keyKeptBehindAStoreThatCannotAnswerSaysWhyAfterAStartAndIsKept() = sourcesTest {
+        val source = setUp()
+        // What the source kept, in the real store's folder, read by an instance that starts with the store locked.
+        val store = MemoryWrappingKeyStore()
+        val folder = root.resolve("source-secrets")
+        DesktopSourceSecrets(folder, store).write(source.id, secrets.kept.getValue(source.id))
+        val file = Files.list(folder).use { files -> files.toList().single() }
+        val before = Files.readAllBytes(file)
+        val saved = store.saves.get()
+        val guidance = mapOf(KeyStoreProblem.Locked to "Unlock it", KeyStoreProblem.Denied to "same user account", KeyStoreProblem.Unavailable to "can't be used")
+        for ((problem, says) in guidance) {
+            store.problem = problem
+            restart(DesktopSourceSecrets(folder, store))
+            until { it.sources.singleOrNull()?.standing == SourceStanding.KeyStoreUnavailable(problem) }
+            sources.changeKey(source.id, "new-key")
+            val notice = until { it.notice != null }.notice!!
+            assertTrue("key store" in notice && says in notice, notice)
+            if (problem != KeyStoreProblem.Locked) assertFalse("Unlock" in notice, notice)
+            assertFalse("settings" in notice, notice)
+            sources.dismissNotice()
+            assertContentEquals(before, Files.readAllBytes(file))
+        }
+        assertEquals(saved, store.saves.get())
+
+        store.problem = null
+        restart(DesktopSourceSecrets(folder, store))
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        assertEquals("the-key", runner.started.last().start.access.secret)
+    }
+
+    @Test
+    fun serverWhoseFirstKeyCannotBeKeptAsksForItAndSaysToUnlockTheStore() = sourcesTest {
+        approve()
+        val offer = until { it.offers.size == 2 }.offers[0]
+        secrets.locked = KeyStoreProblem.Locked
+        sources.setUp(offer, "https://library.example", "the-key")
+        val shown = until { it.notice != null && it.sources.singleOrNull()?.standing == SourceStanding.KeyMissing }
+        assertTrue("was added" in shown.notice!! && "key store is locked" in shown.notice && "Unlock" in shown.notice, shown.notice)
+        assertEquals(emptyMap(), secrets.kept.toMap())
     }
 
     @Test

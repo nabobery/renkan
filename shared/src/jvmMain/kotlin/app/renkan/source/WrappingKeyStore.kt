@@ -1,10 +1,9 @@
 package app.renkan.source
 
-import java.io.IOException
-
 /**
  * Protects the one key that encrypts this install's source secrets, in the operating system's key store, and gives it
- * back. Calls block and may show a system prompt, so callers make them off the UI thread.
+ * back. Calls block, so callers make them off the UI thread. They never show a system prompt: where the store would have
+ * to ask the person, it answers [WrappingKeyLookup.Unavailable] or throws [SourceSecretsUnavailableException].
  */
 interface WrappingKeyStore {
     /**
@@ -15,17 +14,23 @@ interface WrappingKeyStore {
     fun load(): WrappingKeyLookup
 
     /**
-     * Keeps [key], [WrappingKeyLookup.KEY_BYTES] bytes, in place of any key before.
+     * Keeps [key], [WrappingKeyLookup.KEY_BYTES] bytes, in place of any key before that the store answered
+     * [WrappingKeyLookup.Missing] for, and gives back the key it keeps now, which the caller encrypts with. A store that
+     * finds a valid key another writer kept meanwhile keeps that one and gives it back in place of [key].
      *
-     * @throws SourceSecretsUnavailableException when the store is locked, refuses it or cannot be reached.
+     * @throws SourceSecretsUnavailableException when the store is locked, refuses it, cannot be reached, or holds an
+     *   item it can't use as a key.
      */
     @Throws(SourceSecretsUnavailableException::class)
-    fun save(key: ByteArray)
+    fun save(key: ByteArray): WrappingKeyLookup.Present
 }
 
 /** What a [WrappingKeyStore] holds now. */
 sealed interface WrappingKeyLookup {
-    /** The key, of [KEY_BYTES] bytes. A store that holds a key of another length answers [Missing]. */
+    /**
+     * The key, of [KEY_BYTES] bytes. A store that holds a key of another length answers [Missing] when its next save
+     * replaces it, and [Unavailable] when it never does.
+     */
     class Present(key: ByteArray) : WrappingKeyLookup {
         init {
             require(key.size == KEY_BYTES) { "A wrapping key has $KEY_BYTES bytes." }
@@ -46,21 +51,3 @@ sealed interface WrappingKeyLookup {
         const val KEY_BYTES = 32
     }
 }
-
-/** Why the key store could not answer now. Each may pass, so none of them means there is no secret. */
-enum class KeyStoreProblem(internal val reason: String) {
-    /** The store is locked, as before the person signs in to it. */
-    Locked("is locked"),
-
-    /** The person or the system refused Renkan access. */
-    Denied("refused access"),
-
-    /** The store is not running or failed. */
-    Unavailable("cannot be reached"),
-}
-
-/**
- * The key store could not give the key now, so a secret may still be kept and a later call may read it. Its message
- * names only the [problem], never a secret, a path or anything the store printed.
- */
-class SourceSecretsUnavailableException(val problem: KeyStoreProblem) : IOException("This device's key store ${problem.reason}.")

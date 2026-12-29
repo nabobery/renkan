@@ -32,10 +32,11 @@ internal class MemoryWrappingKeyStore : WrappingKeyStore {
         return kept?.let(WrappingKeyLookup::Present) ?: WrappingKeyLookup.Missing
     }
 
-    override fun save(key: ByteArray) {
+    override fun save(key: ByteArray): WrappingKeyLookup.Present {
         callers += Thread.currentThread()
         saves.incrementAndGet()
         problem?.let { throw SourceSecretsUnavailableException(it) }
         kept = key.copyOf()
+        return WrappingKeyLookup.Present(key)
     }
 }

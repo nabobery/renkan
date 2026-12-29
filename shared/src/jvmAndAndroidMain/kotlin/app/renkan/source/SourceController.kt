@@ -178,7 +178,8 @@ class SourceController(
             // Without it the source asks for its key, also after ending right here.
             try {
                 gateway.changeSecret(id, secret)
-            } catch (_: IOException) {
+            } catch (failure: IOException) {
+                failure.keyStoreProblem()?.let { return@change "${offer.name} was added, but its key couldn't be saved because ${it.refusal("choose Change key")}" }
                 return@change "${offer.name} was added, but its key couldn't be saved. Choose Change key to enter it again."
             }
             publish()
@@ -1014,8 +1015,8 @@ class SourceController(
                 throw failure
             } catch (_: LibraryStaleStateException) {
                 "The source or its extension changed meanwhile. Check it and try again."
-            } catch (_: Exception) {
-                "The change couldn't be saved. Try again."
+            } catch (failure: Exception) {
+                failure.keyStoreProblem()?.let { "Nothing was changed, because ${it.refusal("try again")}" } ?: "The change couldn't be saved. Try again."
             }
             if (refusal != null) say(refusal)
             withContext(NonCancellable) { settle() }
@@ -1090,9 +1091,14 @@ class SourceController(
             }
             return@withLock
         }
+        // A store that could not answer may still keep the key, so its sources are not shown without one.
+        val unanswered = HashMap<SourceInstanceId, KeyStoreProblem>()
         val keys = stored.sources.filterTo(HashSet()) { source ->
             try {
                 if (source.configuration.server == null) gateway.isSignedIn(source.id) else secrets.read(source.id) != null
+            } catch (failure: SourceSecretsUnavailableException) {
+                unanswered[source.id] = failure.problem
+                false
             } catch (_: IOException) {
                 false
             }
@@ -1100,9 +1106,9 @@ class SourceController(
         val sources = stored.sources.map { source ->
             val server = source.configuration.server
             ConfiguredSource(
-                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys, known),
+                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys, keyStore = unanswered[source.id], known),
                 source.connection, source.configuration.packageName,
-                if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
+                if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys, signInUnknown = source.id in unanswered) else null,
             )
         }
         // Publish Ready together with the rebuilt choice. A title may have been opened while its
@@ -1166,7 +1172,7 @@ class SourceController(
         val offers: List<SourceOffer>,
         val needingUpdate: List<String>,
     ) {
-        fun standing(source: SourceInstance, hasKey: Boolean, known: KnownVersions): SourceStanding {
+        fun standing(source: SourceInstance, hasKey: Boolean, keyStore: KeyStoreProblem?, known: KnownVersions): SourceStanding {
             val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.OffWithoutExtension
             val origin = SourceOrigin(active.repositoryId!!, active.signer)
             val version = known.of(active)
@@ -1177,6 +1183,7 @@ class SourceController(
                 version?.standing == Standing.Damaged -> SourceStanding.ExtensionDamaged
                 version?.standing == Standing.Unreadable -> SourceStanding.ExtensionUnreadable
                 version?.usesRuntime == true -> SourceStanding.RuntimeUnsupported
+                keyStore != null -> SourceStanding.KeyStoreUnavailable(keyStore)
                 !hasKey -> SourceStanding.KeyMissing
                 else -> SourceStanding.Ready
             }
@@ -1217,6 +1224,13 @@ class SourceController(
     }
 
     private companion object {
+        /** Why a change that needed the key store was refused, and what helps, after which the person can [then]. It keeps what it held. */
+        fun KeyStoreProblem.refusal(then: String): String = when (this) {
+            KeyStoreProblem.Locked -> "this device's key store is locked. Unlock it, then $then."
+            KeyStoreProblem.Denied -> "the system key store refused Renkan. Check that you're signed in to the same user account as before, then $then."
+            KeyStoreProblem.Unavailable -> "this device's key store can't be used."
+        }
+
         const val BACKUP_CHECK_FAILED = "Renkan couldn't check this title against your backups, so nothing was stored. Try again."
 
         /** Shown when a title from a backup can't be added as an edition of its source, naming nothing of it. */
