@@ -73,6 +73,7 @@ class DropPicker internal constructor(
     private val dialogs: ChapterPicker,
     private val describePath: (Path) -> LocalDocument,
     private val lookupTimeout: Duration,
+    private val lookups: Executor = PATH_LOOKUPS.asExecutor(),
 ) : ChapterPicker {
     constructor(dialogs: ChapterPicker) : this(dialogs, PathDocuments::describe, PATH_LOOKUP_TIMEOUT)
 
@@ -120,7 +121,7 @@ class DropPicker internal constructor(
     private suspend fun describe(offer: Offer): LocalDocument? {
         var refusal: String? = null
         try {
-            val document = lookUpPath(offer.path, lookupTimeout) { describePath(offer.path) }
+            val document = lookUpPath(offer.path, lookupTimeout, lookups) { describePath(offer.path) }
             if (document.isFolder == offer.isFolder) return document
             refusal = "“${offer.path.displayName()}” changed before it could be added. Drop it again."
             return null
@@ -189,8 +190,9 @@ class ChapterDrops internal constructor(
             try {
                 add(attempt, path)
             } finally {
-                mutableState.update { it.copy(importing = false) }
+                // Admission reopens before the drop is shown as finished, so a drop made once it shows is admitted.
                 importing.set(false)
+                mutableState.update { it.copy(importing = false) }
             }
         }
         return true

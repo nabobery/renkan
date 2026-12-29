@@ -110,9 +110,10 @@ class ChapterDropsTest {
         multipleReaders: Boolean = false,
         describe: (Path) -> LocalDocument = PathDocuments::describe,
         lookupTimeout: Duration = Duration.INFINITE,
+        lookups: java.util.concurrent.Executor = PATH_LOOKUPS.asExecutor(),
     ) {
         val dialogs = ScriptedDialogs()
-        val picker = DropPicker(dialogs, describe, lookupTimeout)
+        val picker = DropPicker(dialogs, describe, lookupTimeout, lookups)
         val databasePath = root.resolve("$name.db").toString()
         val library = LibraryController(databasePath, PackageFormat.Jar, documents, picker, NoGrants, scope, indexer, afterCommit = {}, reading = reading, multipleReaders = multipleReaders)
         val drops = ChapterDrops(library, picker, scope)
@@ -184,8 +185,9 @@ class ChapterDropsTest {
         multipleReaders: Boolean = false,
         describe: (Path) -> LocalDocument = PathDocuments::describe,
         lookupTimeout: Duration = Duration.INFINITE,
+        lookups: java.util.concurrent.Executor = PATH_LOOKUPS.asExecutor(),
     ) {
-        val side = Side("library", LocalChapterIndexer(), documents, reading, multipleReaders, describe, lookupTimeout)
+        val side = Side("library", LocalChapterIndexer(), documents, reading, multipleReaders, describe, lookupTimeout, lookups)
         try {
             runBlocking { withTimeout(20_000) { test(side) } }
         } finally {
@@ -685,7 +687,13 @@ class ChapterDropsTest {
             } finally {
                 stalled.released.countDown()
             }
-        }, describe = { stalled.stall() }, lookupTimeout = 200.milliseconds)
+        }, describe = { stalled.stall() }, lookupTimeout = 200.milliseconds, lookups = startedBeforeHandedOver(stalled))
+    }
+
+    /** Hands each lookup to the budget only once it has started, so its timeout can't end it while it still waits for a thread. */
+    private fun startedBeforeHandedOver(stalled: StalledLookups) = java.util.concurrent.Executor { task ->
+        PATH_LOOKUPS.asExecutor().execute(task)
+        runBlocking { stalled.started.await() }
     }
 
     private fun describeFails(failure: Exception, refusal: String) = one({ side ->
@@ -745,12 +753,7 @@ class ChapterDropsTest {
     fun aLookupThatRanAndTimedOutSaysTheShareCantBeReached() = one({ side ->
         val stalled = StalledLookups()
         try {
-            // Each lookup is handed over only once it has started, so it is running before its timeout can end it.
-            val started = java.util.concurrent.Executor { task ->
-                PATH_LOOKUPS.asExecutor().execute(task)
-                runBlocking { stalled.started.await() }
-            }
-            val drops = ChapterDrops(side.library, side.picker, scope, { stalled.stall() }, 50.milliseconds, started)
+            val drops = ChapterDrops(side.library, side.picker, scope, { stalled.stall() }, 50.milliseconds, startedBeforeHandedOver(stalled))
             assertTrue(drops.drop(listOf(files.resolve("Dead/Chapter.cbz"))))
             val end = withTimeout(5_000) { drops.state.first { !it.importing } }
             assertEquals("“Chapter.cbz” can't be reached. Check that its drive or network share is connected.", end.refusal)
