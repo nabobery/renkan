@@ -35,6 +35,16 @@ enum class ReadingDirection(internal val code: String) {
 }
 
 /**
+ * How an edition's chapters are laid out when the person chose one for that edition on this device. A continuous
+ * column always reads top to bottom. See ADR 0044.
+ */
+data class ReadingLayout(val mode: ReadingMode, val direction: ReadingDirection) {
+    init {
+        require(mode != ReadingMode.Continuous || direction == ReadingDirection.TopToBottom) { "A continuous column reads top to bottom." }
+    }
+}
+
+/**
  * A point in one page of a manifest revision. [offset] is the part of the page, as displayed,
  * that lies above the point, from 0 at its top edge up to but excluding 1 at its bottom edge.
  */
