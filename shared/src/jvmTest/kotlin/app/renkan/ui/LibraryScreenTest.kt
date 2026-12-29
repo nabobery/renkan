@@ -101,6 +101,7 @@ import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
@@ -117,6 +118,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.awaitCancellation
@@ -208,6 +210,18 @@ class LibraryScreenTest {
 
         override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) {
             calls += "bookmark ${chapterId.value} $bookmarked"
+        }
+
+        /** The layouts saved so far, which [layoutsSaved] holds back while it is set, as a queue of earlier changes does. */
+        val savedLayouts = mutableMapOf<EditionId, ReadingLayout?>()
+        var layoutsSaved: CompletableDeferred<Unit>? = null
+
+        /** Shows the layout at once, as the library does, and saves it once [layoutsSaved] allows, whoever asked. */
+        override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+            calls += "layout ${editionId.value} ${layout?.let { "${it.mode} ${it.direction}" }}"
+            state.update { current -> current.copy(editions = current.editions.map { if (it.id == editionId) it.copy(readingLayout = layout) else it }) }
+            val save = { savedLayouts[editionId] = layout }
+            layoutsSaved?.invokeOnCompletion { save() } ?: save()
         }
 
         /** The chapters marked, as the screen passed them. */

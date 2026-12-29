@@ -457,8 +457,8 @@ private fun ReadingModeSheet(
             Text("Layout", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val pagedDirection = if (mode == ReadingMode.Continuous) ReadingDirection.RightToLeft else direction
-                for ((choice, label) in listOf(ReadingMode.Continuous to "Continuous", ReadingMode.SinglePage to "Single page", ReadingMode.TwoPages to "Two pages")) {
-                    Choice(label, selected = choice == mode, enabled = true) {
+                for ((choice, label) in ReadingModeChoices) {
+                    LayoutChoice(label, selected = choice == mode, enabled = true) {
                         close()
                         onChoose(choice, if (choice == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection)
                     }
@@ -467,8 +467,8 @@ private fun ReadingModeSheet(
             HorizontalDivider()
             Text("Reading direction", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((choice, label) in listOf(ReadingDirection.RightToLeft to "Right to left", ReadingDirection.LeftToRight to "Left to right", ReadingDirection.TopToBottom to "Top to bottom")) {
-                    Choice(label, selected = choice == direction, enabled = mode != ReadingMode.Continuous) {
+                for ((choice, label) in ReadingDirectionChoices) {
+                    LayoutChoice(label, selected = choice == direction, enabled = mode != ReadingMode.Continuous) {
                         close()
                         onChoose(mode, choice)
                     }
@@ -478,8 +478,16 @@ private fun ReadingModeSheet(
     }
 }
 
+internal val ReadingModeChoices = listOf(ReadingMode.Continuous to "Continuous", ReadingMode.SinglePage to "Single page", ReadingMode.TwoPages to "Two pages")
+
+internal val ReadingDirectionChoices = listOf(
+    ReadingDirection.RightToLeft to "Right to left",
+    ReadingDirection.LeftToRight to "Left to right",
+    ReadingDirection.TopToBottom to "Top to bottom",
+)
+
 @Composable
-private fun Choice(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun LayoutChoice(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     FilterChip(
         selected = selected,
         label = { Text(label) },

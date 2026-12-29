@@ -243,7 +243,11 @@ Open **Reading mode** and choose **Continuous**, **Single page** or **Two pages*
 - **Single page** fits one page whole in the window. **Two pages** shows pages in pairs, fitted whole together. The first page, usually the cover, and every page wider than it is tall stay alone. Pairing starts again after a wide page, so the last page can be alone too.
 - **Right to left** puts the earlier page of a pair on the right, **Left to right** puts it on the left, and **Top to bottom** puts it above the later one.
 - Changing the layout, the direction or the window's size keeps the page you are on, and in a column the part of it at the top of the window.
-- Choosing a layout saves it with your place, and the chapter reopens in that layout. A page turn saves your place too. After you jump to the other app's page, changing the layout alone saves neither your place nor the layout. Renkan saves both when you turn to another screen or when scrolling comes to rest at a new place. If the jump lands at the end, the first forward turn or scroll there saves nothing and doesn't count as reaching the end. The next one counts as reaching the end. After that first forward turn or scroll, or after you move to a new place, choosing a layout saves both your place and the layout as usual.
+- Choosing a layout saves it with your place, and the chapter reopens in that layout unless its title has a layout of its own. A page turn saves your place too. After you jump to the other app's page, changing the layout alone saves neither your place nor the layout. Renkan saves both when you turn to another screen or when scrolling comes to rest at a new place. If the jump lands at the end, the first forward turn or scroll there saves nothing and doesn't count as reaching the end. The next one counts as reaching the end. After that first forward turn or scroll, or after you move to a new place, choosing a layout saves both your place and the layout as usual.
+
+To read every chapter of a title the same way, open the title, then **More actions** → **Layout for this title…**, and choose a layout and, for a page at a time, a direction. Each choice applies at once. **Reset layout** forgets it, and **Done** closes the dialog. The choice stays on this device and never goes into a backup or an export. Choosing or resetting it changes no chapter's place, and a chapter already open keeps its layout.
+
+A chapter opens in its title's layout when the title has one. Otherwise the next or previous chapter keeps the layout you are reading in, and any other chapter opens in the layout saved with its place, or as a continuous column when it has none. **Reading mode** in the reader changes only the chapter you are reading.
 
 A page at a time turns with these inputs:
 
@@ -256,7 +260,7 @@ A page at a time turns with these inputs:
 
 A turn shows the next screen from its first page.
 
-**Previous chapter** and **Next chapter** in the top bar open the neighbouring chapters of the edition. Turning forward again on the last screen, after reaching it, opens the next chapter, and turning back on the first screen opens the previous one. The next chapter opens at its first page and the previous one at its last page, both in the layout you are reading in. Neither saves a place, joins recent reading or counts as read until you move in it. The chapter you leave keeps its last saved place and is not marked read unless it was finished.
+**Previous chapter** and **Next chapter** in the top bar open the neighbouring chapters of the edition. Turning forward again on the last screen, after reaching it, opens the next chapter, and turning back on the first screen opens the previous one. The next chapter opens at its first page and the previous one at its last page, both in the layout you are reading in, or in the title's layout when it has one. Neither saves a place, joins recent reading or counts as read until you move in it. The chapter you leave keeps its last saved place and is not marked read unless it was finished.
 
 An edition's chapters are listed and read in the order of their titles, counting numbers by value, so Ch. 1, Ch. 1.5, Ch. 2 and Ch. 10 follow each other. Chapters with the same title in different translations each keep their own entry.
 

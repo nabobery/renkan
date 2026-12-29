@@ -737,6 +737,7 @@ internal fun EditionHeader(
     state: LibraryState,
     library: LocalLibrary,
     onCategories: () -> Unit,
+    onLayout: () -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
     standing: SourceStanding?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
@@ -800,6 +801,11 @@ internal fun EditionHeader(
                 text = { Text("Categories…") },
                 enabled = state.writable,
                 onClick = { act(onCategories) },
+            )
+            DropdownMenuItem(
+                text = { Text("Layout for this title…") },
+                enabled = state.writable,
+                onClick = { act(onLayout) },
             )
             DropdownMenuItem(
                 text = { Text("Remove from library") },
