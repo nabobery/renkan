@@ -2,6 +2,7 @@ import contextlib
 import fcntl
 import io
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -12,6 +13,18 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import macos_installed_check as helper  # noqa: E402
+
+SCRIPT = Path(__file__).resolve().parent / "macos-installed-check.sh"
+
+# Stands in for Gradle: kills the tee that keeps the script's log, waits until it is gone, and fails the build.
+DROP_LOG = """#!/bin/bash
+pkill -f "^tee $WORK/run.log\\$"
+for _ in $(seq 50); do
+    pgrep -f "^tee $WORK/run.log\\$" >/dev/null || exit 1
+    sleep 0.1
+done
+exit 1
+"""
 
 HOLD = """
 import fcntl, sys
@@ -166,6 +179,41 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(helper.manifest(real / "Renkan"), listed)
         (real / "Renkan" / "library.db").write_bytes(b"x")
         self.assertNotEqual(listed, helper.manifest(linked / "Renkan"))
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the script runs on macOS")
+class CleanupTest(unittest.TestCase):
+    """Runs a copy of the script in a scratch checkout, with a scratch home and a stand-in for Gradle, so that it never
+    builds or launches the app."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        base = Path(self.folder.name).resolve()
+        self.checkout = base / "checkout"
+        (self.checkout / "tools" / "desktop").mkdir(parents=True)
+        shutil.copy(SCRIPT, self.checkout / "tools" / "desktop" / SCRIPT.name)
+        shutil.copy(SCRIPT.with_name("macos_installed_check.py"), self.checkout / "tools" / "desktop")
+        self.work = self.checkout / "build" / "macos-installed-check"
+        self.home = base / "home"
+        self.home.mkdir()
+        self.checker = base / "checker.py"
+        self.checker.write_text("")
+        self.gradle = base / "gradle.sh"
+        self.gradle.write_text(DROP_LOG)
+        self.gradle.chmod(0o755)
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_compares_the_real_library_after_its_log_pipe_breaks(self):
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(self.home), "WORK": str(self.work),
+               "RENKAN_GRADLE": str(self.gradle), "RENKAN_LIBRARY_CHECKER": str(self.checker)}
+        run = subprocess.run(["/bin/bash", str(self.checkout / "tools" / "desktop" / SCRIPT.name)], env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(1, run.returncode, run.stderr)
+        self.assertEqual("absent\n", (self.work / "real-after.txt").read_text())
+        self.assertIn("FAILED: Packaging 1.0.0 failed", run.stderr)
+        self.assertEqual(1, run.stderr.count("was absent before the run and still is"), run.stderr)
 
 
 if __name__ == "__main__":

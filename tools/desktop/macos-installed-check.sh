@@ -35,8 +35,13 @@ mounted=
 real_listed=
 real_checked=
 
+# Writes $* to stderr, which goes to the log, or to the stderr the script started with once the log's pipe is gone.
+# Never fails, so that the cleanup goes on whatever happened to the log. It runs /bin/echo, because Bash's own echo
+# keeps what it failed to write and writes it again with its next output, including into a command substitution.
+say() { /bin/echo "$*" >&2 2>/dev/null || /bin/echo "$*" >&9 2>/dev/null || true; }
+
 fail() {
-    echo "FAILED: $*" >&2
+    say "FAILED: $*"
     exit 1
 }
 
@@ -45,33 +50,39 @@ step() { printf '\n== %s\n' "$*"; }
 # Compares the real library folder with the manifest taken before the run. Returns 1 and shows the difference when it
 # changed, and 2 when it could not be read.
 compare_real() {
-    python3 "$helper" manifest "$real_data" >"$work/real-after.txt" || { echo "Could not list $real_data after the run" >&2; return 2; }
+    python3 "$helper" manifest "$real_data" >"$work/real-after.txt" || { say "Could not list $real_data after the run"; return 2; }
     if ! cmp -s "$work/real-before.txt" "$work/real-after.txt"; then
-        echo "The real library folder at $real_data changed during the run:" >&2
-        diff "$work/real-before.txt" "$work/real-after.txt" | head -n 40 >&2 || true
+        say "The real library folder at $real_data changed during the run:"
+        diff "$work/real-before.txt" "$work/real-after.txt" | head -n 40 >&2 2>/dev/null
         return 1
     fi
-    if [ "$(cat "$work/real-before.txt")" = absent ]; then
-        echo "The real library folder at $real_data was absent before the run and still is"
+    if grep -qx absent "$work/real-before.txt"; then
+        say "The real library folder at $real_data was absent before the run and still is"
     else
-        echo "The real library folder at $real_data lists the same entries, modes, sizes, modification times and contents as before the run"
+        say "The real library folder at $real_data lists the same entries, modes, sizes, modification times and contents as before the run"
     fi
+    return 0
 }
 
+# Stops the app, detaches the DMG and compares the real library folder, logging only through say, so that a log
+# whose pipe broke cannot stop it.
 cleanup() {
     local status=$?
+    set +e
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        echo "Stopping Renkan ($pid), which is still running" >&2
-        kill -9 "$pid" 2>/dev/null || true
+        kill -9 "$pid" 2>/dev/null
+        say "Stopped Renkan ($pid), which was still running"
     fi
-    if [ -n "$mounted" ]; then hdiutil detach -quiet "$mountpoint" || hdiutil detach -force -quiet "$mountpoint" || true; fi
+    if [ -n "$mounted" ]; then
+        hdiutil detach -quiet "$mountpoint" 2>/dev/null || hdiutil detach -force -quiet "$mountpoint" 2>/dev/null || say "Could not detach $mountpoint"
+    fi
     if [ -n "$real_listed" ] && [ -z "$real_checked" ]; then
         local real=0
         compare_real || real=$?
         case "$real" in
             0) ;;
-            1) echo "FAILED, separately from the failure above: the real library folder changed" >&2 ;;
-            *) echo "FAILED, separately from the failure above: could not check the real library folder" >&2 ;;
+            1) say "FAILED, separately from the failure above: the real library folder changed" ;;
+            *) say "FAILED, separately from the failure above: could not check the real library folder" ;;
         esac
     fi
     exit "$status"
@@ -89,6 +100,10 @@ check() { python3 "$checker" "$@"; }
 
 rm -rf "$work"
 mkdir -p "$work/tmp" "$home" "$apps" "$mountpoint"
+# A write to the log after its tee died then fails instead of ending the script before its cleanup, and fd 9 keeps the
+# stderr the script started with for the cleanup's messages.
+trap : PIPE
+exec 9>&2
 exec > >(tee "$work/run.log") 2>&1
 # Everything under the real library folder, which nothing here may change, or that it is absent.
 python3 "$helper" manifest "$real_data" >"$work/real-before.txt" || fail "Could not list the real library folder at $real_data"
@@ -259,7 +274,7 @@ launch() {
     expect_only_launched
     env -i HOME="$home" USER="$USER" LOGNAME="$USER" PATH=/usr/bin:/bin:/usr/sbin:/sbin TMPDIR="$work/tmp/" \
         JAVA_TOOL_OPTIONS="-Duser.home=\"$home\" -Djava.io.tmpdir=\"$work/tmp\"" \
-        "$app/Contents/MacOS/Renkan" >"$work/$label.out.log" 2>"$work/$label.err.log" &
+        "$app/Contents/MacOS/Renkan" >"$work/$label.out.log" 2>"$work/$label.err.log" 9>&- &
     pid=$!
 
     deadline=$((SECONDS + 90))
