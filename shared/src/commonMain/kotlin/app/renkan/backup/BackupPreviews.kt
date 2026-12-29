@@ -70,6 +70,9 @@ enum class PreviewProblem {
 
     /** It could not be opened or copied. */
     Unavailable,
+
+    /** The import was turned down because a chapter was open, opening or closing in a reader window of its own. */
+    ReadersOpen,
 }
 
 /**
