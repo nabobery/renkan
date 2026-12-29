@@ -3,6 +3,7 @@ import fcntl
 import io
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -205,11 +206,21 @@ class CleanupTest(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
-    def test_compares_the_real_library_after_its_log_pipe_breaks(self):
+    def run_dropping_its_log(self, **options):
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(self.home), "WORK": str(self.work),
                "RENKAN_GRADLE": str(self.gradle), "RENKAN_LIBRARY_CHECKER": str(self.checker)}
-        run = subprocess.run(["/bin/bash", str(self.checkout / "tools" / "desktop" / SCRIPT.name)], env=env,
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["/bin/bash", str(self.checkout / "tools" / "desktop" / SCRIPT.name)], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, **options)
+
+    def test_compares_the_real_library_after_its_log_pipe_breaks_while_it_ignores_sigpipe(self):
+        run = self.run_dropping_its_log(preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN))
+        self.assertEqual(1, run.returncode, run.stderr)
+        self.assertEqual("absent\n", (self.work / "real-after.txt").read_text())
+        self.assertIn("FAILED: Packaging 1.0.0 failed", run.stderr)
+        self.assertEqual(1, run.stderr.count("was absent before the run and still is"), run.stderr)
+
+    def test_compares_the_real_library_after_its_log_pipe_breaks(self):
+        run = self.run_dropping_its_log()
         self.assertEqual(1, run.returncode, run.stderr)
         self.assertEqual("absent\n", (self.work / "real-after.txt").read_text())
         self.assertIn("FAILED: Packaging 1.0.0 failed", run.stderr)
