@@ -13,6 +13,9 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingLayout
+import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingProgress
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.ChapterReader
@@ -694,6 +697,49 @@ class SourceReadingTest {
         assertSame(left, library.openReader(one.id))
         assertSame(other, right.reader.value)
         assertTrue(library.openDatabase().read { it.readingHistory(10).isEmpty() })
+    }
+
+    @Test
+    fun newPagesFromTheSourceOpenInTheLayoutChosenForTheTitle() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val edition = app.state { true }.editions.single().id
+        val reader = app.open(one.id)
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+        app.library.closeChapter()
+        app.state { it.history.isNotEmpty() }
+        val layout = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        app.library.setReadingLayout(edition, layout)
+        app.state { it.editions.single().readingLayout == layout }
+        colours = colours + ("/1" to listOf(7, 2, 3, 8))
+
+        val changed = app.open(one.id)
+        assertEquals(setOf(ReaderAction.Retry, ReaderAction.UseNewPages), changed.failed().problem!!.actions)
+        app.library.useNewPages(one.id)
+        val replaced = withTimeout(20_000) { app.library.reader.first { it != null && it !== changed }!! }.also { it.setViewport(400, 600) }
+        val shown = replaced.drawn()
+        assertEquals(layout, ReadingLayout(shown.mode, shown.direction), "The new pages did not open in the title's layout.")
+        app.library.closeChapter()
+    }
+
+    @Test
+    fun aChapterOfARemovedTitleOpensInTheLayoutChosenBeforeItWasRemoved() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val edition = app.state { true }.editions.single().id
+        val layout = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.LeftToRight)
+        app.library.setReadingLayout(edition, layout)
+        app.state { it.editions.single().readingLayout == layout }
+        app.library.removeEdition(edition)
+        val removed = app.state { it.removed.isNotEmpty() }
+        assertEquals(layout, removed.removed.single().readingLayout, "Removing the title forgot its layout.")
+
+        val reader = app.open(one.id)
+        val shown = reader.drawn()
+        assertEquals(layout, ReadingLayout(shown.mode, shown.direction), "A chapter of the removed title did not open in its layout.")
+        app.library.closeChapter()
     }
 
     @Test

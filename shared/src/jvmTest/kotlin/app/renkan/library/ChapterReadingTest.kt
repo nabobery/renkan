@@ -923,6 +923,9 @@ class ChapterReadingTest {
         assertTrue(progress().completed)
     }
 
+    private fun Fixture.historyEntries(): List<String> =
+        withRawConnection(databasePath) { it.rows("SELECT chapter_id, read_at FROM reading_history ORDER BY chapter_id") }
+
     private fun Fixture.historyRows(): Long = withRawConnection(databasePath) { it.long("SELECT count(*) FROM reading_history") }
 
     @OptIn(ExperimentalTestApi::class)
@@ -1890,7 +1893,8 @@ class ChapterReadingTest {
         close()
         val before = progressOf(one.id)
         assertEquals(ReadingMode.Continuous, assertNotNull(before.position).mode)
-        val history = historyRows()
+        val history = historyEntries()
+        assertEquals(1, history.size)
 
         val reopened = restarted()
         try {
@@ -1910,7 +1914,7 @@ class ChapterReadingTest {
             reopened.close()
         }
 
-        assertEquals(history, historyRows(), "Opening chapters in the edition's layout wrote history.")
+        assertEquals(history, historyEntries(), "Opening chapters in the edition's layout wrote history or moved when a chapter was read.")
         assertEquals(before, storage { db -> db.read { it.readingProgress(one.id) } }, "Opening in the edition's layout changed the chapter's place, furthest point or read mark.")
         assertNull(storage { db -> db.read { it.readingProgress(two.id) } }.position, "Opening a fresh chapter in the edition's layout saved a place in it.")
     }
