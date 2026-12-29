@@ -114,10 +114,12 @@ class DesktopWindows internal constructor(
         raise(LIBRARY)
     }
 
-    /** Quitting began, from the menu, the system or the last window closing, so no window shows again. */
+    /** Quitting began, from the menu, the system or the last window closing, so no window shows or comes forward again. */
     fun beginQuit() {
         quitting = true
     }
+
+    internal val quittingBegun: Boolean get() = quitting
 
     /**
      * The library lists [open] as its readers now. This one step decides what a closed reader window
@@ -136,7 +138,9 @@ class DesktopWindows internal constructor(
     /** The id of [handle] while the library lists it as open, or null once it closed. */
     internal fun openIdOf(handle: ReaderHandle): String? = if (handle in readers.value) idOf(handle) else null
 
+    /** Asks for the window [id] to come to the front, unless quitting began. */
     internal fun raise(id: String) {
+        if (quitting) return
         raised[id] = (raised[id] ?: 0) + 1
     }
 
@@ -165,10 +169,13 @@ class DesktopWindows internal constructor(
         actionOrigin.value = null
     }
 
-    /** What the reader window [id] started passes to the library window, which shows again while it runs. */
+    /**
+     * What the reader window [id] started passes to the library window, which shows again while it runs.
+     * An action the library no longer runs as its current one shows nothing.
+     */
     private fun handOver(id: String) {
         if (actionOrigin.value != id) return
-        val running = action?.isActive == true
+        val running = action?.let { it.isActive && currentAction() === it } == true
         action = null
         actionOrigin.value = null
         if (running) showLibrary()

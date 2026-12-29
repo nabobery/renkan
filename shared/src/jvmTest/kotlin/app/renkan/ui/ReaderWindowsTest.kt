@@ -807,6 +807,48 @@ class ReaderWindowsTest {
     }
 
     @Test
+    fun closingTheFocusedReaderAfterQuittingBeganLeavesAMinimizedLibraryDown() = runComposeUiTest {
+        val f = Fixture()
+        val (_, reader) = f.reader("Ch. 1", "c1", showing(1))
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        f.windows.minimized(DesktopWindows.LIBRARY, true)
+        f.windows.focused(f.windows.idOf(reader))
+        f.windows.beginQuit()
+        reader.close()
+        waitForIdle()
+        assertNull(f.windows.raised[DesktopWindows.LIBRARY], "Closing a reader while quitting brought the library forward.")
+        assertTrue(f.windows.raised.isEmpty(), "A window was raised after quitting began: ${f.windows.raised}")
+    }
+
+    @Test
+    fun aReaderClosingAfterItsActionWasSupersededLeavesTheLibraryHidden() = runComposeUiTest {
+        val f = Fixture()
+        val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+        f.reader("Ch. 2", "c2", showing(2))
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        assertFalse(f.windows.closeLibrary())
+        onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Relinking)
+        waitForIdle()
+        val readerAction = f.actions.single()
+        // The library cleared the reader's activity before its job completed, and admitted a rescan of its own meanwhile.
+        f.rows.value = LibraryState(loaded = true)
+        f.library.rescan()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking)
+        waitForIdle()
+        f.window(asking).onCloseRequest()
+        waitForIdle()
+        assertTrue(readerAction.isActive)
+        assertFalse(f.windows.libraryShown.value, "A reader's superseded action showed the hidden library.")
+        readerAction.complete()
+        waitForIdle()
+        assertFalse(f.windows.libraryShown.value)
+        assertEquals(0, f.quits)
+    }
+
+    @Test
     fun anActionAdmittedAfterAReaderActionClearedItsActivityBelongsToTheLibrary() = runComposeUiTest {
         val f = Fixture()
         val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))

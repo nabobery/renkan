@@ -90,7 +90,8 @@ private fun Tracked(windows: DesktopWindows, id: String, window: ComposeWindow, 
     LaunchedEffect(id, minimized) { windows.minimized(id, minimized) }
     val raised = windows.raised[id]
     LaunchedEffect(raised) {
-        if (raised == null) return@LaunchedEffect
+        // A raise asked for before quitting began, and not yet carried out, is dropped.
+        if (raised == null || windows.quittingBegun) return@LaunchedEffect
         state.isMinimized = false
         window.toFront()
         window.requestFocus()
