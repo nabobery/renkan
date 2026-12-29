@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Accepted. Desktop sources on macOS stay off for this milestone; the desktop release on macOS reads local files only.
 
 ## Context
 
@@ -19,11 +19,24 @@ Two properties failed.
 
 Keep macOS extension execution disabled. Retain package inspection and verification. Never fall back to loading an extension in the reader or an ordinary helper. Keep file access, credentials and brokered networking in the parent as required by [ADR 0012](./0012-source-calls-through-a-request-broker.md).
 
+The tested design, a nested App Sandbox XPC worker, is rejected. App Sandbox offers no entitlement that denies process creation or named pasteboards, so changes to its entitlements or signing cannot meet the conditions below.
+
 Reconsider execution only after the intended distribution build demonstrates all of the following.
 
 - A fresh source cannot recover another source's state, including through OS services outside the worker container.
 - The operating system prevents child creation or a trusted supervisor outside the worker can account for and terminate every descendant. A separate observer confirms termination after cancellation, parent death and a blocked call.
 - The actual signing configuration supports the required runtime restrictions. All remaining permission checks have affirmative evidence, including an Apple Events result for a reachable target.
+- The design is measured against the axes on which the XPC worker failed, and is not weaker on any of them: state left in OS services, descendants, and Apple Events. Termination is shown for the whole tree by the supervisor ending it, not by a watcher inside the worker observing exit.
+
+Each condition needs a positive result on the build people download. A check that produced no failure is not evidence. These are still unresolved and carry over to any new design: Apple Events to a reachable target, system DNS outside the broker, picker grants, the signing identity actually used, and behaviour on a clean install. Supported macOS versions and CPU architectures are recorded with the results.
+
+Directions worth measuring later, none of them approved:
+
+- A Linux guest under Virtualization.framework. Stopping the guest ends every process in it, and nothing on the host is shared unless chosen. It costs a guest image and its runtime, memory, start-up time and maintenance. Whether an ad-hoc-signed build can use it has to be measured.
+- A custom Seatbelt profile that denies process creation, the pasteboard service and networking. It is the cheapest to probe. The interface is deprecated and undocumented, so a macOS update can change it without notice.
+- A separate user account with a supervisor outside it. Pasteboards are per session and files are per user, but it needs administrator installation and adds friction to installing.
+
+A helper on another machine is out of scope, because the reader must work offline.
 
 ## Consequences
 
