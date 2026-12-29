@@ -22,20 +22,29 @@ import app.renkan.reader.ReaderResources
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.net.URI
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
 import java.nio.file.FileSystems
+import java.nio.file.NoSuchFileException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.text.Normalizer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -98,9 +107,11 @@ class ChapterDropsTest {
         documents: LocalDocuments = PathDocuments(),
         reading: PageReading? = null,
         multipleReaders: Boolean = false,
+        describe: (Path) -> LocalDocument = PathDocuments::describe,
+        lookupTimeout: Duration = Duration.INFINITE,
     ) {
         val dialogs = ScriptedDialogs()
-        val picker = DropPicker(dialogs)
+        val picker = DropPicker(dialogs, describe, lookupTimeout)
         val databasePath = root.resolve("$name.db").toString()
         val library = LibraryController(databasePath, PackageFormat.Jar, documents, picker, NoGrants, scope, indexer, afterCommit = {}, reading = reading, multipleReaders = multipleReaders)
         val drops = ChapterDrops(library, picker, scope)
@@ -170,8 +181,10 @@ class ChapterDropsTest {
         documents: LocalDocuments = PathDocuments(),
         reading: PageReading? = null,
         multipleReaders: Boolean = false,
+        describe: (Path) -> LocalDocument = PathDocuments::describe,
+        lookupTimeout: Duration = Duration.INFINITE,
     ) {
-        val side = Side("library", LocalChapterIndexer(), documents, reading, multipleReaders)
+        val side = Side("library", LocalChapterIndexer(), documents, reading, multipleReaders, describe, lookupTimeout)
         try {
             runBlocking { withTimeout(20_000) { test(side) } }
         } finally {
@@ -526,11 +539,11 @@ class ChapterDropsTest {
                 addAsked.complete(Unit)
             }
         }
-        val drops = ChapterDrops(library, side.picker, scope) { path ->
+        val drops = ChapterDrops(library, side.picker, scope, { path ->
             checking.complete(Unit)
-            checked.await()
+            runBlocking { checked.await() }
             Files.readAttributes(path, BasicFileAttributes::class.java)
-        }
+        })
     }
 
     @Test
@@ -570,6 +583,95 @@ class ChapterDropsTest {
         assertEquals(BUSY, gated.drops.state.value.refusal)
         assertTrue(side.idle().editions.isEmpty())
     })
+
+    /** Lookups of what was dropped that block until [released], as a share that stopped answering does. */
+    private class StalledLookups {
+        val released = CountDownLatch(1)
+        val threads = java.util.concurrent.CopyOnWriteArrayList<Thread>()
+        val started = CompletableDeferred<Unit>()
+
+        fun <T> stall(): T {
+            threads += Thread.currentThread()
+            started.complete(Unit)
+            released.await()
+            throw NoSuchFileException("released")
+        }
+    }
+
+    /** A single thread standing in for the window thread, which delivers drops. */
+    private suspend fun windowThread(test: suspend (CoroutineScope, Thread) -> Unit) {
+        val executor = Executors.newSingleThreadExecutor { Thread(it, "window") }
+        val window = executor.submit<Thread> { Thread.currentThread() }.get()
+        val windowScope = CoroutineScope(SupervisorJob() + executor.asCoroutineDispatcher())
+        try {
+            test(windowScope, window)
+        } finally {
+            windowScope.cancel()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun whatWasDroppedIsLookedUpOffTheWindowThreadAndAnUnreachableShareIsRefused() = one({ side ->
+        val stalled = StalledLookups()
+        try {
+            windowThread { windowScope, window ->
+                val drops = ChapterDrops(side.library, side.picker, windowScope, { stalled.stall() }, lookupTimeout = 200.milliseconds)
+                val dropped = files.resolve("Share/Chapter.cbz")
+                assertTrue(withContext(windowScope.coroutineContext) { drops.drop(listOf(dropped)) })
+                stalled.started.await()
+                assertTrue(stalled.threads.none { it === window }, "The lookup ran on the window thread.")
+                // The window thread stays free while the share doesn't answer.
+                withContext(windowScope.coroutineContext) { assertTrue(drops.state.value.importing) }
+                val end = withTimeout(5_000) { drops.state.first { !it.importing } }
+                assertEquals("“Chapter.cbz” can't be reached. Check that its drive or network share is connected.", end.refusal)
+                assertEquals(0, side.dialogs.asked)
+                assertTrue(side.idle().editions.isEmpty())
+            }
+        } finally {
+            stalled.released.countDown()
+        }
+    })
+
+    @Test
+    fun aShareThatDisconnectedIsRefusedWithTheSystemsReason() = one({ side ->
+        val reasons = mapOf(
+            FileSystemException("/Volumes/Share/Chapter.cbz", null, "Host is down") to "Renkan can't read “Chapter.cbz”: Host is down.",
+            FileSystemException("\\\\server\\share\\Chapter.cbz", null, "The network path was not found.") to
+                "Renkan can't read “Chapter.cbz”: The network path was not found.",
+            AccessDeniedException("/Volumes/Share/Chapter.cbz") to "Renkan isn't allowed to read “Chapter.cbz”.",
+            java.io.IOException("Stale file handle") to "Renkan can't read “Chapter.cbz”.",
+        )
+        for ((failure, refusal) in reasons) {
+            val drops = ChapterDrops(side.library, side.picker, scope, { throw failure })
+            drops.drop(listOf(files.resolve("Chapter.cbz")))
+            assertEquals(refusal, drops.state.first { !it.importing && it.refusal != null }.refusal, "For $failure")
+        }
+        assertEquals(0, side.dialogs.asked)
+        assertTrue(side.idle().editions.isEmpty())
+    })
+
+    @Test
+    fun aShareThatStopsAnsweringWhileItsDropIsPickedEndsTheAction() {
+        val stalled = StalledLookups()
+        one({ side ->
+            // Released before the library closes, which waits for the action.
+            try {
+                windowThread { windowScope, window ->
+                    val drops = ChapterDrops(side.library, side.picker, windowScope)
+                    assertTrue(withContext(windowScope.coroutineContext) { drops.drop(listOf(archive("Chapter.cbz", "a"))) })
+                    stalled.started.await()
+                    assertTrue(stalled.threads.none { it === window }, "The description ran on the window thread.")
+                    withTimeout(5_000) { drops.state.first { !it.importing } }
+                    assertEquals("Renkan couldn't read the files.", side.idle().notice)
+                    assertTrue(side.idle().editions.isEmpty())
+                    assertEquals(0, side.dialogs.asked)
+                }
+            } finally {
+                stalled.released.countDown()
+            }
+        }, describe = { stalled.stall() }, lookupTimeout = 200.milliseconds)
+    }
 
     @Test
     fun aDroppedFileListIsReadAsPaths() {
@@ -636,6 +738,6 @@ class ChapterDropsTest {
 
     private companion object {
         const val BUSY = "Wait for the current action to finish, then drop again."
-        const val NOT_LOCAL = "Only files and folders on this computer can be added."
+        const val NOT_LOCAL = "Only files and folders can be added, not web addresses or text."
     }
 }
