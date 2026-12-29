@@ -16,7 +16,16 @@ internal interface HelperFetches {
 }
 
 /** What a connection holds at a moment, so tests can see every allowance return. */
-internal data class HelperUsage(val calls: Int, val fetches: Int, val bufferedBytes: Int, val queuedRequestBytes: Int, val queuedFetchBytes: Int, val fetchCredit: Int)
+internal data class HelperUsage(
+    val calls: Int,
+    val fetches: Int,
+    val bufferedBytes: Int,
+    /** How many arrays hold [bufferedBytes], which bounds what they take beyond those bytes. */
+    val bufferedChunks: Int,
+    val queuedRequestBytes: Int,
+    val queuedFetchBytes: Int,
+    val fetchCredit: Int,
+)
 
 /**
  * One use of a helper's two streams, which carry every call and fetch of one start of a source.
@@ -84,7 +93,7 @@ internal class HelperConnection(
 
     val usage: HelperUsage
         get() = synchronized(lock) {
-            HelperUsage(calls.size, fetchStreams.size, calls.values.sumOf { it.buffered }, queuedRequestBytes, queuedFetchBytes, fetchStreams.values.sumOf { it.credit })
+            HelperUsage(calls.size, fetchStreams.size, calls.values.sumOf { it.buffered }, calls.values.sumOf { it.chunkCount }, queuedRequestBytes, queuedFetchBytes, fetchStreams.values.sumOf { it.credit })
         }
 
     /** Starts the source. Its answer comes on the line returned, and its fetches go to [fetches] from now on. */
@@ -194,6 +203,11 @@ internal class HelperConnection(
             while (synchronized(lock) { failure == null }) receive(reader.next() ?: throw EOFException("The helper ended."))
         } catch (failure: IOException) {
             fail(failure)
+        } catch (failure: VirtualMachineError) {
+            throw failure
+        } catch (failure: Throwable) {
+            // What a frame calls, such as a fetch, failing in a way nobody expected. Nobody would read the helper otherwise.
+            fail(IOException("The helper's frame could not be handled.", failure))
         }
     }
 
@@ -237,11 +251,11 @@ internal class HelperConnection(
         if (id <= lastFetch) throw HelperProtocolException("Fetch $id came again or out of order.")
         val to = fetches ?: throw HelperProtocolException("A fetch came before the source was opened.")
         lastFetch = id
-        val stream = FetchStream(id)
         if (fetchStreams.size >= MAX_FETCH_STREAMS) {
             queue(HelperFrame(HelperFrameType.FetchEnd, id))
             return null
         }
+        val stream = FetchStream(id)
         fetchStreams[id] = stream
         return { to.fetch(id, request, stream) }
     }
@@ -285,14 +299,22 @@ internal class HelperConnection(
         }
     }
 
-    /** The answer to one call, which only the helper writes. Closing it before its end cancels the call. */
+    /**
+     * The answer to one call, which only the helper writes. Closing it before its end cancels the call.
+     * What arrives is copied into blocks of [HelperWire.MAX_DATA] bytes, so however small its frames,
+     * it holds little more than its credit.
+     */
     private inner class CallStream(private val id: Int) : SourceLine {
+        /** All full but the last, which holds [filled] bytes. Reading starts at [offset] in the first. */
         private val chunks = ArrayDeque<ByteArray>()
         private var offset = 0
+        private var filled = 0
 
         /** Guarded by [lock], as is everything here. */
         var buffered = 0
             private set
+
+        val chunkCount: Int get() = chunks.size
 
         /** How much more the helper may send before Renkan reads some. */
         private var window = HelperWire.WINDOW
@@ -304,7 +326,17 @@ internal class HelperConnection(
             if (payload.size > window) throw HelperProtocolException("Call $id sent more than its credit.")
             window -= payload.size
             if (closed) return
-            chunks.addLast(payload)
+            var from = 0
+            while (from < payload.size) {
+                if (chunks.isEmpty() || filled == HelperWire.MAX_DATA) {
+                    chunks.addLast(ByteArray(HelperWire.MAX_DATA))
+                    filled = 0
+                }
+                val count = minOf(payload.size - from, HelperWire.MAX_DATA - filled)
+                payload.copyInto(chunks.last(), filled, from, from + count)
+                filled += count
+                from += count
+            }
             buffered += payload.size
             lock.notifyAll()
         }
@@ -330,12 +362,14 @@ internal class HelperConnection(
                     await()
                 }
                 val chunk = chunks.first()
-                val count = minOf(length, chunk.size - this@CallStream.offset)
+                val end = if (chunks.size == 1) filled else chunk.size
+                val count = minOf(length, end - this@CallStream.offset)
                 chunk.copyInto(bytes, offset, this@CallStream.offset, this@CallStream.offset + count)
                 this@CallStream.offset += count
-                if (this@CallStream.offset == chunk.size) {
+                if (this@CallStream.offset == end) {
                     chunks.removeFirst()
                     this@CallStream.offset = 0
+                    if (chunks.isEmpty()) filled = 0
                 }
                 buffered -= count
                 unacknowledged += count
@@ -358,6 +392,8 @@ internal class HelperConnection(
             if (closed) return
             closed = true
             chunks.clear()
+            offset = 0
+            filled = 0
             buffered = 0
             if (!ended && id > 0) queue(HelperFrame(HelperFrameType.Cancel, id))
             lock.notifyAll()

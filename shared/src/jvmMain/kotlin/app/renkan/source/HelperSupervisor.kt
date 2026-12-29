@@ -41,7 +41,11 @@ internal data class HelperLimits(
  * Its watchdog runs apart from whoever calls, and holds none of their locks.
  */
 internal class HelperSupervisor(private val launcher: HelperLauncher, private val limits: HelperLimits = HelperLimits()) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * Its own threads, which no caller blocked in a read or a write can take, so the watchdog and
+     * ending a helper still run when every shared IO thread is busy.
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
     private val lock = Any()
     private var epochs = 0L
     private var current: HelperEpoch? = null

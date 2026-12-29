@@ -163,6 +163,40 @@ internal class HelperConnectionTest {
     }
 
     @Test
+    fun answersInOneByteFramesAreKeptInFewChunks() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        val line = connection.call(1, SourceCall.Popular, byteArrayOf(1))
+        feed.send(*Array(HelperWire.WINDOW) { HelperFrame(HelperFrameType.Answer, 1, byteArrayOf((it % 251).toByte())) })
+        until { connection.usage.bufferedBytes == HelperWire.WINDOW }
+        assertTrue(connection.usage.bufferedChunks <= HelperWire.WINDOW / HelperWire.MAX_DATA + 1, "${connection.usage.bufferedChunks}")
+        val read = ByteArray(HelperWire.WINDOW)
+        var at = 0
+        while (at < read.size) at += line.input.read(read, at, read.size - at)
+        assertContentEquals(ByteArray(HelperWire.WINDOW) { (it % 251).toByte() }, read)
+        // Reading it gave the helper its credit back, so it may send as much again.
+        feed.send(*Array(HelperWire.WINDOW) { HelperFrame(HelperFrameType.Answer, 1, byteArrayOf(1)) })
+        until { connection.usage.bufferedBytes == HelperWire.WINDOW }
+        assertFalse(lost.isCompleted)
+    }
+
+    @Test
+    fun aFetchThatCannotBeHandledEndsTheConnection() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        val fetches = object : HelperFetches {
+            override fun fetch(number: Int, request: ByteArray, line: SourceLine) = throw IllegalStateException("Not now.")
+            override fun abort(number: Int) = Unit
+        }
+        connection.open(SourceId(1), emptyMap(), fetches)
+        feed.send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.org/", emptyList(), null).toBytes()))
+        val cause = withTimeout(5.seconds) { lost.await() }
+        assertEquals("The helper's frame could not be handled.", cause.message)
+        assertIs<IllegalStateException>(cause.cause)
+        assertFailsWith<SourceFailure> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
+    }
+
+    @Test
     fun anAnswerForANumberNeverCalledIsNoCallEvenAboveOneThatWas() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
         val connection = connection().apply { start() }
