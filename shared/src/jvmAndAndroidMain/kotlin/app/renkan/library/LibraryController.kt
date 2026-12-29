@@ -1534,6 +1534,10 @@ class LibraryController internal constructor(
 
         private var claimed: CompletableDeferred<Unit>? = null
 
+        /** Whether the last [write] or [claim] was refused because a chapter was open, or closing, in a reader of its own. */
+        var refusedForReaders = false
+            private set
+
         /**
          * Runs [apply] while the library still shows the listing of [version] and no action runs, or
          * returns null. [probe] runs before that is decided, and [promote] decides with it.
@@ -1563,8 +1567,13 @@ class LibraryController internal constructor(
         private suspend fun <T> writeAdmitted(version: Long, probe: suspend () -> Unit, admit: () -> Boolean, apply: suspend () -> T): T? {
             listing.lock(this)
             probe()
+            refusedForReaders = false
             if (multipleReaders) synchronized(sessions) {
-                if (shutdown != null || owners.isNotEmpty() || openings.isNotEmpty() || importsOpening.isNotEmpty() || closings.isNotEmpty()) return null
+                if (shutdown != null) return null
+                if (owners.isNotEmpty() || openings.isNotEmpty() || importsOpening.isNotEmpty() || closings.isNotEmpty()) {
+                    refusedForReaders = true
+                    return null
+                }
                 restoring = this
             }
             var accepted = false
