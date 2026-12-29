@@ -126,12 +126,15 @@ class SourceReadingTest {
 
         /** The positions of the images the server refuses. */
         @Volatile var refused = emptySet<Int>()
+
+        /** Why the server refuses the images in [refused]. */
+        @Volatile var refusal = SourceProblem.ServerFailed
         val server = ScriptedServer().apply {
             chapters = { ListedChapters("Seed", colours.keys.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat()) }) }
             pages = { chapter -> colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
             image = {
                 asked += it.index
-                if (it.index in refused) throw SourceFailure(SourceProblem.ServerFailed)
+                if (it.index in refused) throw SourceFailure(refusal)
                 image(it.url.toInt())
             }
         }
@@ -275,6 +278,89 @@ class SourceReadingTest {
         val reader = app.open(one.id)
         val failed = withTimeout(20_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
         assertEquals(SourceProblem.HostUnsupported.explanation(), failed.message)
+        assertEquals(emptySet(), failed.actions, "A source this device can't start offered a retry.")
+        assertNull(app.progress(one.id).position)
+    }
+
+    @Test
+    fun aSourceThatUsesTheKeiyoushiRuntimeOffersNoRetryInTheReader() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        server.pages = { throw SourceFailure(SourceProblem.RuntimeUnsupported) }
+        val reader = app.open(one.id)
+        val failed = withTimeout(20_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
+        assertEquals(SourceProblem.RuntimeUnsupported.explanation(), failed.message)
+        assertEquals(emptySet(), failed.actions)
+        assertNull(app.progress(one.id).position)
+    }
+
+    @Test
+    fun aSourceThatMayAnswerLaterOffersARetryThatOpensAtTheSavedPlace() = sourceTest {
+        val first = app()
+        val (one) = first.addedChapters(first.addSource(secrets))
+        val reader = first.open(one.id)
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+        first.close()
+
+        val answer = server.pages
+        for (problem in listOf(SourceProblem.TimedOut, SourceProblem.ServerFailed, SourceProblem.Unavailable, SourceProblem.NotPermitted)) {
+            server.pages = { throw SourceFailure(problem) }
+            val app = app()
+            app.state { it.editions.isNotEmpty() }
+            val saved = app.progress(one.id)
+            val resumed = app.open(one.id)
+            val failed = resumed.failed()
+            assertTrue(failed.problem!!.message.endsWith(problem.explanation()))
+            assertEquals(setOf(ReaderAction.Retry), failed.problem!!.actions, "$problem offered no retry.")
+            server.pages = answer
+            resumed.retry()
+            val shown = resumed.drawn()
+            assertEquals(2, shown.pages.first().number)
+            assertShows(2, shown)
+            assertEquals(saved, app.progress(one.id))
+            app.close()
+        }
+    }
+
+    @Test
+    fun aDeviceThatDeniedStartingTheSourceOffersNoRetryInTheReader() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        server.pages = { throw SourceFailure(SourceProblem.PermissionDenied) }
+        val reader = app.open(one.id)
+        val failed = withTimeout(20_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
+        assertEquals(SourceProblem.PermissionDenied.explanation(), failed.message)
+        assertEquals(emptySet(), failed.actions)
+        assertNull(app.progress(one.id).position)
+    }
+
+    @Test
+    fun anExpiredImageAddressOffersARetry() = sourceTest {
+        refused = setOf(0)
+        refusal = SourceProblem.NotPermitted
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        val problem = reader.failed().problem!!
+        assertEquals(setOf(ReaderAction.Retry), problem.actions)
+        refused = emptySet()
+        reader.retry()
+        assertShows(1, reader.drawn())
+    }
+
+    @Test
+    fun aPageItsSourceCannotProvideOffersNoRetry() = sourceTest {
+        refused = setOf(0)
+        refusal = SourceProblem.Unsupported
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        val problem = reader.failed().problem!!
+        assertEquals("Page 1: ${SourceProblem.Unsupported.explanation()}", problem.message)
+        assertEquals(emptySet(), problem.actions)
+        assertNull(app.progress(one.id).position)
     }
 
     @Test
