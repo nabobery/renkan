@@ -36,38 +36,46 @@ import kotlinx.coroutines.launch
 /**
  * The desktop's windows: the one library window, and a window for each open reader of [readers].
  * Closing the library window while a reader is open hides it, and [showLibrary] brings it back. Once
- * the library is hidden and the last reader closes, nothing is left open and the app quits.
+ * the library is hidden and the last reader closes, nothing is left open and the app quits, unless
+ * that reader's window started an action that still runs: the library window then shows with it.
  *
- * A rescan or relink the library admitted from a reader window belongs to it until that action ends
- * or the window closes. Its question shows there, and its file dialogs open over it. Everything else
- * belongs to the library window. [onForeground] runs whenever any of the windows comes to the front.
+ * A rescan or relink the library admitted from a reader window belongs to it while it is the action
+ * [currentAction] reports, until it ends or the window closes. Its question shows there, and its file
+ * dialogs open over it. Everything else belongs to the library window. [onForeground] runs whenever
+ * any of the windows comes to the front.
  *
  * Everything here runs on the window thread.
  */
 class DesktopWindows internal constructor(
     internal val readers: StateFlow<List<ReaderHandle>>,
     internal val focusRequests: Flow<ReaderHandle>,
+    private val currentAction: () -> Job?,
     private val onForeground: () -> Unit = {},
 ) {
-    constructor(library: LibraryController, onForeground: () -> Unit = {}) : this(library.readers, library.focusRequests, onForeground)
+    constructor(library: LibraryController, onForeground: () -> Unit = {}) :
+        this(library.readers, library.focusRequests, { library.runningAction }, onForeground)
 
     private val libraryVisible = MutableStateFlow(true)
     val libraryShown: StateFlow<Boolean> = libraryVisible.asStateFlow()
 
-    /** The reader window whose action the library runs, or null when the library window owns it. */
+    /** Set once quitting began, after which no window shows again. */
+    private var quitting = false
+
+    /** The reader window that started the action [action], or null when the library window owns what runs. */
     private val actionOrigin = MutableStateFlow<String?>(null)
+    internal val actionWindow: StateFlow<String?> = actionOrigin.asStateFlow()
 
     /** The action [actionOrigin] started. */
     private var action: Job? = null
 
-    /** Whether the library window presents the library's question, which it does unless a reader window that asked it is open. */
-    private val presents = MutableStateFlow(true)
-    internal val libraryPresentsQuestions: StateFlow<Boolean> = presents.asStateFlow()
+    /**
+     * The reader window whose question the library asks now, or null when the library window presents
+     * it. A window's action counts only while the library still runs it: an action admitted while the
+     * window's own one was still ending belongs to the library window.
+     */
+    internal fun questionWindow(): String? = actionOrigin.value?.takeIf { action != null && currentAction() === action }
 
-    private fun origin(id: String?) {
-        actionOrigin.value = id
-        presents.value = id == null
-    }
+    internal fun libraryPresentsQuestions(): Boolean = questionWindow() == null
 
     /** Whether each window is minimized: the library window under [LIBRARY], and each open reader window under its id. */
     private val minimizedWindows = MutableStateFlow<Map<String, Boolean>>(mapOf(LIBRARY to false))
@@ -83,8 +91,10 @@ class DesktopWindows internal constructor(
     private var lastId = 0
     private val focusOrder = ArrayList<String>()
 
-    /** Once the library is hidden and no reader is open, nothing is left to show. */
-    internal val allClosed: Flow<Boolean> = combine(libraryVisible, readers) { shown, open -> !shown && open.isEmpty() }
+    private val nothingLeft = MutableStateFlow(false)
+
+    /** Becomes true once, when the library is hidden and its last reader closed with nothing it started still running. */
+    internal val allClosed: StateFlow<Boolean> = nothingLeft.asStateFlow()
 
     /**
      * The library window asked to close. While a reader is open it hides instead and this returns
@@ -93,13 +103,32 @@ class DesktopWindows internal constructor(
     fun closeLibrary(): Boolean {
         if (readers.value.isEmpty()) return true
         libraryVisible.value = false
+        listed(readers.value)
         return false
     }
 
-    /** Shows the library window and brings it to the front. */
+    /** Shows the library window and brings it to the front, unless quitting began. */
     fun showLibrary() {
+        if (quitting) return
         libraryVisible.value = true
         raise(LIBRARY)
+    }
+
+    /** Quitting began, from the menu, the system or the last window closing, so no window shows again. */
+    fun beginQuit() {
+        quitting = true
+    }
+
+    /**
+     * The library lists [open] as its readers now. This one step decides what a closed reader window
+     * leaves: what it started passes to the library window, which shows while that action runs, and
+     * only then, with the library hidden and no reader open, is nothing left and the app quits.
+     */
+    internal fun listed(open: List<ReaderHandle>) {
+        actionOrigin.value?.let { id -> if (open.none { ids[it] == id }) handOver(id) }
+        if (quitting || libraryVisible.value || open.isNotEmpty()) return
+        quitting = true
+        nothingLeft.value = true
     }
 
     internal fun idOf(handle: ReaderHandle): String = ids.getOrPut(handle) { "reader:${++lastId}" }
@@ -125,14 +154,15 @@ class DesktopWindows internal constructor(
     /** The library admitted [action] from the reader window [id], so its question and dialogs belong to that window. */
     internal fun started(id: String, action: Job) {
         this.action = action
-        origin(id)
+        actionOrigin.value = id
+        if (readers.value.none { ids[it] == id }) handOver(id)
     }
 
     /** [action] ended. Only the action a reader window owns now gives its question and dialogs back to the library window. */
     internal fun ended(action: Job) {
         if (this.action !== action) return
         this.action = null
-        origin(null)
+        actionOrigin.value = null
     }
 
     /** What the reader window [id] started passes to the library window, which shows again while it runs. */
@@ -140,12 +170,9 @@ class DesktopWindows internal constructor(
         if (actionOrigin.value != id) return
         val running = action?.isActive == true
         action = null
-        origin(null)
+        actionOrigin.value = null
         if (running) showLibrary()
     }
-
-    /** The reader window whose question the library asks now, or null when the library window presents it. */
-    internal val questionWindow: StateFlow<String?> = actionOrigin.asStateFlow()
 
     /**
      * The id of the window the library's chapter dialogs open over now. A reader the library no longer
@@ -153,9 +180,11 @@ class DesktopWindows internal constructor(
      */
     internal fun chapterDialogOwnerId(): String {
         val id = actionOrigin.value ?: return LIBRARY
-        if (readers.value.any { ids[it] == id }) return id
-        handOver(id)
-        return LIBRARY
+        if (readers.value.none { ids[it] == id }) {
+            handOver(id)
+            return LIBRARY
+        }
+        return if (questionWindow() == id) id else LIBRARY
     }
 
     private val frames = HashMap<String, Frame>()
@@ -220,13 +249,16 @@ internal fun readerWindowTitle(edition: LibraryEdition?, reader: ChapterReader):
  * closes with its reader. Closing the window closes its reader as the library does, keeping only its
  * settled place, and Back also shows the library. A question the library asks during a rescan or
  * relink started from an open reader window shows in that window. Any other question belongs to the
- * library window, which shows again for it while hidden. [onQuit] runs once nothing is left open.
+ * library window, which shows again for it while hidden. [onQuit] runs once nothing is left open:
+ * the library is hidden and the last reader closed with no action it started still running.
  */
 @Composable
 internal fun ReaderWindows(library: LocalLibrary, windows: DesktopWindows, onQuit: () -> Unit, frame: ReaderWindowFrame) {
     val readers by windows.readers.collectAsState()
     val state by library.state.collectAsState()
-    val questionWindow by windows.questionWindow.collectAsState()
+    val actionWindow by windows.actionWindow.collectAsState()
+    // Read on every change of the library's question, so a question asked for an action admitted since goes to its own window.
+    val asking = state.question?.let { actionWindow?.let { windows.questionWindow() } }
     val saved = rememberSaveableStateHolder()
     val quit by rememberUpdatedState(onQuit)
     val actions = rememberCoroutineScope()
@@ -242,13 +274,14 @@ internal fun ReaderWindows(library: LocalLibrary, windows: DesktopWindows, onQui
         // A request that arrives after its reader closed has no window to bring forward.
         windows.focusRequests.collect { handle -> windows.openIdOf(handle)?.let(windows::raise) }
     }
+    LaunchedEffect(windows) { windows.readers.collect(windows::listed) }
     LaunchedEffect(windows) {
         windows.allClosed.first { it }
         quit()
     }
     LaunchedEffect(library, windows) {
-        combine(library.state.map { it.question != null }, windows.questionWindow, windows.libraryShown) { asked, reader, shown ->
-            asked && reader == null && !shown
+        combine(library.state.map { it.question != null }, windows.actionWindow, windows.libraryShown) { asked, _, shown ->
+            asked && windows.questionWindow() == null && !shown
         }.distinctUntilChanged().collect { orphaned -> if (orphaned) windows.showLibrary() }
     }
     for (handle in readers) {
@@ -274,7 +307,7 @@ internal fun ReaderWindows(library: LocalLibrary, windows: DesktopWindows, onQui
                 )
                 saved.SaveableStateProvider(id) {
                     frame(window) {
-                        ReaderWindowContent(reader, handle, rows, again, library, windows, asksQuestion = questionWindow == id) { action ->
+                        ReaderWindowContent(reader, handle, rows, again, library, windows, asksQuestion = asking == id) { action ->
                             started(id, action)
                         }
                     }
@@ -340,7 +373,7 @@ private fun ReaderWindowContent(
  */
 @Composable
 internal fun LibraryWindowQuestion(library: LocalLibrary, windows: DesktopWindows) {
-    val presents by windows.libraryPresentsQuestions.collectAsState()
+    val reader by windows.actionWindow.collectAsState()
     val question = library.state.collectAsState().value.question
-    if (presents && question != null) RenkanTheme(darkTheme = isSystemInDarkTheme()) { QuestionDialog(question) }
+    if (question != null && (reader == null || windows.libraryPresentsQuestions())) RenkanTheme(darkTheme = isSystemInDarkTheme()) { QuestionDialog(question) }
 }

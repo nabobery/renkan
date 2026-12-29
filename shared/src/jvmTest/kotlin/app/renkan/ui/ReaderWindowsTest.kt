@@ -127,7 +127,9 @@ class ReaderWindowsTest {
         val open = MutableStateFlow<List<ReaderHandle>>(emptyList())
         val focus = MutableSharedFlow<ReaderHandle>(extraBufferCapacity = 8)
         var foregrounds = 0
-        val windows = DesktopWindows(open, focus, onForeground = { foregrounds++ })
+        /** The action the library runs now, as [LibraryController.runningAction] reports it. */
+        var current: Job? = null
+        val windows = DesktopWindows(open, focus, currentAction = { current }, onForeground = { foregrounds++ })
         val calls = mutableListOf<String>()
         var quits = 0
         val shown = mutableListOf<ReaderWindow>()
@@ -140,7 +142,7 @@ class ReaderWindowsTest {
         fun act(call: String): Job? {
             calls += call
             if (call.startsWith("relink")) onRelink()
-            return if (admits) Job().also { actions += it } else null
+            return if (admits) Job().also { actions += it; current = it } else null
         }
 
         /** Ends every admitted action, and the activity the library shows for it. */
@@ -399,7 +401,7 @@ class ReaderWindowsTest {
         waitForIdle()
         f.ask()
         waitUntil(timeoutMillis = 5_000) { f.windows.libraryShown.value }
-        assertTrue(f.windows.libraryPresentsQuestions.value, "No window presents the question of a closed reader.")
+        assertTrue(f.windows.libraryPresentsQuestions(), "No window presents the question of a closed reader.")
         onNode(hasText("Use these pages?")).assertDoesNotExist()
     }
 
@@ -416,10 +418,10 @@ class ReaderWindowsTest {
         f.ask()
         waitForIdle()
         onAllNodes(hasText("Use these pages?")).assertCountEquals(1)
-        assertFalse(f.windows.libraryPresentsQuestions.value)
+        assertFalse(f.windows.libraryPresentsQuestions())
         asking.close()
         waitUntil(timeoutMillis = 5_000) { f.windows.libraryShown.value }
-        assertTrue(f.windows.libraryPresentsQuestions.value)
+        assertTrue(f.windows.libraryPresentsQuestions())
         onNode(hasText("Use these pages?")).assertDoesNotExist()
     }
 
@@ -663,6 +665,176 @@ class ReaderWindowsTest {
         f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking, question = LibraryQuestion("Update?", "Changed.", "Update", "Keep") {})
         waitUntil(timeoutMillis = 5_000) { f.windows.libraryShown.value }
         onNode(hasText("Update?")).assertDoesNotExist()
+    }
+
+    /** The library window beside the reader windows, presenting the library's question whenever no reader window does. */
+    private fun Fixture.withLibraryWindow(): @androidx.compose.runtime.Composable () -> Unit = {
+        Column {
+            Box(Modifier.size(320.dp, 320.dp).testTag(DesktopWindows.LIBRARY)) { LibraryWindowQuestion(library, windows) }
+            ReaderWindows(library, windows, onQuit = { quits++ }, frame = frame)
+        }
+    }
+
+    private fun rescanning(number: Int) = showing(number).copy(problem = ReaderProblem("Page $number changed.", setOf(ReaderAction.Rescan)))
+
+    private fun lastReaderClosingDuringItsActionShowsTheLibrary(button: String, view: ReaderView) = runComposeUiTest {
+        val f = Fixture()
+        val (_, asking) = f.reader("Ch. 1", "c1", view)
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        assertFalse(f.windows.closeLibrary())
+        onNode(hasText(button) and inWindow(f, asking)).performClick()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking)
+        waitForIdle()
+        f.window(asking).onCloseRequest()
+        waitForIdle()
+        assertTrue(f.windows.libraryShown.value, "The library stayed hidden while the closed window's action ran.")
+        assertEquals(0, f.quits, "The app quit while the closed window's action ran.")
+
+        val answers = mutableListOf<Boolean>()
+        f.ask(answers)
+        waitForIdle()
+        onAllNodes(hasText("Use these pages?")).assertCountEquals(1)
+        onNode(hasText("Use")).performClick()
+        assertEquals(listOf(true), answers)
+        f.finish()
+        waitForIdle()
+        assertTrue(f.actions.single().isCompleted)
+        assertTrue(f.windows.libraryShown.value)
+        assertEquals(0, f.quits, "The app quit once the action it waited for ended.")
+    }
+
+    @Test
+    fun theLastReaderClosingDuringItsRescanShowsTheLibraryWithItsQuestion() =
+        lastReaderClosingDuringItsActionShowsTheLibrary("Rescan", rescanning(1))
+
+    @Test
+    fun theLastReaderClosingDuringItsRelinkShowsTheLibraryWithItsQuestion() =
+        lastReaderClosingDuringItsActionShowsTheLibrary("Relink", relinking(1))
+
+    @Test
+    fun theLastReaderClosingWithNothingRunningQuitsOnce() = runComposeUiTest {
+        val f = Fixture()
+        val (_, reader) = f.reader("Ch. 1", "c1", relinking(1))
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        assertFalse(f.windows.closeLibrary())
+        // The window's own action already ended.
+        onNode(hasText("Relink") and inWindow(f, reader)).performClick()
+        waitForIdle()
+        f.finish()
+        waitForIdle()
+        f.window(reader).onCloseRequest()
+        waitUntil(timeoutMillis = 5_000) { f.quits == 1 }
+        waitForIdle()
+        assertEquals(1, f.quits)
+        assertFalse(f.windows.libraryShown.value, "Quitting showed the library.")
+        f.windows.showLibrary()
+        assertFalse(f.windows.libraryShown.value, "The library showed again after quitting began.")
+    }
+
+    @Test
+    fun aReaderClosingDuringItsActionBesideAnotherHandsItToTheLibrary() = runComposeUiTest {
+        val f = Fixture()
+        val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+        val (_, other) = f.reader("Ch. 2", "c2", showing(2))
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        assertFalse(f.windows.closeLibrary())
+        onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking)
+        waitForIdle()
+        f.window(asking).onCloseRequest()
+        waitForIdle()
+        assertTrue(f.windows.libraryShown.value)
+        assertEquals(listOf(other), f.open.value)
+        assertEquals(DesktopWindows.LIBRARY, f.windows.chapterDialogOwnerId())
+        f.finish()
+        waitForIdle()
+        assertEquals(0, f.quits)
+    }
+
+    @Test
+    fun quittingFromTheMenuDuringAnActionNeverShowsTheLibraryAgain() = runComposeUiTest {
+        val f = Fixture()
+        val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+        val (_, other) = f.reader("Ch. 2", "c2", showing(2))
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        assertFalse(f.windows.closeLibrary())
+        onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking)
+        waitForIdle()
+        f.windows.beginQuit()
+        // Closing the library closes its readers, the one whose action runs first, and cancels that action.
+        asking.close()
+        waitForIdle()
+        f.ask()
+        waitForIdle()
+        other.close()
+        waitForIdle()
+        assertFalse(f.windows.libraryShown.value, "Quitting showed the library again.")
+        f.finish()
+        waitForIdle()
+        assertFalse(f.windows.libraryShown.value)
+        assertEquals(0, f.quits, "The last window closing asked to quit again after quitting began.")
+    }
+
+    @Test
+    fun anActionEndingAsItsLastWindowClosesQuitsOnceWithoutShowingTheLibrary() = runComposeUiTest {
+        for (endsFirst in listOf(true, false)) {
+            val f = Fixture()
+            val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+            var composed by mutableStateOf(true)
+            setContent { if (composed) f.withLibraryWindow()() }
+            waitForIdle()
+            assertFalse(f.windows.closeLibrary())
+            onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+            f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking)
+            waitForIdle()
+            runOnUiThread {
+                if (endsFirst) f.finish()
+                f.window(asking).onCloseRequest()
+                if (!endsFirst) f.finish()
+            }
+            waitUntil(timeoutMillis = 5_000) { f.quits == 1 }
+            waitForIdle()
+            assertEquals(1, f.quits, "endsFirst=$endsFirst")
+            assertFalse(f.windows.libraryShown.value, "The library showed for an action that had ended (endsFirst=$endsFirst).")
+            composed = false
+            waitForIdle()
+        }
+    }
+
+    @Test
+    fun anActionAdmittedAfterAReaderActionClearedItsActivityBelongsToTheLibrary() = runComposeUiTest {
+        val f = Fixture()
+        val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+        f.reader("Ch. 2", "c2", showing(2))
+        setContent(f.withLibraryWindow())
+        waitForIdle()
+        assertFalse(f.windows.closeLibrary())
+        onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Relinking)
+        waitForIdle()
+        val readerAction = f.actions.single()
+        // The barrier: the library cleared the reader's activity, and its job hasn't completed yet.
+        f.rows.value = LibraryState(loaded = true)
+        waitForIdle()
+        assertTrue(readerAction.isActive)
+        // The library window starts a rescan in that gap, and it asks a question.
+        f.library.rescan()
+        f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Checking)
+        f.ask()
+        waitForIdle()
+        assertEquals(DesktopWindows.LIBRARY, f.windows.chapterDialogOwnerId(), "The library's rescan opened its dialogs over a reader window.")
+        assertTrue(f.windows.libraryPresentsQuestions())
+        onAllNodes(hasText("Use these pages?")).assertCountEquals(1)
+        waitUntil(timeoutMillis = 5_000) { f.windows.libraryShown.value }
+        readerAction.complete()
+        waitForIdle()
+        assertEquals(DesktopWindows.LIBRARY, f.windows.chapterDialogOwnerId())
+        onAllNodes(hasText("Use these pages?")).assertCountEquals(1)
     }
 
     @Test

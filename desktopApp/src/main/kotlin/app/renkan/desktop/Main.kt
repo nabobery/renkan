@@ -117,6 +117,7 @@ private fun openLibrary(data: Path) {
         var quitting by remember { mutableStateOf(false) }
         // Quitting closes the library first, so the last settled place is saved, without blocking the window.
         val quit = {
+            windows.beginQuit()
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {

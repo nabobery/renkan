@@ -278,6 +278,9 @@ class LibraryController internal constructor(
     @Volatile
     private var running: Job? = null
 
+    /** The action the library runs, or ran last, so a window can tell whether an action it started is still the current one. */
+    internal val runningAction: Job? get() = synchronized(admission) { running }
+
     /**
      * Held from reading the library's chapters until showing them, so what is shown never goes
      * back to an earlier read. Never held while waiting for an action.
