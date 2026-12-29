@@ -174,6 +174,37 @@ function run(argv) {
 EOF
 }
 
+# Sends "activate" or "quit" to the running app with PID $1. It addresses the process, never the app's path: an Apple
+# event to a path that Launch Services does not see running starts another copy of the app, with the real home and the
+# real library. Prints true when activation was asked for, and the error number of the quit event's reply, 0 for none.
+to_process() {
+    osascript -l JavaScript - "$1" "$2" <<'EOF'
+ObjC.import("AppKit");
+function run(argv) {
+  const pid = Number(argv[0]);
+  if (argv[1] === "activate") {
+    const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+    return String(!app.isNil() && app.activateWithOptions($.NSApplicationActivateAllWindows));
+  }
+  // kCoreEventClass, kAEQuitApplication: the event the Quit menu item and the Dock send.
+  const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
+  const quit = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674, 0x71756974, target, -1, 0);
+  const error = Ref();
+  const reply = quit.sendEventWithOptionsTimeoutError(0x3, 30, error);
+  if (reply.isNil()) return "send failed " + (error[0] ? error[0].code : "");
+  const code = reply.paramDescriptorForKeyword(0x6572726e);
+  return code.isNil() ? "0" : String(code.int32Value);
+}
+EOF
+}
+
+# Fails if a copy of the scratch app other than the launched one runs.
+expect_only_launched() {
+    local others
+    others=$(pgrep -f "^$(literal "$app/Contents/MacOS/Renkan")( |\$)" | grep -vx "${pid:-0}" || true)
+    [ -z "$others" ] || fail "Another copy of the scratch app runs: $(echo "$others" | tr '\n' ' ')"
+}
+
 # The PID of the process that holds a lock on the file $1, or "none". Fails when the helper cannot tell.
 holder() { python3 "$helper" holder "$1"; }
 
@@ -225,6 +256,7 @@ wait_settled() {
 launch() {
     local label=$1 window='' deadline status report
     echo "Launching $app ($label)"
+    expect_only_launched
     env -i HOME="$home" USER="$USER" LOGNAME="$USER" PATH=/usr/bin:/bin:/usr/sbin:/sbin TMPDIR="$work/tmp/" \
         JAVA_TOOL_OPTIONS="-Duser.home=\"$home\" -Djava.io.tmpdir=\"$work/tmp\"" \
         "$app/Contents/MacOS/Renkan" >"$work/$label.out.log" 2>"$work/$label.err.log" &
@@ -238,9 +270,10 @@ launch() {
         window=$(window_of "$pid")
         # A new window opens on the app's own Space, which is not on screen while another app fills the screen.
         # Activating the app, as a click on its Dock icon does, switches to it.
-        [ -n "$window" ] || osascript -e "tell application \"$app\" to activate" >/dev/null 2>&1 || true
+        [ -n "$window" ] || to_process "$pid" activate >/dev/null 2>&1 || true
     done
     echo "Renkan shows window ${window% *}, ${window#* }"
+    expect_only_launched
     if screencapture -x -o -l "${window% *}" "$work/$label.png" 2>/dev/null; then
         echo "Captured the window to $work/$label.png"
     else
@@ -272,12 +305,14 @@ launch() {
     wait_settled "$label"
 
     kill -0 "$pid" 2>/dev/null || fail "Renkan quit before it was asked to"
-    # The Quit menu item and the Dock send the same Apple event. Renkan's quit handler cancels the system's quit and
-    # closes the library before it exits itself, so the event's reply is "User canceled" (-128).
+    expect_only_launched
+    # Renkan's quit handler cancels the system's quit and closes the library before it exits itself, so the event's
+    # reply is "User canceled" (-128).
     local reply
-    reply=$(osascript -e "tell application \"$app\" to quit" 2>&1) || case "$reply" in
-        *'(-128)'*) ;;
-        *) echo "$reply"; fail "Could not ask Renkan to quit" ;;
+    reply=$(to_process "$pid" quit)
+    case "$reply" in
+        0 | -128) ;;
+        *) fail "Could not ask Renkan to quit: $reply" ;;
     esac
     deadline=$((SECONDS + 60))
     while kill -0 "$pid" 2>/dev/null; do
