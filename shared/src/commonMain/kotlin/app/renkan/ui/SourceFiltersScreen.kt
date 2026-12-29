@@ -173,7 +173,7 @@ internal fun SourceFiltersScreen(
     if (choosing != null && openChooser == null) SideEffect { choosing = null }
     val headers = buildList {
         if (browsing.saved.isNotEmpty()) add(FilterHeader.Saved)
-        if (browsing.offers == null) add(FilterHeader.Loading)
+        if (browsing.offers == null || browsing.offersProblem != null) add(FilterHeader.Loading)
         if (missing.isNotEmpty()) add(FilterHeader.Missing)
         add(FilterHeader.Limits)
     }
@@ -253,7 +253,10 @@ internal fun SourceFiltersScreen(
                         FilterHeader.Saved -> Column {
                             SavedSearches(browsing.saved, selection, sources, onSearch = onSavedSearch)
                         }
-                        FilterHeader.Loading -> Column { browsing.offersProblem?.let { FiltersProblem(it, sources) } ?: Asking() }
+                        FilterHeader.Loading -> Column {
+                            val source = state.sources.firstOrNull { it.id == browsing.source }
+                            browsing.offersProblem?.let { FiltersProblem(it, source, sources) } ?: Asking()
+                        }
                         FilterHeader.Missing -> Text(
                             "The source no longer offers: ${missing.joinToString { it.path.last().label }}. Reset the filters to search again.",
                             Modifier.semantics { liveRegion = LiveRegionMode.Polite },

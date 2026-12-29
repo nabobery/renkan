@@ -71,11 +71,14 @@ internal class IsolatedSources(
         val connection = SourceConnection(connected)
         val bound = try {
             context.bindService(Intent(context, TrialService::class.java), connection, Context.BIND_AUTO_CREATE)
-        } catch (_: SecurityException) {
-            false
+        } catch (failure: SecurityException) {
+            throw SourceFailure(SourceProblem.PermissionDenied, cause = failure)
         }
         val service = try {
-            (if (bound) withTimeoutOrNull(timeout) { connected.await() } else null) ?: throw SourceFailure(SourceProblem.Unavailable)
+            if (!bound) throw SourceFailure(SourceProblem.Unavailable)
+            withTimeoutOrNull(timeout) {
+                connected.await() ?: throw SourceFailure(SourceProblem.Unavailable)
+            } ?: throw SourceFailure(SourceProblem.TimedOut)
         } catch (failure: Throwable) {
             context.unbindService(connection)
             throw failure

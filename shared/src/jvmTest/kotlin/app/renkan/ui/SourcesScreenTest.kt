@@ -300,6 +300,80 @@ class SourcesScreenTest {
     private fun ComposeUiTest.confirmSetup() = onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog()))
 
     @Test
+    fun cancellationOffersAnotherAttemptWithoutAnErrorOrAnEmptyResult() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, problem = SourceProblem.Cancelled)),
+    ) { sources ->
+        onNodeWithText("Nothing found.").assertDoesNotExist()
+        onNodeWithText("Asking the source…").assertDoesNotExist()
+        onAllNodes(polite).assertCountEquals(0)
+        onNodeWithText("Try again").performClick()
+        assertEquals(listOf("retry"), sources.calls)
+    }
+
+    @Test
+    fun searchOffersApprovalForADeniedSiteAndNeverShowsExtensionDetail() {
+        val site = SiteOrigin.of("https://images.example")!!
+        val website = ready.copy(server = "", website = WebsiteAccess(emptyList(), asked = listOf(site)))
+        test(SourcesState(loaded = true, sources = listOf(website))) { sources ->
+            onNodeWithText("Search all sources").performClick()
+            fun show(status: PageStatus) {
+                sources.found.value = SearchState("seed", listOf(SourceResults(ready.searched(), status)))
+            }
+            show(PageStatus.Failed(SourceFailure(SourceProblem.OriginNotApproved, "private")))
+            onNodeWithText(SourceProblem.OriginNotApproved.explanation()).assertIsDisplayed()
+            onNodeWithText("private", substring = true).assertDoesNotExist()
+            onNodeWithText("Sites…").performClick()
+            onNodeWithText("Allow https://images.example").performClick()
+            onNodeWithText("Done").performClick()
+            assertTrue("allow s https://images.example" in sources.calls)
+            show(PageStatus.Failed(SourceFailure(SourceProblem.Unsupported, "private", notStarted = true)))
+            onNodeWithText(SourceProblem.HostUnsupported.explanation()).assertIsDisplayed()
+            onNodeWithText("private", substring = true).assertDoesNotExist()
+            onNodeWithText("Ask Home again").assertDoesNotExist()
+            show(PageStatus.Failed(SourceFailure(SourceProblem.RuntimeUnsupported, "private")))
+            onNodeWithText(SourceProblem.RuntimeUnsupported.explanation()).assertIsDisplayed()
+            onNodeWithText("Ask Home again").assertDoesNotExist()
+            show(PageStatus.TimedOut)
+            onNodeWithText(SourceProblem.TimedOut.explanation()).assertIsDisplayed()
+            onNodeWithText("Ask Home again").assertIsDisplayed()
+            show(PageStatus.Cancelled)
+            onNodeWithText(SourceProblem.TimedOut.explanation()).assertDoesNotExist()
+            onNodeWithText(SourceProblem.RuntimeUnsupported.explanation()).assertDoesNotExist()
+            onNodeWithText("Ask Home again").performClick()
+            assertEquals("retry s at 3", sources.calls.last())
+        }
+    }
+
+    @Test
+    fun permissionDenialDoesNotSuggestRetryingTheSameRequest() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, problem = SourceProblem.PermissionDenied)),
+    ) {
+        onNode(polite and hasText(SourceProblem.PermissionDenied.explanation())).assertIsDisplayed()
+        onNodeWithText("Try again").assertDoesNotExist()
+    }
+
+    @Test
+    fun aRuntimeRefusalStaysSpecificOnTheSourceListAndAnOpenTitle() = test(
+        SourcesState(loaded = true, sources = listOf(ready.copy(standing = SourceStanding.RuntimeUnsupported))),
+    ) { sources ->
+        onNodeWithText("Unsupported").assertIsDisplayed()
+        sources.state.update { it.copy(browsing = Browsing(ready.id, opened = OpenedTitle(seed))) }
+        onNode(polite and hasText("Keiyoushi Runtime", substring = true)).assertIsDisplayed()
+        onNodeWithText("Try again").assertDoesNotExist()
+    }
+
+    @Test
+    fun unavailableAndUnsupportedActionsDoNotOfferBlindRetries() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, problem = SourceProblem.Unavailable)),
+    ) { sources ->
+        onNodeWithText(SourceProblem.Unavailable.explanation()).assertIsDisplayed()
+        onNodeWithText("Try again").assertDoesNotExist()
+        sources.state.update { it.copy(browsing = Browsing(ready.id, opened = OpenedTitle(seed, problem = SourceProblem.Unsupported))) }
+        onNodeWithText("This source doesn't support listing chapters.").assertIsDisplayed()
+        onNodeWithText("Try again").assertDoesNotExist()
+    }
+
+    @Test
     fun changingAnotherSourceKeepsTheKeyWithTheChosenAccount() = test(
         SourcesState(loaded = true, sources = listOf(ready, work.copy(standing = SourceStanding.Off))),
     ) { sources ->
@@ -1247,7 +1321,7 @@ class SourcesScreenTest {
         val state = SourcesState(loaded = true, sources = listOf(ready, work))
         val sources = FakeSources(state)
         val first = SourceResults(ready.searched(), PageStatus.More, titles.take(4), pages = 1)
-        val failed = SourceResults<SearchedSource, ListedTitle>(work.searched(), PageStatus.Failed(SourceFailure(SourceProblem.TimedOut)))
+        val failed = SourceResults<SearchedSource, ListedTitle>(work.searched(), PageStatus.TimedOut)
         var found by mutableStateOf(SearchState("journey", listOf(first, failed)))
         setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
@@ -1314,7 +1388,7 @@ class SourcesScreenTest {
         val title = seed.copy(title = "The long journey to the mountain beyond the forest")
         val state = SourcesState(loaded = true, sources = listOf(long))
         val sources = FakeSources(state)
-        val failed = PageStatus.Failed(SourceFailure(SourceProblem.TimedOut))
+        val failed = PageStatus.TimedOut
         val found = SearchState("forest", listOf(SourceResults(long.searched(), failed, listOf(title))))
         var browse by mutableStateOf(true)
         setContent {

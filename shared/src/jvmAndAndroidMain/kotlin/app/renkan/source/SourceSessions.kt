@@ -4,6 +4,7 @@ import app.renkan.activation.PackageTrial
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -337,12 +338,17 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
                 if (attempt.unwanted) return null
                 coroutineScope {
                     // Made ready in it, so whoever no longer wants the source need not wait for that either.
-                    val job = launch(start = CoroutineStart.LAZY) { source = runner.start(start()) }
+                    val job = async(start = CoroutineStart.LAZY) { source = runner.start(start()) }
                     synchronized(lock) {
                         attempt.starting = job
                         if (attempt.unwanted) job.cancel()
                     }
-                    job.join()
+                    try {
+                        job.await()
+                    } catch (cancelled: CancellationException) {
+                        ensureActive()
+                        if (!synchronized(lock) { attempt.unwanted }) throw cancelled
+                    }
                 }
             } catch (failure: Throwable) {
                 try {

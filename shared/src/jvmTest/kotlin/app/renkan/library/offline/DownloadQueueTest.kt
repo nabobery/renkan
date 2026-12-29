@@ -239,6 +239,19 @@ class DownloadQueueTest {
     }
 
     @Test
+    fun anAbsentDesktopHostLeavesAnUnspentSourceWait() = queueTest {
+        val (one) = chapters(source())
+        downloads = DesktopDownloadSource
+        enqueue(one)
+        start()
+        val waiting = DownloadStatus.Waiting(DownloadWait.SourceUnavailable)
+        withTimeout(3.seconds) { untilStatus(one, waiting) }
+        assertEquals(waiting to 0, request(one)?.let { it.status to it.attempts })
+        assertTrue(pageWaits.isEmpty())
+        assertTrue(queueWaits.isEmpty())
+    }
+
+    @Test
     fun aSourceWhoseExtensionChangedWaitsAsUnavailable() = queueTest {
         val source = source()
         val (one) = chapters(source)
