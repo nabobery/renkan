@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onParent
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -38,6 +40,7 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.ReaderHandle
+import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
@@ -60,6 +63,8 @@ import java.nio.file.Paths
 import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -87,7 +92,11 @@ class ReaderWindowsTest {
     )
 
     /** A reader's place in the registry, which closing takes it out of as the library does. */
-    private class FakeHandle(reader: ChapterReader, private val open: MutableStateFlow<List<ReaderHandle>>) : ReaderHandle {
+    private class FakeHandle(
+        reader: ChapterReader,
+        private val open: MutableStateFlow<List<ReaderHandle>>,
+        private val act: (String) -> Job?,
+    ) : ReaderHandle {
         override val reader = MutableStateFlow<ChapterReader?>(reader)
         override val unlisted = MutableStateFlow<LibraryEdition?>(null)
         override val downloadAgain = MutableStateFlow<DownloadAgainState?>(null)
@@ -101,6 +110,8 @@ class ReaderWindowsTest {
             return neighbour
         }
 
+        override fun rescan() = act("rescan")
+        override fun relink(chapterId: ChapterId) = act("relink ${chapterId.value}")
         override fun useNewPages(chapterId: ChapterId) = Unit
         override fun downloadAgain(chapterId: ChapterId) = Unit
 
@@ -120,15 +131,32 @@ class ReaderWindowsTest {
         val calls = mutableListOf<String>()
         var quits = 0
         val shown = mutableListOf<ReaderWindow>()
+        /** Whether the library admits the next action a reader asks for, as it does while none runs. */
+        var admits = true
+
+        /** Each action the library admitted, which runs until it is completed. */
+        val actions = mutableListOf<CompletableJob>()
+
+        fun act(call: String): Job? {
+            calls += call
+            if (call.startsWith("relink")) onRelink()
+            return if (admits) Job().also { actions += it } else null
+        }
+
+        /** Ends every admitted action, and the activity the library shows for it. */
+        fun finish() {
+            actions.forEach { it.complete() }
+            rows.value = rows.value.copy(activity = null, question = null)
+        }
+
         val library: LocalLibrary = object : LocalLibrary by unsupported() {
             override val state = rows
             override fun rescan() {
-                calls += "rescan"
+                act("rescan")
             }
 
             override fun relink(chapterId: ChapterId) {
-                calls += "relink ${chapterId.value}"
-                onRelink()
+                act("relink ${chapterId.value}")
             }
 
             override fun cancel() {
@@ -140,7 +168,7 @@ class ReaderWindowsTest {
 
         fun reader(title: String, chapter: String, view: ReaderView): Pair<FakeReader, FakeHandle> {
             val reader = FakeReader(title, view, ChapterId(chapter))
-            val handle = FakeHandle(reader, open)
+            val handle = FakeHandle(reader, open, ::act)
             open.update { it + handle }
             return reader to handle
         }
@@ -412,7 +440,8 @@ class ReaderWindowsTest {
                 setContent {
                     Column {
                         Box(Modifier.size(320.dp, 320.dp).testTag(DesktopWindows.LIBRARY)) {
-                            RenkanApp(library, darkTheme = false, libraryQuestions = f.windows.libraryPresentsQuestions.collectAsState().value)
+                            RenkanApp(library, darkTheme = false, libraryQuestions = false)
+                            LibraryWindowQuestion(library, f.windows)
                         }
                         ReaderWindows(library, f.windows, onQuit = {}, frame = f.frame)
                     }
@@ -445,10 +474,14 @@ class ReaderWindowsTest {
         val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
         val (_, other) = f.reader("Ch. 2", "c2", showing(2))
         val lookup = CompletableDeferred<Unit>()
-        val owners = mutableListOf<String>()
-        val picking = CoroutineScope(Dispatchers.Default)
-        f.onRelink = { picking.launch { lookup.await(); owners += f.windows.chapterDialogOwnerId() } }
-        setContent { Column { ReaderWindows(f.library, f.windows, onQuit = {}, frame = f.frame) } }
+        val owner = CompletableDeferred<String>()
+        var windowThread: CoroutineScope? = null
+        // The dialog asks for its owner on the window thread once the gated lookup ends, as the picker does.
+        f.onRelink = { checkNotNull(windowThread).launch { lookup.await(); owner.complete(f.windows.chapterDialogOwnerId()) } }
+        setContent {
+            windowThread = rememberCoroutineScope()
+            Column { ReaderWindows(f.library, f.windows, onQuit = {}, frame = f.frame) }
+        }
         waitForIdle()
         assertEquals(DesktopWindows.LIBRARY, f.windows.chapterDialogOwnerId(), "A dialog nothing asked for opened over a reader.")
         onNode(hasText("Relink") and inWindow(f, asking)).performClick()
@@ -457,13 +490,102 @@ class ReaderWindowsTest {
         f.windows.focused(DesktopWindows.LIBRARY)
         f.windows.focused(f.windows.idOf(other))
         lookup.complete(Unit)
-        waitUntil(timeoutMillis = 5_000) { owners.isNotEmpty() }
-        assertEquals(listOf(f.windows.idOf(asking)), owners, "The picker followed focus instead of the window that asked.")
+        waitUntil(timeoutMillis = 5_000) { owner.isCompleted }
+        assertEquals(f.windows.idOf(asking), runBlocking { owner.await() }, "The picker followed focus instead of the window that asked.")
 
-        f.rows.value = LibraryState(loaded = true)
+        f.finish()
         waitForIdle()
         assertEquals(DesktopWindows.LIBRARY, f.windows.chapterDialogOwnerId(), "The finished action kept its window for later dialogs.")
-        picking.cancel()
+    }
+
+    @Test
+    fun aQuestionHandedToTheHiddenLibraryShowsOnceWhereverTheLibraryWindowIs() = libraryTest { path ->
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = LibraryController(path, PackageFormat.Apk, PathDocuments(), noPicks, NoGrants, scope)
+        try {
+            withTimeout(10_000) { controller.state.first { it.loaded } }
+            val settings = SettingsController({ controller.openDatabase() }, scope)
+            val f = Fixture()
+            val library = object : LocalLibrary by controller {
+                override val state = f.rows
+            }
+            runComposeUiTest {
+                val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+                f.reader("Ch. 2", "c2", showing(2))
+                setContent {
+                    Column {
+                        Box(Modifier.size(360.dp, 640.dp).testTag(DesktopWindows.LIBRARY)) {
+                            RenkanApp(library, settings = settings, darkTheme = false, libraryQuestions = false)
+                            LibraryWindowQuestion(library, f.windows)
+                        }
+                        ReaderWindows(library, f.windows, onQuit = {}, frame = f.frame)
+                    }
+                }
+                onNode(hasText("More") and hasClickAction()).performClick()
+                onNode(hasText("Settings") and hasClickAction()).performClick()
+                onNode(hasContentDescription("Back")).assertExists()
+                assertFalse(f.windows.closeLibrary())
+                onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+                f.rows.value = LibraryState(loaded = true, activity = LibraryActivity.Relinking)
+                waitForIdle()
+                asking.close()
+                waitForIdle()
+                f.ask()
+                waitUntil(timeoutMillis = 5_000) { f.windows.libraryShown.value }
+                onNode(hasContentDescription("Back")).assertExists()
+                onAllNodes(hasText("Use these pages?")).assertCountEquals(1)
+            }
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun anActionTheLibraryRefusedLeavesTheRunningOneWithTheWindowThatStartedIt() = runComposeUiTest {
+        val f = Fixture()
+        val (_, first) = f.reader("Ch. 1", "c1", relinking(1))
+        val (_, second) = f.reader("Ch. 2", "c2", relinking(2))
+        setContent { Column { ReaderWindows(f.library, f.windows, onQuit = {}, frame = f.frame) } }
+        waitForIdle()
+        // The library never shows the first action running, so the second window still offers to relink when it is clicked.
+        onNode(hasText("Relink") and inWindow(f, first)).performClick()
+        f.admits = false
+        onNode(hasText("Relink") and inWindow(f, second)).performClick()
+        waitForIdle()
+        assertEquals(listOf("relink c1", "relink c2"), f.calls)
+        assertEquals(f.windows.idOf(first), f.windows.chapterDialogOwnerId(), "A refused action took the running one's window.")
+
+        // The first action ends only once the second, which the library admitted after it, began.
+        val ended = f.actions.single()
+        f.admits = true
+        onNode(hasText("Relink") and inWindow(f, second)).performClick()
+        waitForIdle()
+        assertEquals(f.windows.idOf(second), f.windows.chapterDialogOwnerId())
+        ended.complete()
+        waitForIdle()
+        assertEquals(f.windows.idOf(second), f.windows.chapterDialogOwnerId(), "An earlier action's end cleared a later action's window.")
+        f.finish()
+        waitForIdle()
+        assertEquals(DesktopWindows.LIBRARY, f.windows.chapterDialogOwnerId())
+    }
+
+    @Test
+    fun aDialogAskedForWhileItsWindowClosesOpensOverTheLibraryShownAgain() = runComposeUiTest {
+        val f = Fixture()
+        val (_, asking) = f.reader("Ch. 1", "c1", relinking(1))
+        f.reader("Ch. 2", "c2", showing(2))
+        setContent { Column { ReaderWindows(f.library, f.windows, onQuit = {}, frame = f.frame) } }
+        assertFalse(f.windows.closeLibrary())
+        onNode(hasText("Relink") and inWindow(f, asking)).performClick()
+        waitForIdle()
+        val (owner, shown) = runOnUiThread {
+            // The library took the reader out, and its window isn't gone yet.
+            f.open.update { it - asking }
+            f.windows.chapterDialogOwnerId() to f.windows.libraryShown.value
+        }
+        assertEquals(DesktopWindows.LIBRARY, owner, "The dialog opened over a reader window that is closing.")
+        assertTrue(shown, "The library the dialog falls back to stayed hidden.")
     }
 
     @Test

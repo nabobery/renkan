@@ -25,7 +25,8 @@ import java.awt.event.WindowEvent
 
 /**
  * The library window, with [content], and a window for each reader of [library] beside it, as
- * [DesktopWindows] arranges them. [onQuit] runs when the library window closes with no reader open,
+ * [DesktopWindows] arranges them. The library window shows the library's question over [content],
+ * which shows none itself, whenever no reader window presents it. [onQuit] runs when the library window closes with no reader open,
  * or the last window closes. [onShown] says whether any window shows, neither hidden nor minimized.
  */
 @Composable
@@ -50,6 +51,7 @@ fun ApplicationScope.LibraryWindows(
     ) {
         Tracked(windows, DesktopWindows.LIBRARY, window, state)
         content()
+        LibraryWindowQuestion(library, windows)
     }
     ReaderWindows(library, windows, onQuit) { reader, readerContent ->
         val readerState = rememberWindowState(size = DpSize(720.dp, 900.dp))

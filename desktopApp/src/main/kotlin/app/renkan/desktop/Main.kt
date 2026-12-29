@@ -156,7 +156,7 @@ private fun openLibrary(data: Path) {
                     schedule = schedule,
                     exports = exports,
                     downloads = downloads.controller.collectAsState().value,
-                    libraryQuestions = windows.libraryPresentsQuestions.collectAsState().value,
+                    libraryQuestions = false,
                 )
             }
         }
