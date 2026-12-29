@@ -149,7 +149,10 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * the others are still checked. A page newly on show that still needs reading, as after choosing
  * another layout at the end, stops the checks so they never keep the chapter's reads from it, and
  * the next frame that draws the end checks the pages still without evidence. Checks never overlap,
- * even while a cancelled one finishes a decode.
+ * even while a cancelled one finishes a decode. In a column, a frame drawn while the person still
+ * scrolls completes nothing: [settle] completes the chapter from the latest such frame, so a release
+ * needs no frame after it, unless the view left the end, was laid out again or lost its bands since.
+ * Closing first saves neither that place nor the completion.
  * Nothing is asked of a chapter's source only to complete it, so there the checks read just the
  * pages that failed before a [retry]. Of a download they also read the pages in its files, once the
  * files were looked up again, and a complete download completes as a file does. While the person
@@ -223,6 +226,12 @@ class ReaderSession internal constructor(
 
     /** The person's own input brought the view to the end of the chapter, and it stayed there. */
     private var arrived = false
+
+    /** The person scrolled the column since the last [settle], so neither the place nor a completion it earns is saved yet. */
+    private var unsettled = false
+
+    /** What the latest frame drawn while [unsettled] showed, from which [settle] completes the chapter without another frame. */
+    private var heldFrame: FrameFacts? = null
 
     /** The person wants no read mark offered before they reach the end again. */
     private var declinedReadMark = false
@@ -365,6 +374,7 @@ class ReaderSession internal constructor(
                 heldAtEnd = false
                 withdrawClaimedPlace()
             }
+            unsettled = true
             by
         }
         refresh()
@@ -375,7 +385,11 @@ class ReaderSession internal constructor(
         val update = synchronized(lock) {
             val chapter = chapter
             if (!saving || closed || chapter == null) return
-            if (moved) placeToSave(chapter) else failedSave ?: return
+            val held = heldFrame
+            unsettled = false
+            heldFrame = null
+            val completes = held != null && completion?.onFrame(held.copy(atFinalEdge = atEnd() == true, arrivedByUser = arrived)) == true
+            if (moved || completes) placeToSave(chapter) else failedSave ?: return
         }
         saves.trySend(update)
     }
@@ -389,6 +403,7 @@ class ReaderSession internal constructor(
             this.mode = mode
             this.direction = shownDirection
             layoutKnown = true
+            unsettled = false
             relayout()
             val chapter = chapter?.takeIf { saving && !heldAtEnd && !jumpedToClaim }
             if (chapter == null) {
@@ -448,6 +463,12 @@ class ReaderSession internal constructor(
             // A chapter read before keeps its completion, so its pages need no checks.
             if (completion.completed) return
             val facts = FrameFacts(terminalDrawn = endShown, atFinalEdge = atEnd() ?: return, arrivedByUser = arrived)
+            if (unsettled) {
+                // The completion this frame earns waits, with the place, for the scrolling to settle.
+                heldFrame = facts
+                if (facts.terminalDrawn && facts.atFinalEdge && facts.arrivedByUser) checkPagesWithoutEvidence(chapter, completion)
+                return
+            }
             if (!completion.onFrame(facts)) {
                 if (facts.terminalDrawn && facts.atFinalEdge && facts.arrivedByUser) checkPagesWithoutEvidence(chapter, completion)
                 return
@@ -615,6 +636,7 @@ class ReaderSession internal constructor(
     /** The view is no longer at the end, so the person must reach it again, and checks for it stop. Called under lock. */
     private fun leaveTheEnd() {
         arrived = false
+        heldFrame = null
         declinedReadMark = false
         checked = false
         checks?.cancel()
@@ -848,6 +870,7 @@ class ReaderSession internal constructor(
         checks?.cancel()
         checks = null
         endShown = false
+        heldFrame = null
         (state.value as? ReaderView.Showing)?.let { shown -> state.value = shown.copy(pages = shown.pages.map { if (it.number - 1 in except) it else it.copy(tiles = emptyList()) }, frame = ++frame) }
     }
 
@@ -893,6 +916,7 @@ class ReaderSession internal constructor(
         layout = null
         paged = null
         endShown = false
+        heldFrame = null
     }
 
     /**

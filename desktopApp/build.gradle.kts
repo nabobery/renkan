@@ -27,9 +27,13 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi)
             packageName = "Renkan"
-            packageVersion = "1.0.0"
+            packageVersion = providers.gradleProperty("renkan.packageVersion").getOrElse("1.0.0")
             macOS {
                 bundleID = "app.renkan"
+            }
+            windows {
+                // Never change it: Windows Installer does not treat an MSI with another upgrade code as an upgrade of earlier releases. See ADR 0045.
+                upgradeUuid = "fb1caa8e-ab62-42f6-a692-9d3bc74ad691"
             }
         }
     }

@@ -5,7 +5,6 @@ import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import java.io.Closeable
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -38,17 +37,17 @@ internal object SourceProtocol {
  * One end of a pair of connected sockets. Unlike a pipe, [close] wakes a thread blocked on either
  * end, whichever process it is in, so nothing that stalls can hold up who waits for it.
  */
-internal class Line(private val end: ParcelFileDescriptor) : Closeable {
+internal class Line(private val end: ParcelFileDescriptor) : SourceLine {
     private var closed = false
 
-    val input: InputStream = object : InputStream() {
+    override val input: InputStream = object : InputStream() {
         private val stream = FileInputStream(end.fileDescriptor)
         override fun read(): Int = stream.read()
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int = stream.read(bytes, offset, length)
         override fun close() = this@Line.close()
     }
 
-    val output: OutputStream = object : OutputStream() {
+    override val output: OutputStream = object : OutputStream() {
         private val stream = FileOutputStream(end.fileDescriptor)
         override fun write(byte: Int) = stream.write(byte)
         override fun write(bytes: ByteArray, offset: Int, length: Int) = stream.write(bytes, offset, length)

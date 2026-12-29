@@ -46,10 +46,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -232,11 +234,11 @@ private fun AddRepositoryDialog(onAdd: (String) -> Unit, onDismiss: () -> Unit) 
 }
 
 @Composable
-internal fun RepositoryCard(repository: SourceRepository, repositories: SourceRepositories, onOpen: (() -> Unit)?) {
+internal fun RepositoryCard(repository: SourceRepository, repositories: SourceRepositories, onOpen: (() -> Unit)?, clock: Clock = Clock.System) {
     Surface(Modifier.repositoryContent(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(repository.title(), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-            RepositoryStatus(repository)
+            RepositoryStatus(repository, clock)
             RepositoryActions(repository, repositories, onOpen)
         }
     }
@@ -244,8 +246,8 @@ internal fun RepositoryCard(repository: SourceRepository, repositories: SourceRe
 
 /** Where [repository] comes from, what it published last and how its last refresh went. */
 @Composable
-private fun RepositoryStatus(repository: SourceRepository) {
-    val now = currentMinute()
+private fun RepositoryStatus(repository: SourceRepository, clock: Clock) {
+    val now = currentMinute(clock, repository.refreshedAt, repository.failure?.at)
     val offsetAt = LocalUtcOffset.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("From ${repository.origin}", style = MaterialTheme.typography.bodyMedium)
@@ -271,17 +273,24 @@ private fun RepositoryStatus(repository: SourceRepository) {
         repository.failure?.let { failure ->
             val needsApproval = failure.reason == RefreshProblem.NeedsApproval
             if (!needsApproval || !repository.enabled || (repository.question == null && !repository.refreshing)) {
-                val whenFailed = readAgo(failure.at, now, offsetAt)
                 val reason = if (needsApproval && !repository.enabled) "It needed your approval." else failure.reason.explanation()
+                // The time stays out of the announced text so its minute ticks are not read out; a new failure replaces the node and is.
+                key(failure.at) {
+                    Text(
+                        text = if (repository.enabled && repository.published != null) {
+                            "Last refresh failed. $reason The last list is still available."
+                        } else {
+                            "Last refresh failed. $reason"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
                 Text(
-                    text = if (repository.enabled && repository.published != null) {
-                        "Last refresh failed: $whenFailed. $reason The last list is still available."
-                    } else {
-                        "Last refresh failed: $whenFailed. $reason"
-                    },
+                    "Failed: ${readAgo(failure.at, now, offsetAt)}",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -406,11 +415,15 @@ internal fun RefreshProblem.explanation(what: String = "list"): String = when (t
     RefreshProblem.NotStored -> "The new $what couldn't be saved on this device."
 }
 
-/** The time now, updated every minute. */
+/** The time now, updated every minute and at once when any of [shown] changes, so a time just recorded never reads as a future date. */
 @Composable
-private fun currentMinute(): Instant = produceState(Clock.System.now()) {
-    while (true) {
-        delay(1.minutes)
-        value = Clock.System.now()
+private fun currentMinute(clock: Clock, vararg shown: Any?): Instant {
+    var now by remember(clock, *shown) { mutableStateOf(clock.now()) }
+    LaunchedEffect(clock, *shown) {
+        while (true) {
+            delay(1.minutes)
+            now = clock.now()
+        }
     }
-}.value
+    return now
+}

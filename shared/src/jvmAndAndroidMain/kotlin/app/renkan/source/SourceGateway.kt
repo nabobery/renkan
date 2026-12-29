@@ -64,10 +64,14 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -129,6 +133,12 @@ class SourceGateway(
 
     /** Runs once a write was checked against the source's account, before it is stored, so tests can change something then. */
     internal var beforeAccountWrite: suspend () -> Unit = {}
+
+    /** How long the gateway waits before it asks a key store that could not answer again. The last wait repeats. */
+    internal var keyStoreRetries: List<Duration> = listOf(15.seconds, 1.minutes, 5.minutes)
+
+    /** The sources whose key store the gateway asks again until it answers. */
+    private val awaitingKeyStore: MutableSet<SourceInstanceId> = ConcurrentHashMap.newKeySet()
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
@@ -515,6 +525,8 @@ class SourceGateway(
                 val session = siteSessions.open(source)
                 CurrentAccount(session.token, session.isTokenUnsaved, session)
             }
+        } catch (failure: SourceSecretsUnavailableException) {
+            throw keyStoreFailure(source, failure)
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.Unavailable, cause = failure)
         }
@@ -992,14 +1004,47 @@ class SourceGateway(
 
     private suspend fun secret(source: SourceInstanceId): String = try {
         secrets.read(source)
+    } catch (failure: SourceSecretsUnavailableException) {
+        throw keyStoreFailure(source, failure)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }?.let(ServerKey::decode)?.key ?: throw SourceFailure(SourceProblem.SignInNeeded)
 
     private suspend fun siteSession(source: SourceInstanceId): SiteSession = try {
         siteSessions.open(source)
+    } catch (failure: SourceSecretsUnavailableException) {
+        throw keyStoreFailure(source, failure)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
+    }
+
+    /**
+     * A key store that could not answer keeps what the person signed in with, so it is no reason to sign in again. The
+     * source can't be started for anything until the store answers, and nothing kept is deleted or replaced meanwhile.
+     * The store is asked again after each of [keyStoreRetries] until it answers, which counts as a source change.
+     */
+    private fun keyStoreFailure(source: SourceInstanceId, failure: SourceSecretsUnavailableException): SourceFailure {
+        if (awaitingKeyStore.add(source)) sessions.scope.launch { awaitKeyStore(source) }
+        return SourceFailure(failure.problem.sourceProblem, cause = failure, notStarted = true)
+    }
+
+    private suspend fun awaitKeyStore(source: SourceInstanceId) {
+        try {
+            var asked = 0
+            while (true) {
+                delay(keyStoreRetries[minOf(asked++, keyStoreRetries.lastIndex)])
+                try {
+                    secrets.read(source)
+                    break
+                } catch (_: SourceSecretsUnavailableException) {
+                } catch (_: IOException) {
+                    break
+                }
+            }
+        } finally {
+            awaitingKeyStore.remove(source)
+        }
+        mutableSourceChanges.update { it + 1 }
     }
 
     /** The sites [source] may use with [session], which the source that starts now gets in place of the one before. */

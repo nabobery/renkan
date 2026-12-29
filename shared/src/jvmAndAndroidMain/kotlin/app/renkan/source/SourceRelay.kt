@@ -1,0 +1,231 @@
+package app.renkan.source
+
+import app.renkan.library.index.RemotePageImage
+import app.renkan.source.SourceWire.text
+import java.io.Closeable
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Closing the line must release blocked reads and writes, even from another thread. */
+internal interface SourceLine : Closeable {
+    val input: InputStream
+    val output: OutputStream
+}
+
+internal enum class SourceCall { Popular, Latest, Search, Chapters, Pages, Image, Abilities, Cover }
+
+internal interface SourceGuest {
+    val died: Boolean
+    fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine
+    fun cancel(number: Int)
+    suspend fun end()
+}
+
+/** Runs the parent side of one source. Its guest can ask for fetches even while opening. */
+internal class SourceRelay(
+    private val guest: SourceGuest,
+    private val broker: SourceBroker,
+    private val callTimeout: Duration,
+    private val imageDeadline: suspend (Duration) -> Unit,
+    private val unreadDeadline: suspend (Duration) -> Unit = { delay(it) },
+    private val endContext: CoroutineContext = EmptyCoroutineContext,
+) : RunningSource {
+    private val fetching = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Guarded by itself, as is [admitting]. */
+    private val fetches = HashMap<Int, Fetch>()
+    private var admitting = true
+    private val numbers = AtomicInteger()
+
+    @Volatile
+    private var lost = false
+
+    override val ended: Boolean get() = lost || guest.died
+
+    /** A request under way and the line for its answer, which the source may never read. */
+    private class Fetch(val exchange: SourceBroker.Exchange, val line: SourceLine) {
+        fun end() {
+            exchange.cancel()
+            line.close()
+        }
+    }
+
+    fun fetch(number: Int, requestBytes: ByteArray?, line: SourceLine) {
+        val request = requestBytes?.let(FetchRequest::read)
+        val fetch = request?.let { Fetch(broker.Exchange(it), line) }
+        if (fetch == null || !admit(number, fetch)) {
+            line.close()
+            return
+        }
+        fetching.launch {
+            // The broker ends a server that stalls, and this a source that does not read.
+            val limit = launch {
+                unreadDeadline(broker.deadline + UNREAD_GRACE)
+                fetch.end()
+            }
+            fetch.exchange.run(line.output)
+            limit.cancel()
+        }.invokeOnCompletion {
+            synchronized(fetches) { fetches -= number }
+            line.close()
+        }
+    }
+
+    fun abort(number: Int) {
+        synchronized(fetches) { fetches[number] }?.end()
+    }
+
+    private fun admit(number: Int, fetch: Fetch): Boolean = synchronized(fetches) {
+        (admitting && number !in fetches && fetches.size < MAX_FETCHES).also { if (it) fetches[number] = fetch }
+    }
+
+    suspend fun awaitOpen(line: SourceLine, timeout: Duration) {
+        line.use {
+            withTimeoutOrNull(timeout) { line.read { FramedInput(line.input).readAtMost(1) } } ?: throw SourceFailure(SourceProblem.TimedOut)
+        }
+    }
+
+    override suspend fun abilities(): SourceAbilities = call(SourceCall.Abilities, ByteArray(0), SourceWire::abilities)
+
+    override suspend fun titles(query: SourceQuery, page: Int): ListedTitles = when (query) {
+        SourceQuery.Popular -> call(SourceCall.Popular, SourceWire.bytes { writeInt(page) }, SourceWire::titles)
+        SourceQuery.Latest -> call(SourceCall.Latest, SourceWire.bytes { writeInt(page) }, SourceWire::titles)
+        is SourceQuery.Search -> call(SourceCall.Search, SourceWire.write(query, page), SourceWire::titles)
+    }
+
+    override suspend fun chapters(title: ListedTitle): ListedChapters = call(SourceCall.Chapters, SourceWire.bytes { text(title.key); text(title.title) }, SourceWire::chapters)
+
+    override suspend fun pages(chapter: ListedChapter): List<SourcePage> = call(SourceCall.Pages, SourceWire.write(chapter), SourceWire::pages)
+
+    override suspend fun image(page: SourcePage): RemotePageImage = image(SourceCall.Image, SourceWire.write(listOf(page)))
+
+    override suspend fun cover(address: String): RemotePageImage = image(SourceCall.Cover, SourceWire.bytes { text(address) })
+
+    private suspend fun image(kind: SourceCall, argument: ByteArray): RemotePageImage {
+        val started = TimeSource.Monotonic.markNow()
+        var body: ImageBody? = null
+        try {
+            return exchange(kind, argument) { number, line ->
+                val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
+                RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()).also { body = it }, length.takeIf { it >= 0 })
+            }
+        } catch (failure: Throwable) {
+            // It was there, but nobody is left to close it.
+            body?.close()
+            throw failure
+        }
+    }
+
+    /** The rest of the answer to call [number], which must arrive within the time [left]. Closing it early ends the call. */
+    private inner class ImageBody(private val number: Int, private val line: SourceLine, left: Duration) : InputStream() {
+        private val body = FramedInput(line.input)
+
+        /** How it ended, which the first to say so decides. */
+        private val end = AtomicReference<ImageEnd?>(null)
+
+        private val limit = fetching.launch {
+            imageDeadline(left)
+            if (!end.compareAndSet(null, ImageEnd.Late)) return@launch
+            lost = true
+            abandon(number, line)
+        }
+
+        override fun read(): Int = timed { body.read() }
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int = timed { body.read(bytes, offset, length) }
+
+        private inline fun timed(read: () -> Int): Int = try {
+            read().also { if (it == -1 && end.compareAndSet(null, ImageEnd.Whole)) limit.cancel() }
+        } catch (failure: IOException) {
+            throw if (end.get() == ImageEnd.Late) SourceFailure(SourceProblem.TimedOut, cause = failure) else failure
+        }
+
+        override fun close() {
+            limit.cancel()
+            if (end.compareAndSet(null, ImageEnd.Closed)) abandon(number, line) else line.close()
+        }
+    }
+
+    private suspend fun <T : Any> call(kind: SourceCall, argument: ByteArray, read: (ByteArray) -> T?): T = exchange(kind, argument) { _, line ->
+        line.use { read(FramedInput(it.input).readAtMost(SourceWire.MAX_ANSWER_BYTES)) ?: throw SourceFailure(SourceProblem.Failed, "Its answer is not one Renkan can read.") }
+    }
+
+    /**
+     * Asks for [kind] and [reads][read] the answer. However the caller stops waiting, the call ends and
+     * the line closes. One without its whole answer in time may go on regardless, so its process is not used again.
+     */
+    private suspend fun <T> exchange(kind: SourceCall, argument: ByteArray, read: (Int, SourceLine) -> T): T {
+        if (ended) throw SourceFailure(SourceProblem.Failed, "The extension has ended.")
+        val number = numbers.incrementAndGet()
+        val line = guest.call(number, kind, argument)
+        var answered = false
+        try {
+            return withTimeoutOrNull(callTimeout) { line.read { read(number, line) } }?.also { answered = true } ?: run {
+                lost = true
+                throw SourceFailure(SourceProblem.TimedOut)
+            }
+        } finally {
+            if (!answered) abandon(number, line)
+        }
+    }
+
+    private fun abandon(number: Int, line: SourceLine) {
+        line.close()
+        runCatching { guest.cancel(number) }
+    }
+
+    /** Runs [block], which blocks on this line, and closes the line to release it when the caller is cancelled. */
+    private suspend fun <T> SourceLine.read(block: () -> T): T = coroutineScope {
+        val reading = async(Dispatchers.IO) { runCatching(block) }
+        try {
+            reading.await()
+        } catch (failure: CancellationException) {
+            close()
+            throw failure
+        }
+    }.getOrElse { failure ->
+        if (failure is SourceFailure) throw failure
+        if (failure !is IOException) throw failure
+        // Answers say how they ended, so a line that just stops means the process did.
+        lost = true
+        throw SourceFailure(SourceProblem.Failed, "The extension ended unexpectedly.", failure)
+    }
+
+    override suspend fun end() = withContext(endContext + NonCancellable) {
+        lost = true
+        synchronized(fetches) {
+            admitting = false
+            fetches.values.toList()
+        }.forEach { it.end() }
+        guest.end()
+        fetching.cancel()
+    }
+
+    /** [Whole] once all of it was read, [Late] when its time was over before, and [Closed] when it was given up before either. */
+    private enum class ImageEnd { Whole, Late, Closed }
+
+    private companion object {
+        const val MAX_FETCHES = 16
+        val UNREAD_GRACE = 1.seconds
+    }
+}

@@ -672,7 +672,11 @@ internal class RestoreController(
         } finally {
             if (!s.finishing) gate.release()
         }
-        return if (s.finishing) null else refused
+        return when {
+            s.finishing -> null
+            gate.refusedForReaders -> MergeProblem.ReadersOpen
+            else -> refused
+        }
     }
 
     private suspend fun awaitConfirmation(s: Session, file: StagedBackup, leases: RestoreLeases): Confirmation = coroutineScope {

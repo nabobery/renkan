@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. [ADR 0046](./0046-desktop-reader-windows.md) amends what closing the library window does while a chapter is open in its own window: the library window hides, and the last window to close quits through this shutdown path.
 
 ## Context
 

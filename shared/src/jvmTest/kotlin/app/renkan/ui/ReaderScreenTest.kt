@@ -147,6 +147,63 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun closingTheReaderInTheMiddleOfADragSettlesNothing() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        var open by mutableStateOf(true)
+        setContent { RenkanTheme(darkTheme = false) { if (open) ReaderScreen(reader, onBack = {}) } }
+        val settledBefore = reader.settles
+        onNodeWithContentDescription("Page 3").performMouseInput {
+            moveTo(center)
+            press()
+            repeat(4) { moveBy(Offset(0f, -10f), 40) }
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.any { it > 0f }, "The drag did not move the chapter.")
+        open = false
+        waitForIdle()
+        assertEquals(settledBefore, reader.settles, "Closing mid-drag settled movement the person never let go of.")
+    }
+
+    @Test
+    fun closingTheReaderInTheMiddleOfASwipeSettlesNothing() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        var open by mutableStateOf(true)
+        setContent { RenkanTheme(darkTheme = false) { if (open) ReaderScreen(reader, onBack = {}) } }
+        val settledBefore = reader.settles
+        val moved = reader.scrolls.size
+        onNodeWithContentDescription("Page 3").performTouchInput {
+            down(center)
+            repeat(4) { moveBy(Offset(0f, -20f), 40) }
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.size > moved, "The swipe did not move the chapter.")
+        open = false
+        waitForIdle()
+        assertEquals(settledBefore, reader.settles, "Closing mid-swipe settled movement the person never let go of.")
+    }
+
+    @Test
+    fun showingTheReaderAgainInTheMiddleOfASwipeSettlesNothing() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        var open by mutableStateOf(true)
+        setContent { RenkanTheme(darkTheme = false) { if (open) ReaderScreen(reader, onBack = {}) } }
+        waitForIdle()
+        assertEquals(0, reader.settles, "Showing the reader settled scrolling that never happened.")
+        val moved = reader.scrolls.size
+        onNodeWithContentDescription("Page 3").performTouchInput {
+            down(center)
+            repeat(4) { moveBy(Offset(0f, -20f), 40) }
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.size > moved, "The swipe did not move the chapter.")
+        open = false
+        waitForIdle()
+        open = true
+        waitForIdle()
+        assertEquals(0, reader.settles, "Showing the reader again settled a swipe the person never let go of.")
+    }
+
+    @Test
     fun draggingWithTheMouseMovesThroughTheChapterBothWaysAndSettlesOnRelease() {
         val reader = FakeReader("Ch. 7", showing)
         runComposeUiTest {

@@ -2,6 +2,7 @@
 .gradle/
 .kotlin/
 build/
+/macHost/build/
 
 # Local machine and IDE files
 local.properties

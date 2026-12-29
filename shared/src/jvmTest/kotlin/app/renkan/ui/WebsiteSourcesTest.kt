@@ -45,6 +45,7 @@ import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.KeyStoreProblem
 import app.renkan.source.ListedTitle
 import app.renkan.source.OpenedTitle
 import app.renkan.source.SourceOffer
@@ -223,6 +224,33 @@ class WebsiteSourcesTest {
             assertEquals(listOf("sign out s"), sources.calls)
         }
         test(with(WebsiteAccess(emptyList()))) { onAllNodesWithText("Sign in…").assertCountEquals(0) }
+    }
+
+    @Test
+    fun signOutIsOfferedWhileTheStoreCannotSayWhetherASignInIsKept() {
+        val unknown = WebsiteAccess(listOf(home), signInUnknown = true)
+        val said = mapOf(
+            KeyStoreProblem.Locked to "key store is locked",
+            KeyStoreProblem.Denied to "same user account",
+            KeyStoreProblem.Unavailable to "key store can't be used",
+        )
+        for ((problem, text) in said) {
+            val state = SourcesState(loaded = true, sources = listOf(source.copy(standing = SourceStanding.KeyStoreUnavailable(problem), website = unknown)))
+            test(state) { sources ->
+                onNode(hasText(text, substring = true)).assertIsDisplayed()
+                if (problem == KeyStoreProblem.Locked) onNode(hasText("Unlock it", substring = true)).assertIsDisplayed()
+                else onAllNodesWithText("Unlock", substring = true).assertCountEquals(0)
+                // No key store Renkan uses has settings that let it in.
+                onAllNodesWithText("settings", substring = true).assertCountEquals(0)
+                onAllNodesWithText("Sign in…").assertCountEquals(0)
+                button("Sign out").performClick()
+                assertEquals(listOf("sign out s"), sources.calls)
+            }
+        }
+        test(SourcesState(loaded = true, sources = listOf(source.copy(standing = SourceStanding.Off, website = unknown)))) { sources ->
+            button("Sign out").performClick()
+            assertEquals(listOf("sign out s"), sources.calls)
+        }
     }
 
     @Test

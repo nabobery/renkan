@@ -66,6 +66,14 @@ class SourceWireTest {
     }
 
     @Test
+    fun anExtensionCannotSayThatTheKeyStoreFailed() {
+        for (problem in listOf(SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable)) {
+            val bytes = sent { it.fail(SourceFailure(problem)) }
+            assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure>(problem.name) { FramedInput(bytes.inputStream()).readBytes() }.problem)
+        }
+    }
+
+    @Test
     fun bodyEndsOnlyWhereItsWriterSaidSo() {
         val bytes = sent { out -> out.write(ByteArray(100_000) { it.toByte() }); out.finish() }
         assertContentEquals(ByteArray(100_000) { it.toByte() }, FramedInput(ByteArrayInputStream(bytes)).readBytes())

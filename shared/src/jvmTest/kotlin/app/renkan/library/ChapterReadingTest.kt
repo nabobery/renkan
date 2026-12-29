@@ -2,6 +2,15 @@ package app.renkan.library
 
 import app.renkan.catalog.PackageFormat
 import java.io.InputStream
+import app.renkan.backup.CopyResult
+import app.renkan.backup.DESKTOP_COPY_CAPACITY
+import app.renkan.backup.DailyOptions
+import app.renkan.backup.DesktopSchedule
+import app.renkan.backup.chapter
+import app.renkan.backup.float
+import app.renkan.backup.series
+import app.renkan.backup.source
+import app.renkan.catalog.proto
 import app.renkan.backup.retainedClick
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -83,6 +92,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -188,7 +199,7 @@ class ChapterReadingTest {
         }
     }
 
-    private class Fixture(val root: Path) {
+    private class Fixture(val root: Path, multipleReaders: Boolean = false) {
         val databasePath = root.resolve("library.db").toString()
         val files: Path = Files.createDirectories(root.resolve("files"))
         val picker = Picker()
@@ -196,7 +207,7 @@ class ChapterReadingTest {
         @Volatile var beforeReading: () -> suspend () -> Unit = { {} }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
-        val library = LibraryController(databasePath, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()), beforeReading = { beforeReading() })
+        val library = LibraryController(databasePath, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()), beforeReading = { beforeReading() }, multipleReaders = multipleReaders)
 
         /** A CBZ of 800 × 1200 pages, each one colour picked by its label, so equal labels mean equal pages. */
         fun archive(name: String, vararg labels: Int): Path {
@@ -257,9 +268,9 @@ class ChapterReadingTest {
         }
     }
 
-    private fun fixture(test: suspend Fixture.() -> Unit) {
+    private fun fixture(multipleReaders: Boolean = false, test: suspend Fixture.() -> Unit) {
         val root = Files.createTempDirectory("renkan-reading").toRealPath()
-        val fixture = Fixture(root)
+        val fixture = Fixture(root, multipleReaders)
         try {
             runBlocking {
                 withTimeout(60_000) {
@@ -698,6 +709,7 @@ class ChapterReadingTest {
         reader.drawn()
 
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         assertTrue(progress().completed)
@@ -705,6 +717,30 @@ class ChapterReadingTest {
         val read = withTimeout(10_000) { library.state.first { state -> state.editions.single().chapters.single().read } }
         assertTrue(read.editions.single().chapters.single().read)
         assertEquals(0, resources.tileBytes.inUse)
+    }
+
+    @Test
+    fun closingWhileADragHoldsTheEndCompletesNothingAndReopensAtTheLastSettledPlace() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+
+        reader.scrollBy(10_000f)
+        reader.drawn()
+        val held = withTimeoutOrNull(1_000) { reader.drawFramesUntil { (reader as ReaderSession).savedAsRead } }
+        assertNull(held, "The end drawn while the drag was held completed the chapter.")
+        close()
+        val reopened = open().firstShown()
+        close()
+
+        assertEquals(2, reopened.pages.first().number)
+        assertEquals(-300f, reopened.pages.first().top)
+        val progress = progress()
+        assertTrue(!progress.completed, "Closing while the drag held the end completed the chapter.")
+        assertEquals(0.5, assertNotNull(progress.position).anchor.offset)
+        assertEquals(progress.position?.anchor, progress.furthest, "The furthest place reached the end the drag never settled at.")
     }
 
     @Test
@@ -749,6 +785,7 @@ class ChapterReadingTest {
         reader.drawn()
         idle()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         library.close()
@@ -860,6 +897,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         withTimeout(10_000) { library.state.first { it.onlyChapter().read } }
@@ -877,6 +915,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         startOver(reader.chapterId)
 
@@ -900,6 +939,7 @@ class ChapterReadingTest {
         documents.entered.await()
 
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         close()
         val read = withTimeout(10_000) { library.state.first { state -> state.editions.flatMap { it.chapters }.single { it.title == "Chapter" }.read } }
@@ -1058,6 +1098,7 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         reader.scrollBy(-300f)
         reader.settle()
@@ -1110,6 +1151,7 @@ class ChapterReadingTest {
         }
         idle()
         reader.scrollBy(10_000f)
+        reader.settle()
         reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
         val shown = reader.view.value as ReaderView.Showing
         close()
@@ -1135,6 +1177,7 @@ class ChapterReadingTest {
         val reader = open()
         withTimeout(10_000) { while (documents.failedReads.get() < 1) delay(10) }
         reader.scrollBy(10_000f)
+        reader.settle()
         val missing = withTimeout(10_000) { reader.view.first { (it as? ReaderView.Showing)?.problem != null } } as ReaderView.Showing
         assertTrue(ReaderAction.Retry in missing.problem!!.actions, "${missing.problem}")
 
@@ -1162,6 +1205,212 @@ class ChapterReadingTest {
         idle()
         library.addFolder()
         return idle().editions.single()
+    }
+
+    @Test
+    fun aDirectOpenKeepsTheCurrentReaderUntilItNavigatesOrCloses() = fixture {
+        val (one, two) = addSeries("1.cbz", "2.cbz").chapters
+        library.openChapter(one.id)
+        val first = assertNotNull(library.reader.value)
+        library.openChapter(two.id)
+        assertSame(first, library.reader.value)
+        library.openAdjacentChapter(one.id, forward = true)
+        assertEquals(two.id, library.reader.value?.chapterId)
+        close()
+        assertEquals(0, historyRows())
+    }
+
+    private suspend fun ReaderHandle.show(): ChapterReader =
+        assertNotNull(reader.value).also { it.setViewport(400, 600); it.drawn() }
+
+    @Test
+    fun occupiedNeighboursFocusTheirReaderAndFreeOnesReuseTheRequestingReader() = fixture(multipleReaders = true) {
+        val (one, two, three) = addSeries("1.cbz", "2.cbz", "3.cbz").chapters
+        val left = assertNotNull(library.openReader(one.id))
+        val right = assertNotNull(library.openReader(two.id))
+        val first = left.show()
+        val second = right.show()
+        assertSame(right, library.openReader(two.id))
+        assertSame(right, left.adjacent(one.id, forward = true))
+        assertSame(first, left.reader.value)
+        assertSame(second, right.reader.value)
+        assertSame(right, right.adjacent(two.id, forward = true))
+        assertEquals(three.id, right.show().chapterId)
+        assertNull(right.adjacent(two.id, forward = false))
+        assertSame(left, left.adjacent(one.id, forward = true))
+        assertEquals(two.id, left.show().chapterId)
+        assertEquals(setOf(left, right), library.readers.value.toSet())
+        assertEquals(0, historyRows())
+        library.close()
+        assertTrue(library.readers.value.isEmpty())
+        assertEquals(0, resources.tileBytes.inUse)
+        assertEquals(0, resources.inputBytes.inUse)
+        assertEquals(0, resources.decoders.inUse)
+    }
+
+    @Test
+    fun reopeningWaitsForAnotherReadersFailedSettledSaveAndBlocksRestoreUntilDrained() = fixture(multipleReaders = true) {
+        val (one, two) = addSeries("1.cbz", "2.cbz").chapters
+        val handle = assertNotNull(library.openReader(one.id))
+        val first = handle.show()
+        rawExecute(databasePath, "CREATE TRIGGER refuse_history BEFORE INSERT ON reading_history BEGIN SELECT RAISE(ABORT, 'full'); END")
+        try {
+            first.moveAndSettle()
+            first.view.first { it is ReaderView.Showing && it.notice == "Your place couldn't be saved." }
+        } finally {
+            rawExecute(databasePath, "DROP TRIGGER refuse_history")
+        }
+        first.scrollBy(300f)
+        val held = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val db = library.openDatabase()
+        val holding = scope.launch { db.read { held.complete(Unit); check(release.await(20, TimeUnit.SECONDS)) } }
+        held.await()
+        val reopening = try {
+            handle.close()
+            assertTrue(library.readers.value.isEmpty())
+            library.assertRestoreRefused()
+            val waiting = scope.async(start = CoroutineStart.UNDISPATCHED) { library.openReader(one.id) }
+            assertTrue(!waiting.isCompleted)
+            val other = assertNotNull(library.openReader(two.id))
+            assertEquals(listOf(other), library.readers.value)
+            waiting
+        } finally {
+            release.countDown()
+        }
+        holding.join()
+        val reopened = assertNotNull(reopening.await())
+        val shown = reopened.show().firstShown()
+        assertEquals(2, shown.pages.first().number)
+        assertEquals(-300f, shown.pages.first().top)
+        assertNull(shown.notice)
+        assertEquals(listOf(one.id), db.read { it.readingHistory(10).map { row -> row.chapterId } })
+        assertEquals(0.5, assertNotNull(db.read { it.readingProgress(one.id).position }).anchor.offset)
+    }
+
+    private suspend fun LibraryController.assertRestoreRefused() {
+        val version = state.value.listingVersion
+        val listing = RestoreListing()
+        try {
+            assertNull(listing.write(version, {}, { true }) { error("Restore ran while reading") })
+        } finally {
+            listing.release()
+        }
+        try {
+            assertNull(listing.claim(version, {}, { true }) { error("Merge ran while reading") })
+        } finally {
+            listing.release()
+        }
+    }
+
+    @Test
+    fun restoreAndMergeExcludeNewReadersUntilRelease() = fixture(multipleReaders = true) {
+        val chapter = add(archive("Chapter.cbz", 1)).onlyChapter()
+        for (merge in listOf(false, true)) {
+            val version = idle().listingVersion
+            val listing = library.RestoreListing()
+            try {
+                val run: suspend () -> Boolean = {
+                    assertNull(library.openReader(chapter.id))
+                    true
+                }
+                val accepted = if (merge) listing.claim(version, {}, { true }, run) else listing.write(version, {}, { true }, run)
+                assertEquals(true, accepted)
+                assertNull(library.openReader(chapter.id))
+            } finally {
+                listing.release()
+            }
+            library.showStored(null)
+        }
+        val reader = assertNotNull(library.openReader(chapter.id))
+        library.assertRestoreRefused()
+        assertSame(reader, library.readers.value.single())
+    }
+
+    @Test
+    fun resetChangedAndFailedChecksAffectOnlyTheRightReaders() = fixture(multipleReaders = true) {
+        val (one, two, three) = addSeries("1.cbz", "2.cbz", "3.cbz").chapters
+        val first = assertNotNull(library.openReader(one.id)).show()
+        val second = assertNotNull(library.openReader(two.id)).show()
+        val third = assertNotNull(library.openReader(three.id)).show()
+        rawExecute(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
+        try {
+            assertNull(library.showStored(null))
+        } finally {
+            rawExecute(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
+        }
+        library.showStored(null)
+        library.markUnread(one)
+        first.view.first { it is ReaderView.Showing && it.notice?.contains("reset") == true }
+        picker.archives.addLast(archive("Changed.cbz", 4, 5, 6))
+        library.relink(two.id)
+        question().answer(true)
+        second.view.first { it is ReaderView.Showing && it.notice?.contains("changed") == true }
+        assertTrue("reset" in assertNotNull(first.firstShown().notice))
+        assertNull(third.firstShown().notice)
+        listOf(first, second, third).forEach { it.scrollBy(900f); it.settle() }
+        library.close()
+        assertNull(progressOf(one.id).position)
+        assertNull(progressOf(two.id).position)
+        assertEquals(0.5, assertNotNull(progressOf(three.id).position).anchor.offset)
+        assertEquals(1, historyRows())
+    }
+
+    private fun ChapterReader.displayedTiles() =
+        assertIs<ReaderView.Showing>(view.value).pages.associate { page ->
+            page.number to page.tiles.map { it.image }
+        }
+
+    @Test
+    fun twoReadersKeepTheirTilesDuringALargePreviewAndScheduledCopy() = fixture(multipleReaders = true) {
+        val (one, two) = addSeries("1.cbz", "2.cbz").chapters
+        val first = assertNotNull(library.openReader(one.id)).show()
+        val second = assertNotNull(library.openReader(two.id)).show()
+        val before = listOf(first, second).associateWith { it.displayedTiles() }
+        for (pages in before.values) assertTrue(pages.isNotEmpty() && pages.values.all { it.isNotEmpty() })
+        val contents = proto {
+            source(7, "Site")
+            repeat(2_000) { n -> series(7, "/$n") { text(3, "Title $n"); chapter("/chapter") { float(9, 1f) } } }
+        }
+        val picked = object : PickedBackup {
+            override suspend fun <T> read(block: suspend (InputStream, Long?) -> T) =
+                contents.inputStream().use { block(it, contents.size.toLong()) }
+        }
+        val preview = BackupController({ picked }, root.resolve("preview"), library.state, 1L shl 30, scope)
+        val schedule = DesktopSchedule(root.resolve("schedule"), Files.createDirectory(root.resolve("copies")), preview.memory, DESKTOP_COPY_CAPACITY)
+        try {
+            schedule.confirm(DailyOptions(2), 0, acknowledged = true)
+            preview.choose()
+            val result = preview.state.first { it !is BackupState.Working }
+            if (result is BackupState.AppNeeded) preview.readAs(result.choices.first())
+            assertIs<BackupState.Shown>(preview.state.first { it !is BackupState.Working && it !is BackupState.AppNeeded })
+            assertTrue(preview.memory.inUse > 0)
+            assertEquals(CopyResult.Saved, schedule.onForeground(library.openDatabase()))
+            for ((reader, pages) in before) {
+                val after = reader.displayedTiles()
+                assertEquals(pages.keys, after.keys)
+                for ((page, images) in pages) {
+                    val shown = after.getValue(page)
+                    assertEquals(images.size, shown.size)
+                    images.forEachIndexed { index, image ->
+                        assertSame(image, shown[index], "Replaced tile $index on page $page of ${reader.chapterId}")
+                    }
+                }
+            }
+            assertTrue(resources.tileBytes.inUse > 0)
+            assertEquals(ReaderLimits.Desktop, resources.limits)
+            assertTrue(resources.decoders.peak in 1..3)
+            assertTrue(resources.tileBytes.peak <= resources.limits.tileBytes)
+            assertTrue(resources.inputBytes.peak <= resources.limits.inputBytes)
+            assertEquals(0, historyRows())
+            first.moveAndSettle()
+            second.moveAndSettle()
+        } finally {
+            preview.end()
+            schedule.close()
+        }
+        library.close()
+        assertEquals(2, historyRows())
     }
 
     @Test
@@ -1345,11 +1594,13 @@ class ChapterReadingTest {
         storage { db -> db.write { it.removeEdition(edition.id, Clock.System.now()) } }
 
         val reopened = restarted()
-        reopened.openChapter(one.id)
+        val handle = assertNotNull(reopened.openReader(one.id))
         reopened.reading()
+        assertEquals(assertNotNull(reopened.state.value.unlisted), handle.unlisted.value)
         reopened.restoreEdition(edition.id)
         val restored = withTimeout(10_000) { reopened.state.first { it.editions.isNotEmpty() && !it.savingEditionChange } }
         assertNull(restored.unlisted)
+        assertNull(handle.unlisted.value)
         assertEquals(two.id, restored.adjacentChapter(one.id, forward = true)?.id)
         assertEquals(one.id, reopened.reader.value?.chapterId)
         reopened.close()

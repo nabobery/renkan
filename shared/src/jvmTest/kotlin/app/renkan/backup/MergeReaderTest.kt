@@ -55,7 +55,7 @@ class MergeReaderTest {
         series(7, "N") { text(3, "New"); chapter("n") { float(9, 1f) } }
     }
 
-    private class Reading(path: String, root: Path) {
+    private class Reading(path: String, root: Path, multipleReaders: Boolean = false) {
         val driver = RestoreDriver().apply { seesMerges = true }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -73,7 +73,7 @@ class MergeReaderTest {
         private val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         val library = LibraryController(
             path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, libraryScope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
-            beforeReading = { beforeReading() }, open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
+            beforeReading = { beforeReading() }, open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) }, multipleReaders = multipleReaders,
         )
         val restore = RestoreController(
             library, root.resolve("backups"), 1L shl 30, scope, RestoreCapacity { _, _ -> RestoreSpace(64L shl 20, 1024) }, merge = MergeProbe().policy,
@@ -96,11 +96,11 @@ class MergeReaderTest {
     }
 
     /** Ends the controllers, each within its own limit and however [block] ended, before the files are deleted. */
-    private fun reading(block: suspend Reading.() -> Unit) = libraryTest { path ->
+    private fun reading(multipleReaders: Boolean = false, block: suspend Reading.() -> Unit) = libraryTest { path ->
         seed(path, fields = first)
         val root = Files.createTempDirectory("renkan-merge-reading").toRealPath()
         try {
-            val reading = Reading(path, root)
+            val reading = Reading(path, root, multipleReaders)
             endingAfter(
                 {
                     withTimeout(60_000) {
@@ -124,6 +124,28 @@ class MergeReaderTest {
     }
 
     private suspend fun ChapterReader.shown(): ReaderView.Showing = view.first { it is ReaderView.Showing } as ReaderView.Showing
+
+    @Test
+    fun aMergeConfirmedWhileChaptersReadInTheirOwnWindowsSaysToCloseThem() = reading(multipleReaders = true) {
+        val chapter = library.state.first { state -> state.loaded && state.editions.any { it.importedFrom == null } }
+            .editions.single { it.importedFrom == null }.chapters.single()
+        val handle = assertNotNull(library.openReader(chapter.id))
+        val w = window(later)
+        w.choose()
+        w.asked()
+        w.comparedWith()
+        w.reviewedMerge().confirm()
+        assertEquals(MergeProblem.ReadersOpen, w.merging { it.problem != null }.problem)
+        assertEquals(0, driver.writes)
+        handle.close()
+        // Once the reader's close has finished, the library is shown again and the comparison with it.
+        w.merging { it.isSettled() && it.step == MergeStep.Choosing && it.problem == null }
+        // The listing is shown again before the closing reader leaves the library's closings.
+        until { tasks.isIdle }
+        w.reviewedMerge().confirm()
+        w.status.first { it is RestoreStatus.Imported && it.isMerge }
+        assertEquals(1, driver.writes)
+    }
 
     @Test
     fun aMergeNeitherWaitsForTheOpenChapterNorLosesItsPlace() = reading {

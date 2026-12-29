@@ -302,7 +302,8 @@ internal class FramedInput(private val source: InputStream) : InputStream() {
         when (val size = data.readInt()) {
             FramedOutput.END -> ended = true
             FramedOutput.FAILED -> {
-                val problem = SourceProblem.entries.getOrNull(data.readByte().toInt()) ?: SourceProblem.Failed
+                // Only Renkan may say that the key store failed, so an extension that does just failed.
+                val problem = SourceProblem.entries.getOrNull(data.readByte().toInt())?.takeIf { it.keyStoreProblem == null } ?: SourceProblem.Failed
                 throw SourceFailure(problem, data.readUTF().take(FramedOutput.MAX_DETAIL).ifEmpty { null })
             }
             in 1..FramedOutput.MAX_CHUNK -> left = size

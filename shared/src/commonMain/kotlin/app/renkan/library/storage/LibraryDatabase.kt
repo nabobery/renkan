@@ -86,6 +86,9 @@ interface LibraryReader {
     /** Where the other app stopped in [chapterId], when the reader may offer to go there (ADR 0021), else null. */
     fun claimedPlace(chapterId: ChapterId): ClaimedPlace?
 
+    /** The layout the person chose for [editionId] on this device, or null when they chose none. Never backed up. */
+    fun readingLayout(editionId: EditionId): ReadingLayout?
+
     /** Every category in the order it was created. */
     fun categories(): List<CategoryRecord>
 
@@ -217,6 +220,17 @@ interface LibraryWriter : LibraryReader {
      *   [expectedRevision]. Nothing is stored then.
      */
     fun markRead(chapterId: ChapterId, expectedRevision: ManifestRevisionId, expectedGeneration: Long): ReadingProgress
+
+    /**
+     * Makes [layout] the one [editionId]'s chapters open with on this device, replacing any chosen before. Reading
+     * progress, history and completions stay as they were. Removing the edition keeps the layout.
+     *
+     * @throws LibraryStaleStateException when the library has no edition [editionId].
+     */
+    fun setReadingLayout(editionId: EditionId, layout: ReadingLayout)
+
+    /** Forgets the layout chosen for [editionId], if any, and changes nothing else. */
+    fun clearReadingLayout(editionId: EditionId)
 
     /** @throws LibraryStaleStateException when the library has no edition [editionId]. */
     fun setFavorite(editionId: EditionId, favorite: Boolean)

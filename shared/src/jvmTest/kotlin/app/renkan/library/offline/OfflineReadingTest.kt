@@ -92,7 +92,7 @@ class OfflineReadingTest {
         override suspend fun pickFolder(): LocalDocument? = folders.removeFirstOrNull()?.let(PathDocuments::describe)
     }
 
-    private class Fixture(val root: Path) {
+    private class Fixture(val root: Path, multipleReaders: Boolean = false) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
         /** The colour of each page the server has, per chapter key. */
@@ -142,7 +142,8 @@ class OfflineReadingTest {
         val picker = Picker()
         val library: LibraryController = LibraryController(
             root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
-            offline = offline, downloads = downloads,
+            offline = offline, downloads = downloads, multipleReaders = multipleReaders,
+            offlineStore = if (multipleReaders) ({ store() }) else null,
         )
 
         suspend fun store(): OfflineStore = stores.await()
@@ -190,16 +191,16 @@ class OfflineReadingTest {
         }
     }
 
-    private fun offlineTest(test: suspend Fixture.() -> Unit) = offlineRuns(test)
+    private fun offlineTest(multipleReaders: Boolean = false, test: suspend Fixture.() -> Unit) = offlineRuns(test, multipleReaders = multipleReaders)
 
     /** Runs each of [runs] in its own app over the same files, one after the other, as when the app starts again. */
-    private fun offlineRuns(vararg runs: suspend Fixture.() -> Unit) {
+    private fun offlineRuns(vararg runs: suspend Fixture.() -> Unit, multipleReaders: Boolean = false) {
         val root = Files.createTempDirectory("renkan-offline-reading").toRealPath()
         try {
             runBlocking {
                 withTimeout(90_000) {
                     for (run in runs) {
-                        val fixture = Fixture(root)
+                        val fixture = Fixture(root, multipleReaders)
                         try {
                             fixture.run()
                         } finally {
@@ -346,7 +347,8 @@ class OfflineReadingTest {
         file.writeBytes(file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
         asked.clear()
 
-        val reader = open(chapter)
+        val handle = assertNotNull(library.openReader(chapter))
+        val reader = assertNotNull(handle.reader.value).also { it.setViewport(400, 600) }
         reader.drawn()
         reader.scrollBy(600f)
         val problem = assertNotNull(reader.failed().problem)
@@ -359,14 +361,16 @@ class OfflineReadingTest {
         val release = CountDownLatch(1)
         files.opening = { path -> if (path == first && reading.complete(Unit)) release.await() }
         try {
-            library.downloadAgain(chapter)
+            handle.downloadAgain(chapter)
             reading.await()
             // The reader says the pages are being asked for, and then what came of it.
             assertEquals(DownloadAgainState(chapter, pending = true), library.state.value.downloadAgain)
+            assertEquals(library.state.value.downloadAgain, handle.downloadAgain.value)
         } finally {
             release.countDown()
         }
         val ended = state { it.downloadAgain?.pending == false }.downloadAgain!!
+        assertEquals(ended, handle.downloadAgain.value)
         assertEquals("The damaged pages are queued to download again.", ended.outcome)
         assertEquals(listOf(0, 2), kept(chapter))
         assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
@@ -375,6 +379,74 @@ class OfflineReadingTest {
 
         reader.retry()
         assertShows(2, reader.drawn())
+        handle.close()
+        assertNull(library.state.value.downloadAgain)
+        assertNull(handle.downloadAgain.value)
+    }
+
+    @Test
+    fun repairingOneReaderWhileRelinkingAnotherKeepsBothResultsAndProtectsTheLease() = offlineTest(multipleReaders = true) {
+        val (remote, leased) = chapters().second
+        assertEquals(ChapterDownloadResult.Complete, download(remote))
+        assertEquals(ChapterDownloadResult.Complete, download(leased))
+        val folder = Files.createDirectory(root.resolve("Local"))
+        folder.resolve("1.png").writeBytes(image(7))
+        folder.resolve("2.png").writeBytes(image(8))
+        picker.folders.addLast(folder)
+        library.addFolder()
+        val local = state { it.activity == null && it.editions.size == 2 }.editions.single { !it.fromSource }.chapters.single()
+        val moved = Files.move(folder, root.resolve("Moved"))
+        val damaged = file(remote, 1)
+        damaged.writeBytes(damaged.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
+        val first = assertNotNull(library.openReader(remote))
+        val reader = assertNotNull(first.reader.value)
+        reader.setViewport(400, 600)
+        reader.drawn()
+        reader.scrollBy(600f)
+        assertContains(assertNotNull(reader.failed().problem).actions, ReaderAction.DownloadAgain)
+        val second = assertNotNull(library.openReader(local.id))
+        val next = assertNotNull(second.reader.value)
+        next.setViewport(400, 600)
+        next.openingFailed()
+        val held = file(remote, 0)
+        val repairing = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        files.opening = { path -> if (path == held && repairing.complete(Unit)) release.await() }
+        try {
+            first.downloadAgain(remote)
+            repairing.await()
+            assertTrue(assertNotNull(first.downloadAgain.value).pending)
+            assertNull(second.downloadAgain.value)
+            picker.folders.addLast(moved)
+            library.relink(local.id)
+            assertShows(7, next.drawn())
+            state { it.activity == null }
+        } finally {
+            release.countDown()
+        }
+        first.downloadAgain.first { it?.pending == false }
+        assertEquals(DownloadStatus.Queued(), request(remote)?.status)
+        assertNull(second.downloadAgain.value)
+        assertNull(next.drawn().notice)
+        val third = assertNotNull(library.openReader(leased))
+        val kept = assertNotNull(third.reader.value)
+        kept.setViewport(400, 600)
+        assertShows(4, kept.drawn())
+        val storage = assertNotNull(library.downloadStorage)
+        val item = storage.usage().copies.single { it.chapter == leased }
+        val deleting = scope.async { storage.delete(item) }
+        db().changes.first { db().read { it.offline.copy(item.id)?.copy?.state } == OfflineCopyState.Releasing }
+        assertFalse(deleting.isCompleted)
+        assertTrue(root.resolve("offline").resolve(item.id.value).exists())
+        third.close()
+        deleting.await()
+        assertNull(copy(leased))
+        assertEquals(setOf(first, second), library.readers.value.toSet())
+        next.scrollBy(300f)
+        next.settle()
+        second.close()
+        state { it.history.any { row -> row.chapterId == local.id } }
+        assertEquals(listOf(local.id), db().read { it.readingHistory(10).map { entry -> entry.chapterId } })
     }
 
     @Test

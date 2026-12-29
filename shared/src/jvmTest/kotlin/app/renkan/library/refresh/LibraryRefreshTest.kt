@@ -19,6 +19,7 @@ import app.renkan.library.storage.withLibrary
 import app.renkan.source.AccountChangedException
 import app.renkan.source.FakeRunner
 import app.renkan.source.FakeSecrets
+import app.renkan.source.KeyStoreProblem
 import app.renkan.source.ListedChapter
 import app.renkan.source.ListedChapters
 import app.renkan.source.ListedTitle
@@ -468,6 +469,46 @@ class LibraryRefreshTest {
         }
         assertEquals(expected, results(end.run))
         assertEquals(listOf(key(order(titles).first { sourceOf[it] == signedOut })), asked)
+    }
+
+    @Test
+    fun aSourceWhoseKeyStoreCannotAnswerIsAskedOnceForAllItsTitles() = refreshTest {
+        val source = source(0)
+        val titles = listOf(title(source, "/a"), title(source, "/b"), title(source, "/c"))
+        // Ends the source that added the titles, so the refresh has to start it and read its key.
+        gateway.changeSecret(source, "key-again")
+        secrets.locked = KeyStoreProblem.Locked
+        val before = secrets.storeReads.get()
+        listen()
+
+        val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+
+        assertEquals(order(titles).map { RefreshResult(it, RefreshOutcome.SourceUnavailable) }, results(end.run))
+        assertEquals(1, secrets.storeReads.get() - before)
+        assertEquals(emptyList(), asked)
+    }
+
+    @Test
+    fun aScheduledRefreshAfterAStartAsksALockedKeyStoreOncePerSourceAndGoesOnOnceItIsUnlocked() = refreshTest {
+        val instances = listOf(source(0), source(1))
+        val titles = instances.flatMap { source -> listOf(title(source, "/a"), title(source, "/b"), title(source, "/c")) }
+        // As after a start: nothing runs, and no account was read yet.
+        sessions.end { true }
+        val started = SourceGateway({ db }, SourceSessions(runner, scope, idle = 50.milliseconds), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets) {}
+        val scheduled = LibraryRefresh({ db }, started, network, batteryLow, scope, clock) {}
+        secrets.locked = KeyStoreProblem.Locked
+        val before = secrets.storeReads.get()
+        listen()
+
+        val locked = assertIs<RefreshEnd.Finished>(scheduled.refresh(RefreshTrigger.Scheduled))
+
+        assertEquals(order(titles).map { RefreshResult(it, RefreshOutcome.SourceUnavailable) }, results(locked.run))
+        assertEquals(instances.size, secrets.storeReads.get() - before)
+        assertEquals(emptyList(), asked)
+
+        secrets.locked = null
+        val unlocked = assertIs<RefreshEnd.Finished>(scheduled.refresh(RefreshTrigger.Manual))
+        assertEquals(order(titles).map { RefreshResult(it, RefreshOutcome.Refreshed, 1) }, results(unlocked.run))
     }
 
     @Test

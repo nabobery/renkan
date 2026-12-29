@@ -68,7 +68,7 @@ jobs:
             throw "msiexec exited with $($install.ExitCode)"
           }
 
-      - name: Launch the installed app
+      - name: Launch and quit the installed app
         shell: powershell
         run: |
           $exe = Join-Path $env:ProgramFiles 'Renkan\Renkan.exe'
@@ -137,15 +137,41 @@ jobs:
             if (-not $window.Responding) { throw 'The Renkan window stopped responding' }
             Write-Host 'The Renkan window is open and responding'
 
+            $counts = $null
             try {
               $counts = [WindowPixels]::Count($window.MainWindowHandle)
             } catch {
               Write-Host "::warning::Could not capture the window to check its content: $($_.Exception.Message)"
-              return
             }
-            Write-Host "Brand background pixels: $($counts[0]) of $($counts[2]); vermilion pixels: $($counts[1])"
-            if ($counts[0] -lt $counts[2] / 3) { throw 'The window does not show the Renkan background' }
-            if ($counts[1] -lt 50) { throw 'The window does not show the Renkan logo' }
+            if ($counts) {
+              Write-Host "Brand background pixels: $($counts[0]) of $($counts[2]); vermilion pixels: $($counts[1])"
+              if ($counts[0] -lt $counts[2] / 3) { throw 'The window does not show the Renkan background' }
+              if ($counts[1] -lt 50) { throw 'The window does not show the Renkan logo' }
+            }
+
+            # Closing the window quits as a person would: the library closes, the lock is released and the process exits with 0.
+            $renkan = Get-RenkanWindow
+            if (-not $renkan) { throw 'The Renkan window closed before it was asked to' }
+            # The exit code of a process found with Get-Process can only be read if its handle was opened before it ended.
+            $null = $renkan.Handle
+            if (-not $renkan.CloseMainWindow()) { throw 'Could not ask the Renkan window to close' }
+            if (-not $renkan.WaitForExit(60000)) { throw 'Renkan did not quit within 60 seconds of its window closing' }
+            if ($renkan.ExitCode -ne 0) { throw "Renkan quit with exit code $($renkan.ExitCode)" }
+            # The launcher may run Renkan as its own child process and exit only after that child does.
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Process Renkan -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+            if (Get-Process Renkan -ErrorAction SilentlyContinue) { throw 'A Renkan process was still running 30 seconds after the app quit' }
+
+            $lock = Join-Path $env:LOCALAPPDATA 'Renkan\library.lock'
+            if (-not (Test-Path $lock)) { throw "Renkan left no lock file at $lock" }
+            $stream = [System.IO.File]::Open($lock, 'Open', 'ReadWrite', 'ReadWrite')
+            try {
+              $stream.Lock(0, 1)
+              $stream.Unlock(0, 1)
+            } finally {
+              $stream.Dispose()
+            }
+            Write-Host 'Renkan quit with exit code 0 and library.lock is free'
           } finally {
             Get-Process Renkan -ErrorAction SilentlyContinue | Stop-Process -Force
           }

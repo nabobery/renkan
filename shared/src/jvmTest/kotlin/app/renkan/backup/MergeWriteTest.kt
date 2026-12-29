@@ -48,7 +48,14 @@ internal suspend fun RestoreWindow.reviewedMerge(): MergeActions {
     return actions(frame.first { it.merge?.step == MergeStep.Confirm }).merge
 }
 
-internal suspend fun RestoreWindow.mergeResult(): RestoreStatus = status.first { it !is RestoreStatus.Finishing && it !is RestoreStatus.Loading && frame.value.merge == null }
+/**
+ * What the window settles on once the merge leaves it. The writer shows [RestoreStatus.Finishing] before it clears the
+ * merge, so only a status read after the merge cleared is the merge's own.
+ */
+internal suspend fun RestoreWindow.mergeResult(): RestoreStatus {
+    frame.first { it.merge == null }
+    return status.first { it !is RestoreStatus.Finishing && it !is RestoreStatus.Loading }
+}
 
 class MergeWriteTest {
     private val first: Fields = {
