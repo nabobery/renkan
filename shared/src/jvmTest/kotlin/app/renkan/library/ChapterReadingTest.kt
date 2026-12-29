@@ -1920,31 +1920,6 @@ class ChapterReadingTest {
     }
 
     @Test
-    fun aLayoutThatCannotBeSavedIsShownUntilItFailsAndThenTheStoredOneIsShownAgain() = fixture {
-        val edition = addSeries("Ch. 1.cbz")
-        val stored = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
-        choose(library, edition.id, stored)
-        library.close()
-        rawExecute(
-            databasePath,
-            "CREATE TRIGGER refuse_layout_update BEFORE UPDATE ON edition_reading_layout BEGIN SELECT RAISE(ABORT, 'full'); END",
-            "CREATE TRIGGER refuse_layout_insert BEFORE INSERT ON edition_reading_layout BEGIN SELECT RAISE(ABORT, 'full'); END",
-        )
-
-        val reopened = restarted()
-        try {
-            val refused = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight)
-            scope.launch { reopened.setReadingLayout(edition.id, refused) }
-            withTimeout(5_000) { reopened.state.first { it.editions.single().readingLayout == refused } }
-            val after = withTimeout(10_000) { reopened.state.first { it.notice != null && it.activity == null } }
-            assertEquals(stored, after.editions.single().readingLayout, "The listing kept a layout that was never saved.")
-        } finally {
-            reopened.close()
-        }
-        assertEquals(stored, storage { db -> db.read { it.readingLayout(edition.id) } })
-    }
-
-    @Test
     fun theEditionsLayoutComesBeforeTheLayoutCarriedToTheNextAndPreviousChapter() = fixture {
         val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz")
         val (one, two) = edition.chapters

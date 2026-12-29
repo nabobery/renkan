@@ -14,6 +14,7 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingProgress
@@ -732,27 +733,65 @@ class SourceReadingTest {
         app.library.closeChapter()
     }
 
-    @Test
-    fun aLayoutChosenWhileEarlierChangesWaitIsShownAtOnceAndOpensTheTitlesChapters() = sourceTest {
-        val app = app()
-        val source = app.addSource(secrets)
-        val (one) = app.addedChapters(source)
-        app.gateway.add(app.gateway.chapters(source, ListedTitle("/other", "Seed")), allowSameTitle = true)
-        app.library.showStored(null)
-        val editions = app.state { it.editions.size == 2 }.editions
+    /** Adds two titles from one source and returns a chapter of the first, the first title and the second. */
+    private suspend fun App.twoTitles(): Triple<LibraryChapter, EditionId, EditionId> {
+        val source = addSource(secrets)
+        val (one) = addedChapters(source)
+        gateway.add(gateway.chapters(source, ListedTitle("/other", "Seed")), allowSameTitle = true)
+        library.showStored(null)
+        val editions = state { it.editions.size == 2 }.editions
         val chosen = editions.single { edition -> edition.chapters.any { it.id == one.id } }.id
-        val other = editions.single { it.id != chosen }.id
+        return Triple(one, chosen, editions.single { it.id != chosen }.id)
+    }
 
+    /** Removes [edition] and holds the library's queue of changes in that removal until [held] completes. */
+    private suspend fun App.holdChangesRemoving(edition: EditionId, held: CompletableDeferred<Unit>) {
         val removing = CompletableDeferred<Unit>()
-        val held = CompletableDeferred<Unit>()
-        app.onRemoved = {
+        onRemoved = {
             removing.complete(Unit)
             held.await()
         }
+        library.removeEdition(edition)
+        withTimeout(10_000) { removing.await() }
+    }
+
+    @Test
+    fun aLayoutThatCannotBeSavedIsShownUntilItFailsAndThenTheStoredOneIsShownAgain() = sourceTest {
+        val first = app()
+        val (_, chosen, other) = first.twoTitles()
+        val stored = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+        first.library.setReadingLayout(chosen, stored)
+        first.close()
+        rawExecute(
+            root.resolve("library.db").toString(),
+            "CREATE TRIGGER refuse_layout_update BEFORE UPDATE ON edition_reading_layout BEGIN SELECT RAISE(ABORT, 'full'); END",
+            "CREATE TRIGGER refuse_layout_insert BEFORE INSERT ON edition_reading_layout BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+
+        val app = app()
+        assertEquals(stored, app.state { it.editions.size == 2 }.editions.single { it.id == chosen }.readingLayout)
+        val held = CompletableDeferred<Unit>()
+        try {
+            app.holdChangesRemoving(other, held)
+            val refused = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight)
+            app.library.setReadingLayout(chosen, refused)
+            assertEquals(refused, app.library.state.value.editions.single { it.id == chosen }.readingLayout, "The layout asked for was not shown at once.")
+        } finally {
+            held.complete(Unit)
+        }
+        val after = app.state { state -> state.removed.isNotEmpty() && state.editions.single().readingLayout == stored && state.activity == null }
+        assertNotNull(after.notice)
+        assertEquals(stored, app.library.openDatabase().read { it.readingLayout(chosen) })
+    }
+
+    @Test
+    fun aLayoutChosenWhileEarlierChangesWaitIsShownAtOnceAndOpensTheTitlesChapters() = sourceTest {
+        val app = app()
+        val (one, chosen, other) = app.twoTitles()
+        val held = CompletableDeferred<Unit>()
         val second = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight)
         try {
-            app.library.removeEdition(other)
-            withTimeout(10_000) { removing.await() }
+            app.holdChangesRemoving(other, held)
 
             val first = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
             app.scope.launch { app.library.setReadingLayout(chosen, first) }
