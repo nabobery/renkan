@@ -348,8 +348,7 @@ class ReaderWindowsTest {
         assertTrue(other.scrolls.isEmpty())
         assertEquals(0, askingHandle.closes, "Escape closed the reader behind the question.")
         assertEquals(0, otherHandle.closes)
-        onNode(hasText("Keep")).performClick()
-        assertEquals(listOf(false), answers)
+        assertEquals(listOf(false), answers, "Escape didn't answer the question in the window that asked.")
     }
 
     private fun relinking(number: Int) = showing(number).copy(problem = ReaderProblem("Page $number can't be read.", setOf(ReaderAction.Relink)))
