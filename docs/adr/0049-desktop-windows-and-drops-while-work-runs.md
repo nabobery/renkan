@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Supersedes [ADR 0046](./0046-desktop-reader-windows.md) where closing the last reader window while the library is hidden always quits, and where an action belongs to the reader window that started it until that action ends. Supersedes [ADR 0047](./0047-desktop-file-drops.md) in part for drops from mounted volumes and network shares and for checking a dropped path. The rest of both still holds.
+Accepted. Supersedes [ADR 0046](./0046-desktop-reader-windows.md) where closing the last reader window while the library is hidden always quits, and where an action belongs to the reader window that started it until that action ends. Supersedes [ADR 0047](./0047-desktop-file-drops.md) in part for drops from mounted volumes and network shares and for checking a dropped path. The rest of both still holds. [ADR 0051](./0051-desktop-dialog-choices-read-within-a-time-limit.md) supersedes it where the desktop picker's own dialog describes its choice with no time limit.
 
 ## Context
 

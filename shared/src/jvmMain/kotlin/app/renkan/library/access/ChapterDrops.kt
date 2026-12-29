@@ -254,8 +254,8 @@ class ChapterDrops internal constructor(
     private fun String.isArchiveName() = endsWith(".cbz", ignoreCase = true) || endsWith(".zip", ignoreCase = true)
 }
 
-/** Looking up a dropped path failed, and [refusal] tells the person why. */
-internal class PathLookupException(val refusal: String, cause: Throwable? = null) : Exception(refusal, cause)
+/** Looking up a dropped or chosen path failed, and [refusal] tells the person why. It is an [IOException], as reading the path would fail. */
+internal class PathLookupException(val refusal: String, cause: Throwable? = null) : IOException(refusal, cause)
 
 private fun Path.displayName(): String = fileName?.toString() ?: toString()
 
@@ -297,7 +297,7 @@ internal suspend fun <T : Any> lookUpPath(
     if (found != null) return found
     throw PathLookupException(
         if (neverStarted) {
-            "Renkan is still waiting for an earlier drop's drive or network share. Try again shortly."
+            "Renkan is still waiting for a drive or network share. Try again shortly."
         } else {
             "“$name” can't be reached. Check that its drive or network share is connected."
         },
