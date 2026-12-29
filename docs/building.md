@@ -168,6 +168,8 @@ Navigation sits at the bottom in windows narrower than 600 dp and along the side
 
 Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.
 
+On the desktop you can also drop one CBZ or ZIP file or one folder from Finder or Explorer onto the window. It is added exactly as if you had chosen it with **Add CBZ file** or **Add folder**. A link is followed to the file or folder it leads to, as the picker follows it. Renkan refuses a drop of more than one item, a web address or anything else that isn't a file or folder on this computer, a file of another kind, and a drop while another action runs or a chapter is open. The bar at the bottom says why until you dismiss it. [ADR 0047](adr/0047-desktop-file-drops.md) records how drops relate to the pickers.
+
 - In a folder of chapters, each CBZ, ZIP or image subfolder becomes a chapter. Renkan skips loose images such as a cover.
 - A folder containing only images becomes one chapter.
 - Pages are PNG, JPEG and still WebP images. An animated WebP, or one whose structure is damaged, keeps its place in the chapter and shows a message.
