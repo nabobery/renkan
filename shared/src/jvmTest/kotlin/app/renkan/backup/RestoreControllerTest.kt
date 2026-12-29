@@ -149,6 +149,7 @@ internal class RestoreFixture(
         open = { app.renkan.library.storage.LibraryDatabase.open(it, driver, PackageFormat.Apk) }, multipleReaders = multipleReaders)
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
+    var afterConfirmation: suspend () -> Unit = {}
     var scratch = 1024L
     var largestFile = 16L shl 20
     var probe: suspend (RestoreUsage) -> RestoreSpace? = { RestoreSpace(64L shl 20, scratch) }
@@ -160,7 +161,7 @@ internal class RestoreFixture(
         check(target.database == Path.of(path) && target.staging == directory)
         usage.add(request)
         if (request.chapters > 50_000 || request.physicalBytes > largestFile) null else probe(request)
-    }, afterAdmission = { afterAdmission() }, ids = { ids() }, merge = merge) { file, preview, limits ->
+    }, afterAdmission = { afterAdmission() }, afterConfirmation = { afterConfirmation() }, ids = { ids() }, merge = merge) { file, preview, limits ->
         maps++
         mapping()
         check(file.limits === limits)
@@ -900,14 +901,16 @@ class RestoreControllerTest {
     }
 
     @Test
-    fun anOccupiedLibraryWhoseListingFailedAfterReviewIsUnavailable() = fixture {
+    fun anOccupiedLibraryWhoseListingFailsAfterConfirmationIsUnavailable() = fixture {
         val w = window(bytes)
         w.choose()
         val confirm = w.review()
-        library.openDatabase().write { it.createCategory("Other") }
-        driver.beforeListing = { throw java.io.IOException() }
-        library.retryListing()
-        library.state.first { !it.categoriesCurrent }
+        afterConfirmation = {
+            library.openDatabase().write { it.createCategory("Other") }
+            driver.beforeListing = { throw java.io.IOException() }
+            library.retryListing()
+            library.state.first { !it.categoriesCurrent }
+        }
         confirm.confirm()
         val refused = withTimeout(5_000) { w.frame.first { it.step == RestoreStep.Refused } }
         assertEquals(BackupState.Idle(PreviewProblem.Unavailable), refused.state)

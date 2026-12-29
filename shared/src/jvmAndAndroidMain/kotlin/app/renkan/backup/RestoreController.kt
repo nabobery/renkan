@@ -46,6 +46,7 @@ internal class RestoreController(
     private val scope: CoroutineScope,
     private val capacity: RestoreCapacity,
     private val afterAdmission: () -> Unit = {},
+    private val afterConfirmation: suspend () -> Unit = {},
     private val ids: () -> Pair<ImportAttemptId, ImportCollectionId> = { ImportAttemptId.random() to ImportCollectionId.random() },
     private val merge: MergePolicy? = null,
     private val map: suspend (BackupContents, BackupPreview, BackupLimits) -> FreshRestore = ::freshRestoreOf,
@@ -539,6 +540,7 @@ internal class RestoreController(
         }
         if (merge != null && mergeInto(s, file, leases, merge, gate)) return s.recorded
         val confirmation = awaitConfirmation(s, file, leases)
+        afterConfirmation()
         val db = library.openDatabase()
         val reviewed = confirmation.reviewedImport
         val existing = s.recorded ?: reviewed.check(db)
