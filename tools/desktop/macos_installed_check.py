@@ -73,9 +73,9 @@ def sha256(path):
 
 
 def manifest(folder):
-    """One line per entry under FOLDER, FOLDER itself first, sorted by path. Links under FOLDER are listed, not
-    followed. Fails when FOLDER itself is a link: Renkan opens the folder a link leads to, which the list would miss.
-    Links among FOLDER's parents need no check, because the system follows them to the folder Renkan opens too."""
+    """One line per entry under FOLDER, FOLDER itself first, sorted by path. Fails when FOLDER or anything under it
+    is a link: Renkan opens and writes what a link leads to, which the list would miss. Links among FOLDER's parents
+    need no check, because the system follows them to the folder Renkan opens too."""
     root = Path(folder)
     try:
         status = root.lstat()
@@ -96,7 +96,8 @@ def manifest(folder):
         elif stat.S_ISREG(status.st_mode):
             line += f" size={status.st_size} sha256={sha256(path)}"
         elif stat.S_ISLNK(status.st_mode):
-            line += f" target={os.readlink(path)!r}"
+            raise OSError(f"{path} is a link to {os.readlink(path)}. Renkan would read and write what it leads to, "
+                          "which this check does not list; run it without the link")
         lines.append(line)
     return sorted(lines)
 

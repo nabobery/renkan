@@ -154,9 +154,17 @@ class ManifestTest(unittest.TestCase):
     def test_an_untouched_folder_lists_the_same(self):
         (self.data / "offline").mkdir(parents=True)
         (self.data / "library.db").write_bytes(b"x")
-        (self.data / "link").symlink_to("library.db")
         self.assertEqual(helper.manifest(self.data), helper.manifest(self.data))
-        self.assertEqual(4, len(helper.manifest(self.data)))
+        self.assertEqual(3, len(helper.manifest(self.data)))
+
+    def test_a_link_inside_the_folder_is_refused(self):
+        (self.data / "offline").mkdir(parents=True)
+        elsewhere = Path(self.folder.name) / "library.db"
+        elsewhere.write_bytes(b"x")
+        (self.data / "library.db").symlink_to(elsewhere)
+        with self.assertRaises(OSError) as refused:
+            helper.manifest(self.data)
+        self.assertIn(f"{self.data / 'library.db'} is a link to {elsewhere}", str(refused.exception))
 
     def test_a_folder_that_is_a_link_is_refused(self):
         elsewhere = Path(self.folder.name) / "elsewhere"
