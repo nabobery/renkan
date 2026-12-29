@@ -570,6 +570,7 @@ class ClaimedPlaceSessionTest {
             session.onShowDrawn()
 
             assertEquals(0f, session.scrollBy(40f))
+            session.settle()
             assertTrue(!session.drawFramesUntil(1_500) { saves.completions > 0 }, "The first forward scroll at the end after the jump completed the chapter.")
             assertEquals(0, saves.completions, "A save carried the chapter as completed.")
 

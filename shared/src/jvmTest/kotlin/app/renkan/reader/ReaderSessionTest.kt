@@ -1272,7 +1272,7 @@ class ReaderSessionTest {
         assertEquals(1, saves.attempts.get())
         saves.failWith = null
         session.settle()
-        saves.awaitUpdates(1)
+        session.showing { it.notice == null }
         val savedAsRead = session.savedAsRead
         session.close()
 
@@ -1397,6 +1397,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         assertEquals(590f, session.scrollBy(590f))
+        session.settle()
         session.rendered(600)
         withTimeout(3_000) { while (imaging.decodes.none { it.page == "1.png" && it.bottom == 1200 }) delay(5) }
 
@@ -1420,6 +1421,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
 
         session.readToTheEnd(600)
+        session.settle()
         val failed = session.showing { it.problem != null }
         val problem = assertNotNull(failed.problem)
         assertTrue("Page 2" in problem.message, problem.message)
@@ -1538,14 +1540,17 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
         session.rendered(600)
 
         assertTrue(session.drawFramesUntil(5_000) { pagesObject.reads.count { it == "3.png" } == 1 && pagesObject.reading.get() == 1 }, "The checks did not get there.")
         session.scrollBy(-300f)
+        session.settle()
         withTimeout(3_000) { while (pagesObject.reading.get() > 0) delay(5) }
         assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "The chapter completed after the person left its end.")
 
         session.scrollBy(300f)
+        session.settle()
         assertTrue(session.drawFramesUntil(5_000) { pagesObject.reads.count { it == "3.png" } == 2 && pagesObject.reading.get() == 1 }, "The checks did not get there.")
         session.close()
 
@@ -1566,6 +1571,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
         session.rendered(600)
 
         assertTrue(session.drawFramesUntil(5_000) { pagesObject.reads.containsAll(pages.map { it.entryName }) && pagesObject.reading.get() == 0 && imaging.open.get() == 0 }, "The checks did not get there.")
@@ -2483,7 +2489,9 @@ class ReaderSessionTest {
             session.setViewport(1024, 768)
             session.coveredOrFailed(768)
             session.scrollBy(2_000f)
+            session.settle()
             assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
+            assertTrue(imaging.decodes.any { imaging.failing(it) }, "The first page's last band never failed to decode.")
         } finally {
             session.close()
         }
@@ -3108,6 +3116,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
+        session.settle()
         assertTrue(session.drawFramesUntil { (session.view.value as ReaderView.Showing).problem != null }, "The skipped pages were not checked.")
         assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark })
         session.markRead()
@@ -3190,6 +3199,7 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         session.showing { it.problem != null }
         session.scrollBy(100_000f)
+        session.settle()
         session.showing { it.offersReadMark && it.problem != null }
 
         session.retry()
@@ -3487,6 +3497,7 @@ class ReaderSessionTest {
         assertEquals(setOf(ReaderAction.DownloadAgain, ReaderAction.Retry), problem.actions)
         assertTrue("source" !in problem.message, problem.message)
         session.scrollBy(100_000f)
+        session.settle()
         assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "A damaged page completed the chapter.")
         // A complete copy completes like a file, so the read mark is not offered either.
         assertTrue(!session.showing().offersReadMark)
