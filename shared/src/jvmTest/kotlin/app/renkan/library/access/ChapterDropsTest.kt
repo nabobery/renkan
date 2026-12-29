@@ -97,11 +97,12 @@ class ChapterDropsTest {
         indexer: LocalChapterIndexer,
         documents: LocalDocuments = PathDocuments(),
         reading: PageReading? = null,
+        multipleReaders: Boolean = false,
     ) {
         val dialogs = ScriptedDialogs()
         val picker = DropPicker(dialogs)
         val databasePath = root.resolve("$name.db").toString()
-        val library = LibraryController(databasePath, PackageFormat.Jar, documents, picker, NoGrants, scope, indexer, afterCommit = {}, reading = reading)
+        val library = LibraryController(databasePath, PackageFormat.Jar, documents, picker, NoGrants, scope, indexer, afterCommit = {}, reading = reading, multipleReaders = multipleReaders)
         val drops = ChapterDrops(library, picker, scope)
 
         /** An offer of [path] that only an adding action may take, as a drop makes it. */
@@ -164,8 +165,13 @@ class ChapterDropsTest {
         }
     }
 
-    private fun one(test: suspend (Side) -> Unit, documents: LocalDocuments = PathDocuments(), reading: PageReading? = null) {
-        val side = Side("library", LocalChapterIndexer(), documents, reading)
+    private fun one(
+        test: suspend (Side) -> Unit,
+        documents: LocalDocuments = PathDocuments(),
+        reading: PageReading? = null,
+        multipleReaders: Boolean = false,
+    ) {
+        val side = Side("library", LocalChapterIndexer(), documents, reading, multipleReaders)
         try {
             runBlocking { withTimeout(20_000) { test(side) } }
         } finally {
@@ -480,6 +486,18 @@ class ChapterDropsTest {
             side.library.reader.first { it == null }
             assertEquals(listOf("Open"), side.idle().editions.map { it.seriesTitle })
         }, reading = reading)
+    }
+
+    @Test
+    fun aDropWhileAChapterIsOpenInItsOwnWindowIsAddedBesideIt() {
+        val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
+        one({ side ->
+            side.drop(archive("Open.cbz", "a"))
+            side.library.openChapter(side.idle().editions.single().chapters.single().id)
+            val reader = side.library.readers.first { it.isNotEmpty() }.single()
+            assertEquals(listOf("Open", "Other"), side.drop(archive("Other.cbz", "b")).editions.map { it.first })
+            assertEquals(listOf(reader), side.library.readers.value)
+        }, reading = reading, multipleReaders = true)
     }
 
     /** A title from a backup, in the library, whose two chapters have no pages yet. */
