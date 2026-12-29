@@ -101,11 +101,28 @@ internal fun EditionScreen(
         }
     }
     var choosingLayout by rememberSaveable(edition.id.value) { mutableStateOf(false) }
+    // The layout asked for and not shown yet outlives the dialog, so a choice made after reopening it builds on it.
+    val layoutWrites = rememberCoroutineScope()
+    var requestedLayout by remember(edition.id) { mutableStateOf<Requested?>(null) }
     if (choosingLayout) {
-        EditionLayoutDialog(edition.readingLayout, enabled = state.writable, onDone = { choosingLayout = false }) { layout ->
+        val requested = requestedLayout
+        EditionLayoutDialog(
+            layout = if (requested != null) requested.layout else edition.readingLayout,
+            choosing = state.writable && requested == null,
+            onDone = { choosingLayout = false },
+        ) { layout ->
             val current = library.state.value
-            if (agreement.active && !current.staleListing && current.writable && current.editions.any { it.id == edition.id && it.removedAt == null }) {
-                library.setReadingLayout(edition.id, layout)
+            val shown = agreement.active && !current.staleListing && current.writable &&
+                current.editions.any { it.id == edition.id && it.removedAt == null }
+            if (requestedLayout == null && shown) {
+                requestedLayout = Requested(layout)
+                layoutWrites.launch {
+                    try {
+                        library.setReadingLayout(edition.id, layout)
+                    } finally {
+                        requestedLayout = null
+                    }
+                }
             }
         }
     }
@@ -153,28 +170,15 @@ internal fun EditionScreen(
 }
 
 /**
- * The layout every chapter of the title opens in on this device, which [onChoose] sets at once, or resets with null.
- * Choosing a layout in the reader changes only the chapter being read; this one comes before it whenever a chapter
- * opens (ADR 0044).
+ * The layout every chapter of the title opens in on this device, or the one asked for and not shown yet, which
+ * [onChoose] sets, or resets with null, while [choosing]. Choosing a layout in the reader changes only the chapter
+ * being read; this one comes before it whenever a chapter opens (ADR 0044).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EditionLayoutDialog(layout: ReadingLayout?, enabled: Boolean, onDone: () -> Unit, onChoose: suspend (ReadingLayout?) -> Unit) {
-    // A choice waits until the last one is shown, so each one builds on the layout the library holds.
-    val scope = rememberCoroutineScope()
-    var requested by remember { mutableStateOf<Requested?>(null) }
-    val shown = requested.let { if (it != null) it.layout else layout }
-    val choosing = enabled && requested == null
+private fun EditionLayoutDialog(layout: ReadingLayout?, choosing: Boolean, onDone: () -> Unit, onChoose: (ReadingLayout?) -> Unit) {
     fun choose(next: ReadingLayout?) {
-        if (requested != null) return
-        requested = Requested(next)
-        scope.launch {
-            try {
-                onChoose(next)
-            } finally {
-                requested = null
-            }
-        }
+        if (choosing) onChoose(next)
     }
     AlertDialog(
         onDismissRequest = onDone,
@@ -182,24 +186,24 @@ private fun EditionLayoutDialog(layout: ReadingLayout?, enabled: Boolean, onDone
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    shown?.let { "Every chapter of this title opens in ${it.described()}, on this device." }
+                    layout?.let { "Every chapter of this title opens in ${it.described()}, on this device." }
                         ?: "No layout is chosen. The next or previous chapter keeps the layout you're reading in. Other chapters open as they were last read, or as a continuous column.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Text("Layout", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val pagedDirection = shown?.direction?.takeIf { shown.mode != ReadingMode.Continuous } ?: ReadingDirection.RightToLeft
+                    val pagedDirection = layout?.direction?.takeIf { layout.mode != ReadingMode.Continuous } ?: ReadingDirection.RightToLeft
                     for ((mode, label) in ReadingModeChoices) {
-                        LayoutChoice(label, selected = shown?.mode == mode, enabled = choosing) {
+                        LayoutChoice(label, selected = layout?.mode == mode, enabled = choosing) {
                             choose(ReadingLayout(mode, if (mode == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection))
                         }
                     }
                 }
                 Text("Reading direction", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val paged = shown?.takeIf { it.mode != ReadingMode.Continuous }
+                    val paged = layout?.takeIf { it.mode != ReadingMode.Continuous }
                     for ((direction, label) in ReadingDirectionChoices) {
-                        LayoutChoice(label, selected = shown?.direction == direction, enabled = choosing && paged != null) {
+                        LayoutChoice(label, selected = layout?.direction == direction, enabled = choosing && paged != null) {
                             if (paged != null) choose(ReadingLayout(paged.mode, direction))
                         }
                     }
@@ -208,7 +212,7 @@ private fun EditionLayoutDialog(layout: ReadingLayout?, enabled: Boolean, onDone
         },
         confirmButton = { TextButton(modifier = LibraryActionSize, onClick = onDone) { Text("Done") } },
         dismissButton = {
-            TextButton(modifier = LibraryActionSize, enabled = choosing && shown != null, onClick = { choose(null) }) { Text("Reset layout") }
+            TextButton(modifier = LibraryActionSize, enabled = choosing && layout != null, onClick = { choose(null) }) { Text("Reset layout") }
         },
     )
 }

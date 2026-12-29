@@ -144,7 +144,7 @@ class EditionScreenTest {
     }
 
     @Test
-    fun aChoiceMadeBeforeTheLastOneIsShownBuildsOnTheLastOne() = runComposeUiTest {
+    fun aChoiceMadeBeforeTheLastOneIsShownBuildsOnTheLastOneEvenAfterTheDialogReopens() = runComposeUiTest {
         val start = first.copy(readingLayout = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft))
         val library = fixtures.FakeLibrary(rows.copy(editions = listOf(start)))
         val publication = CompletableDeferred<Unit>().also { library.layoutPublication = it }
@@ -154,6 +154,12 @@ class EditionScreenTest {
         onNodeWithText("Layout for this title…").performClick()
 
         onNodeWithText("Two pages").performClick()
+        onNodeWithText("Left to right").performClick()
+        onNodeWithText("Done").performClick()
+        onNodeWithText("Layout for this title").assertDoesNotExist()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Layout for this title…").performClick()
+        onNodeWithText("Two pages").assertIsSelected()
         onNodeWithText("Left to right").performClick()
         publication.complete(Unit)
         waitForIdle()
