@@ -101,6 +101,7 @@ import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
@@ -208,6 +209,11 @@ class LibraryScreenTest {
 
         override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) {
             calls += "bookmark ${chapterId.value} $bookmarked"
+        }
+
+        override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+            calls += "layout ${editionId.value} ${layout?.let { "${it.mode} ${it.direction}" }}"
+            state.value = state.value.copy(editions = state.value.editions.map { if (it.id == editionId) it.copy(readingLayout = layout) else it })
         }
 
         /** The chapters marked, as the screen passed them. */

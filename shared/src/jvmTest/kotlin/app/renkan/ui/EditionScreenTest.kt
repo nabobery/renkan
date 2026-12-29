@@ -53,6 +53,9 @@ import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingLayout
+import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.SourceInstanceId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,6 +88,67 @@ class EditionScreenTest {
         onNodeWithText("Back to editions").performClick()
         onNodeWithText("Ch. 42").assertDoesNotExist()
         assertEquals(listOf("open c2", "close"), library.calls)
+    }
+
+    @Test
+    fun titleLayoutIsChosenAndResetByPointerAndKeyboardForThatEditionOnly() = runComposeUiTest {
+        val library = fixtures.FakeLibrary(rows.copy(editions = listOf(first, second)))
+        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(library = library) } }
+        onAllNodesWithText("Standard")[0].performClick()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Layout for this title…").performClick()
+        onNodeWithText("Layout for this title").assertIsDisplayed()
+        onNodeWithText("Each chapter opens in the layout it was last read in.").assertIsDisplayed()
+        onNodeWithText("Two pages").assertIsNotSelected()
+        onNodeWithText("Right to left").assertIsNotEnabled()
+        onNodeWithText("Reset layout").assertIsNotEnabled()
+
+        onNodeWithText("Two pages").performClick()
+        onNodeWithText("Two pages").assertIsSelected()
+        onNodeWithText("Right to left").assertIsSelected()
+        onNodeWithText("Every chapter of this title opens in two pages, right to left, on this device.").assertIsDisplayed()
+        onNodeWithText("Left to right").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Left to right").assertIsSelected()
+        onNodeWithText("Right to left").assertIsNotSelected()
+        onNodeWithText("Reset layout").performClick()
+        onNodeWithText("Two pages").assertIsNotSelected()
+        onNodeWithText("Left to right").assertIsNotEnabled()
+        onNodeWithText("Done").performClick()
+        onNodeWithText("Layout for this title").assertDoesNotExist()
+
+        onNodeWithContentDescription("More actions for Standard").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Layout for this title…").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Single page").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Single page").assertIsSelected()
+        onNodeWithText("Continuous").performClick()
+        onNodeWithText("Continuous").assertIsSelected()
+        onNodeWithText("Top to bottom").assertIsNotEnabled()
+        onNodeWithText("Reset layout").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Continuous").assertIsNotSelected()
+        onNodeWithText("Reset layout").assertIsNotEnabled()
+        onNodeWithText("Done").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Layout for this title").assertDoesNotExist()
+        onNodeWithText("Ch. 41").assertIsDisplayed()
+
+        assertEquals(
+            listOf(
+                "layout e1 TwoPages RightToLeft", "layout e1 TwoPages LeftToRight", "layout e1 null",
+                "layout e1 SinglePage RightToLeft", "layout e1 Continuous TopToBottom", "layout e1 null",
+            ),
+            library.calls,
+        )
+        assertEquals(null, library.state.value.editions.single { it.id == second.id }.readingLayout)
+    }
+
+    @Test
+    fun titleLayoutCannotBeChosenWhileTheLibraryCannotBeWritten() = runComposeUiTest {
+        val chosen = first.copy(readingLayout = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft))
+        val library = fixtures.FakeLibrary(rows.copy(writable = false, editions = listOf(chosen)))
+        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(library = library) } }
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Layout for this title…").assertIsNotEnabled()
+        assertTrue(library.calls.none { it.startsWith("layout") })
     }
 
     @Test
