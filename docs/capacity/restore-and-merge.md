@@ -387,6 +387,47 @@ The desktop app applies this profile's desktop cap as a provisional development 
 
 These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. Before preparing a restore or merge and again before writing it, the desktop requires 72 MiB free on the disk that holds the library: 1.25 times 32 MiB, twice the largest database and journal measured at 20,000 chapters, plus 32 MiB. It refuses the write when it can't read the free space. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
 
+## Where the write spends time
+
+The [optional SQLite profile](../../tools/capacity/README.md#profiling-sqlite) separates preparation
+and execution of the two inserts in `SqlImportRows.storeChapter` from the other statements and
+the commit. Both inserts go through `executeOne`, which adds `RETURNING 1` and checks that exactly
+one row changed. Each 20,000 chapter run below prepared 40,000 chapter inserts and stepped them
+80,000 times. A step can include constraint and index work, storage waits and time off CPU.
+
+These are **desktop diagnostics only**. On 2026-12-29, 18:26–18:29 UTC, an Apple M4 with
+Temurin 21.0.13.1 ran the uniform 20,000 chapter cases in fresh 512 MiB JVMs, using the harness
+changes on top of `1e20f815` and AndroidX bundled SQLite 2.7.1. Other builds ran concurrently.
+The first batch ran once per scenario and the second twice. All six passed their correctness
+checks, including counts, integrity and foreign keys. Times are in ms, rounded independently.
+BEGIN took less than 0.1 ms in each. The remainder includes binding, closing statements, Kotlin
+work and the probe itself.
+
+| Scenario and batch | Write | Chapter prepares | Chapter steps | Other prepares and steps | COMMIT step | Remainder |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Restore A | 1,117 | 351 | 529 | 34 | 9 | 194 |
+| Restore B1 | 2,132 | 348 | 1,174 | 36 | 368 | 206 |
+| Restore B2 | 6,361 | 353 | 5,526 | 152 | 50 | 281 |
+| Merge A | 3,764 | 487 | 704 | 2,252 | 6 | 315 |
+| Merge B1 | 1,154 | 277 | 452 | 15 | 257 | 153 |
+| Merge B2 | 836 | 248 | 309 | 15 | 126 | 139 |
+
+Preparing and stepping the two chapter inserts took most of the write in five runs. In merge A
+the remaining statements took most of it, a delay neither repeat reproduced. A separate ordinary
+run of each scenario wrote in 1,757 ms for restore and 1,968 ms for merge. The load varied too
+much to estimate probe overhead. Keep these runs out of the capacity tables and gate decisions.
+
+The largest observed pager cache reading was 2,112,384 bytes in both phases of all six runs.
+Each write had 84 samples. Each first listing read had 42 for restore or 48 for merge. These are
+samples of the library connection's current usage. They can miss spikes, overlap native heap
+and PSS, and say nothing about the phone's cache. The earlier phone runs have no such samples.
+
+On a designated test phone, compare separate ordinary and diagnostic batches at 1,000 and
+20,000 chapters. Check which statement groups, commit and residual costs repeat across shapes
+before choosing a change. If preparation dominates there, test statement reuse while retaining
+row checks, receipts and the single atomic write. A decision on the 2 s target and a measured
+native reserve are both still pending. Android restore and merge remain unavailable.
+
 ## Still needed from a physical device
 
 [One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS. No native reserve has been set. Native heap and PSS overlap, and neither isolates the bundled SQLite page cache, so keep the native gate undefined until the cache is measured from the library's own SQLite connections during the write and listing.

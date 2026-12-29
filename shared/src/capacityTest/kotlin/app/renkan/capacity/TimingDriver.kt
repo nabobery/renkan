@@ -12,7 +12,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
  * Only the first of the run's immediate transactions is the import's, so a save asked for during its write
  * and a category removed after it are not counted as one.
  */
-class TimingDriver : SQLiteDriver {
+internal class TimingDriver(private val extension: String? = null) : SQLiteDriver {
 
     /** Runs once, inside the import's write transaction, after it has begun. */
     @Volatile
@@ -53,7 +53,11 @@ class TimingDriver : SQLiteDriver {
     private var writing = false
     private var capped = false
 
-    fun reset() {
+    @Volatile
+    private var profile: SqliteProfile? = null
+
+    fun reset(profile: SqliteProfile? = null) {
+        this.profile = profile
         writeCount = 0
         begunNanos = 0
         endedNanos = 0
@@ -64,8 +68,10 @@ class TimingDriver : SQLiteDriver {
     }
 
     override fun open(fileName: String): SQLiteConnection {
-        val db = BundledSQLiteDriver().open(fileName)
+        val db = BundledSQLiteDriver().apply { extension?.let { addExtension(it) } }.open(fileName)
         return object : SQLiteConnection by db {
+            private var listingProfile: SqliteProfile? = null
+
             override fun prepare(sql: String): SQLiteStatement {
                 if (writing && !capped && capPagesAfterFirstSeriesInsert && sql.startsWith("INSERT INTO series ")) applyCap(db)
                 if (sql == "ROLLBACK" && writing) {
@@ -73,7 +79,10 @@ class TimingDriver : SQLiteDriver {
                     endedNanos = System.nanoTime()
                 }
                 val statement = try {
-                    db.prepare(sql)
+                    when {
+                        writing -> profile?.prepareWrite(db, sql)
+                        else -> listingProfile?.prepareListing(db, sql)
+                    } ?: db.prepare(sql)
                 } catch (failure: Throwable) {
                     recordFailure(failure)
                     throw failure
@@ -87,7 +96,7 @@ class TimingDriver : SQLiteDriver {
                     }
                     !writing -> statement
                     sql == "COMMIT" -> object : SQLiteStatement by statement {
-                        override fun step(): Boolean = stepOrFail(statement)
+                        override fun step(): Boolean = stepOrFail(statement).also { listingProfile = profile }
                     }
                     capped -> object : SQLiteStatement by statement {
                         override fun step(): Boolean = stepWhileCapped(statement)
@@ -114,6 +123,7 @@ class TimingDriver : SQLiteDriver {
     }
 
     private fun begin(started: Long) {
+        profile?.beginNanos = System.nanoTime() - started
         writing = true
         writeCount++
         begunNanos = started
@@ -121,9 +131,11 @@ class TimingDriver : SQLiteDriver {
     }
 
     private fun stepOrFail(statement: SQLiteStatement): Boolean = try {
+        val start = if (profile != null) System.nanoTime() else 0L
         statement.step().also {
             writing = false
             endedNanos = System.nanoTime()
+            profile?.committed(endedNanos - begunNanos, endedNanos - start)
         }
     } catch (failure: Throwable) {
         recordFailure(failure)

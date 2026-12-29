@@ -1,5 +1,6 @@
 package app.renkan.capacity
 
+import androidx.sqlite.SQLiteConnection
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -148,6 +149,48 @@ class CapacityObservationTest {
         assertTrue(waited)
         assertTrue(destroyed)
         assertEquals(3, closed)
+    }
+
+    @Test
+    fun cacheReadsFollowTheConnectionThatOwnsThePages() {
+        val extension = CapacityDesktopChild.sqliteExtension() ?: return
+        val driver = TimingDriver(extension)
+        fun SQLiteConnection.cache() = prepare("SELECT renkan_cache_bytes()").use {
+            check(it.step())
+            it.getLong(0)
+        }
+        driver.open(":memory:").use { db ->
+            driver.open(":memory:").use { control ->
+                val before = db.cache()
+                val untouched = control.cache()
+                db.prepare("BEGIN IMMEDIATE").use { it.step() }
+                db.prepare("CREATE TABLE payload AS SELECT zeroblob(131072)").use { it.step() }
+                assertTrue(db.cache() > before)
+                assertEquals(untouched, control.cache())
+                db.prepare("ROLLBACK").use { it.step() }
+            }
+        }
+    }
+
+    @Test
+    fun aReopenedConnectionCannotSupplyMissingListingSamples() {
+        val extension = CapacityDesktopChild.sqliteExtension() ?: return
+        val driver = TimingDriver(extension)
+        val profile = SqliteProfile()
+        driver.reset(profile)
+        driver.open(":memory:").use { db ->
+            db.prepare("BEGIN IMMEDIATE").use { it.step() }
+            db.prepare("CREATE TABLE series (id INTEGER)").use { it.step() }
+            db.prepare("COMMIT").use { it.step() }
+        }
+        driver.open(":memory:").use { db ->
+            db.prepare("CREATE TABLE series (id INTEGER)").use { it.step() }
+            db.prepare("BEGIN DEFERRED").use { it.step() }
+            db.prepare("SELECT * FROM series s, series e ORDER BY s.rowid, e.rowid").use { it.step() }
+            db.prepare("COMMIT").use { it.step() }
+        }
+        assertFalse(profile.complete)
+        assertEquals(0, profile.listing.count)
     }
 
     @Test

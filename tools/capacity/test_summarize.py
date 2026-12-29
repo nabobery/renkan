@@ -180,6 +180,44 @@ def normal_heap_run(run=1):
 
 class SummarizeTest(unittest.TestCase):
 
+    def test_sqlite_diagnostics_stay_per_run_and_out_of_gates(self):
+        run = normal_heap_run()
+        run["sqliteProfile"] = {
+            "writeCacheBytes": 123456, "writeSamples": 16, "listingCacheBytes": 654321, "listingSamples": 3,
+            "beginNanos": 1000000, "commitNanos": 2000000, "otherNanos": 3000000,
+            "statements": {"chapter": {"prepares": 1000, "steps": 2000,
+                                       "prepareNanos": 12500000, "stepNanos": 20700000}},
+        }
+        report = "\n".join(self.lines([run]))
+        self.assertIn("123456", report)
+        self.assertIn("654321", report)
+        self.assertIn("| chapter | 1000 | 2000 | 12.5 | 20.7 |", report)
+        self.assertNotIn("passingRuns", report)
+        with self.assertRaisesRegex(SystemExit, "separately"):
+            self.lines([run, normal_heap_run(2)])
+
+    def test_sqlite_missing_samples_cannot_pass_as_zero(self):
+        run = normal_heap_run()
+        run["sqliteProfile"] = {}
+        with self.assertRaisesRegex(SystemExit, "SQLite"):
+            self.lines([run])
+        run.update(passed=False, outcome="failed")
+        self.assertIn("failed", "\n".join(self.lines([run])))
+
+    def test_only_empty_failure_lines_can_lack_the_profile_marker(self):
+        profile = dict(normal_heap_run(), passed=False, outcome="failed", sqliteProfile={})
+        killed = runner_line("merge", 2, "processEnded", False, "killed", platform="android", heap=128)
+        self.assertIn("processEnded", "\n".join(self.lines([profile, killed])))
+        failed = dict(normal_heap_run(2), passed=False, outcome="outOfMemory", timings={})
+        with self.assertRaisesRegex(SystemExit, "separately"):
+            self.lines([profile, failed])
+
+    def test_invalid_sqlite_profile_has_a_run_number(self):
+        for invalid in (None, {"writeCacheBytes": 1, "writeSamples": 1, "listingCacheBytes": 2,
+                               "listingSamples": 2, "statements": {"chapter": {}}}):
+            with self.assertRaisesRegex(SystemExit, "SQLite profile for run 3"):
+                self.lines([dict(normal_heap_run(3), sqliteProfile=invalid)])
+
     def test_normal_heap_ledger_names_the_batch_and_shares_without_claiming_a_reserve(self):
         lines = [normal_heap_run(i) for i in range(1, 6)]
         lines[0]["mergeReservedPeakBytes"] = 12 * MIB

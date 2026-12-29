@@ -51,6 +51,7 @@ object CapacityDesktopChild {
                 productionAvailableBytes = available,
                 databasePath = database,
                 workDir = scratch.resolve(WORK),
+                sqliteExtension = sqliteExtension(),
                 capChapters = if (of == Scenario.OverCap) chapters - 1 else null,
             )
             val result = runBlocking { runCapacity(config(scenario), DesktopProbe(), documents, localChapters) }
@@ -72,6 +73,13 @@ object CapacityDesktopChild {
     private const val KEPT_PREFIX = "renkan-capacity-kept"
     private const val DATABASE = "library.db"
     private const val WORK = "work"
+
+    internal fun sqliteExtension(): String? {
+        if (System.getenv("RENKAN_CAPACITY_SQLITE")?.toBooleanStrict() != true) return null
+        val file = Path.of("build/capacity/librenkan_cache.so").toAbsolutePath()
+        check(Files.isRegularFile(file)) { "Build the SQLite cache extension first" }
+        return file.toString()
+    }
 
     /** Where the lines go when nothing else is asked for, from the shared module's own directory. */
     fun defaultOutput(projectDir: Path): Path = projectDir.resolve("build").resolve("capacity").resolve("desktop")
