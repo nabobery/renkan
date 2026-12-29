@@ -1,0 +1,26 @@
+# ADR 0048: Closing the library while its database is still opening
+
+## Status
+
+Accepted. Amends [ADR 0021](./0021-linking-imported-titles.md) where closing waits for a link before it waits for queued changes. The rest of ADR 0021 still holds.
+
+## Context
+
+ADR 0021 has closing wait for a running link, stopping one that hadn't reached the writer and waiting for one that had until its access is checked, before it waits for queued changes and closes the database. An action admitted while the database is still opening waits for that open, and its cleanup waits for the database too. When the open never finishes, closing waits for the action, the action waits for the database, and the library never closes.
+
+## Decision
+
+Closing keeps the steps of ADR 0021, in this order:
+
+1. It stops links and other actions from starting and from reaching the writer, and closes the open chapters so their settled places and pending marks are saved.
+2. It cancels the running action but doesn't wait for it yet.
+3. It waits for queued changes to the library's organization, and for a restore or merge being written.
+4. It cancels an open of the database that is still pending and waits for that open to stop.
+5. Only then does it wait for the cancelled action. A link that hadn't reached the writer stops, and one that had finishes its write, its reading back and its access check, as ADR 0021 requires.
+6. It closes the database last, or closes the file if the open finished anyway.
+
+Nothing is closed by force while a lock is held.
+
+## Consequences
+
+Quitting while the database is still opening ends instead of hanging. A link that reached the writer still finishes before the database closes. Queued changes are now waited for before the link rather than after it. They don't depend on the link, so neither order loses one. `LibraryShutdownTest` covers an action admitted while the database never opens, and an edit accepted while it opens beside an admitted action.

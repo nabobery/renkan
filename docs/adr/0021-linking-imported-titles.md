@@ -4,6 +4,8 @@
 
 Accepted on desktop. Decides the linking that [ADR 0019](./0019-imported-titles-without-pages.md) leaves to a later decision. Narrows what ordinary Add and Read from a source do in [ADR 0011](./0011-source-instances-and-remote-editions.md), and what adding files does in [ADR 0004](./0004-device-local-file-access-and-relink.md), for titles that came from a backup.
 
+[ADR 0048](./0048-closing-while-the-library-opens.md) amends the order in which closing waits for a link, under **Linking**.
+
 [ADR 0032](./0032-reading-downloaded-chapters.md) amends **Chapters of a title linked to a source**: a chapter its source no longer lists opens when its current pages are completely downloaded, and still asks the source nothing.
 
 The library screen offers **Link a file…**, **Link a folder…** and **Add to library** for eligible imported titles. The desktop app creates those titles by restoring or merging a backup. Android can't create them yet, and this stays Proposed there until Android offers restore.
@@ -109,7 +111,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - Browsing happens before the action. Files are chosen and read during the action, as when adding files, and outside every transaction. No lock of the listing, its admission, open chapters or the writer is held while files or the network are awaited.
 - One write transaction stores the link and checks again every fact it relies on: the source and account, membership, removal, existing links and keys, the chapters and their generations, and the files. Any difference refuses the whole link.
 - The action can be cancelled while files are chosen and read. Once it hands the link to the writer, the write, the reading back and the check of access finish even when cancelled.
-- Closing first stops links from starting and from reaching the writer. Admitting a link and registering it as the running action are one step, so closing sees every link it has to wait for. Closing then closes the open chapter, so its settled place and a pending mark are saved. It cancels the running link, then waits for queued changes and a restore or merge being written, and cancels an open of the database that is still pending. Only then does it wait for the link, so one that hadn't reached the writer stops and one that had finishes its access check, and it closes the database last. Nothing is closed by force while a lock is held.
+- Closing first stops links from starting and from reaching the writer. Admitting a link and registering it as the running action are one step, so closing sees every link it has to wait for. Closing then closes the open chapter, so its settled place and a pending mark are saved. It stops a link that hadn't reached the writer, waits for one that had until its access is checked, then waits for queued changes and a restore or merge being written, and closes the database last. Nothing is closed by force while a lock is held.
 - After writing, Renkan reads the link back in a new transaction. That shows what the library holds, not which attempt wrote it. When it can't be read, the outcome stays unknown and nothing is tried again by itself.
 
 **Merging**
