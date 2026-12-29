@@ -140,6 +140,8 @@ class MergeReaderTest {
         handle.close()
         // Once the reader's close has finished, the library is shown again and the comparison with it.
         w.merging { it.isSettled() && it.step == MergeStep.Choosing && it.problem == null }
+        // The listing is shown again before the closing reader leaves the library's closings.
+        until { tasks.isIdle }
         w.reviewedMerge().confirm()
         w.status.first { it is RestoreStatus.Imported && it.isMerge }
         assertEquals(1, driver.writes)
