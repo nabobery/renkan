@@ -577,6 +577,7 @@ private fun PreviewProblem.explanation(): String = when (this) {
     PreviewProblem.NotEnoughSpace -> NOT_ENOUGH_SPACE
     PreviewProblem.Incomplete -> "The file's size changed while Renkan copied it, or only part of it arrived. Try again."
     PreviewProblem.Unavailable -> "Renkan couldn't open or copy the file. It may have moved, or access to it may have ended."
+    PreviewProblem.LibraryChanged -> "The library changed after you reviewed this backup. Choose the file again to review it."
     PreviewProblem.ReadersOpen -> "Close the open chapters, then choose the file again."
 }
 

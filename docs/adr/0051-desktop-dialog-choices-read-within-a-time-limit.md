@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Supersedes [ADR 0049](./0049-desktop-windows-and-drops-while-work-runs.md) where the desktop picker's own dialog describes its choice with no time limit, and for the wording of a drop refused while the lookup threads are busy. The rest of ADR 0049 still holds.
+Accepted. Supersedes [ADR 0049](./0049-desktop-windows-and-drops-while-work-runs.md) where the desktop picker's own dialog describes its choice with no time limit, and for the wording of a drop refused while the lookup threads are busy. The rest of ADR 0049 still holds. Amended below for what the library says when a dialog's choice can't be read in time.
 
 ## Context
 
@@ -18,3 +18,12 @@ ADR 0049 bounded reading a dropped path, because a share that stops answering ca
 ## Consequences
 
 The picker lives in `shared/src/jvmMain/kotlin/app/renkan/library/access/PathChapterPicker.kt`, and `DesktopChapterPicker` passes it the native dialogs. Backup and export dialogs are unchanged. Reading a chosen chapter's pages after it was described is still unbounded, as ADR 0049 says for drops. The notice is the library's general file failure until `LibraryController` describes the lookup's failure. Real SMB and UNC shares aren't tested. The tests use lookups that block.
+
+## Amendment: the library names the timeout
+
+The library now describes a dialog choice whose lookup timed out, instead of showing its general file failure. The lookup's failure implements `LocationTimeout`, which `LibraryController` can match from shared JVM and Android code. On a timeout the library shows:
+
+- “A drive or network share didn't answer. Check that it's connected.” when the lookup started and got no answer;
+- “Renkan is still waiting for a drive or network share. Try again shortly.” when the lookup never got a thread, because earlier lookups still hold both.
+
+Neither message names the item or includes the system's error text. A drop still shows its own reason, which names the dropped item. Other read failures keep “Renkan couldn't read the files.”
