@@ -900,6 +900,22 @@ class RestoreControllerTest {
     }
 
     @Test
+    fun anOccupiedLibraryWhoseListingFailedAfterReviewIsUnavailable() = fixture {
+        val w = window(bytes)
+        w.choose()
+        val confirm = w.review()
+        library.openDatabase().write { it.createCategory("Other") }
+        driver.beforeListing = { throw java.io.IOException() }
+        library.retryListing()
+        library.state.first { !it.categoriesCurrent }
+        confirm.confirm()
+        val refused = withTimeout(5_000) { w.frame.first { it.step == RestoreStep.Refused } }
+        assertEquals(BackupState.Idle(PreviewProblem.Unavailable), refused.state)
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+    }
+
+    @Test
     fun aListingChangeDuringMappingRefusesTheReviewedImport() = fixture {
         checkRelistDuringMapping(PreviewProblem.LibraryChanged)
     }

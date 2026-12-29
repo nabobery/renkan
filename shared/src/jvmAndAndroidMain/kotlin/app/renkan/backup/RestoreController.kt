@@ -542,7 +542,10 @@ internal class RestoreController(
         val db = library.openDatabase()
         val reviewed = confirmation.reviewedImport
         val existing = s.recorded ?: reviewed.check(db)
-        if (existing == RestoreStatus.NotApplied) throw PreviewRefusal(PreviewProblem.LibraryChanged)
+        if (existing == RestoreStatus.NotApplied) {
+            val current = library.state.value.run { loaded && categoriesCurrent }
+            throw PreviewRefusal(if (current) PreviewProblem.LibraryChanged else PreviewProblem.Unavailable)
+        }
         if (existing != null) {
             synchronized(lock) {
                 if (!s.finishing && (session !== s || !canStart())) return null
