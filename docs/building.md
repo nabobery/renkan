@@ -485,7 +485,24 @@ Each pull request and each push to `main` run these workflows:
 | --- | --- | --- | --- |
 | CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
-| Windows | Windows | Shared JVM tests, the MSI package, installation, a launch check of the installed app, and a check that closing its window quits with exit code 0 and frees `library.lock` | `shared`, `desktopApp`, Gradle files or the workflow |
+| Windows | Windows | Shared JVM tests and an upgrade between two MSIs that differ only in version, described below | `shared`, `desktopApp`, Gradle files, the workflow or its scripts |
+
+The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the same commit, and writes the SHA-256 of each, the commit and the runner's Windows version and architecture to the job summary. It then:
+
+1. Installs 1.0.0, opens it on a new library, and checks that the library has the current schema version.
+2. Replaces that library with the frozen version 23 library of `LibraryMigrationTest`, which `:shared:writeLibraryUpgradeFixture` writes, and opens 1.0.0 on it.
+3. Installs 1.0.1 over 1.0.0 and checks that Windows Installer and Installed apps list only 1.0.1, then opens 1.0.1 on the library.
+4. Uninstalls 1.0.1 and checks that nothing named Renkan is installed and that the library file is unchanged.
+
+Each launch checks that the app holds `library.db` open, which it does only once the library passed its checks and any upgrade, and that closing its window quits with exit code 0 and frees `library.lock`. After each launch on the version 23 library, `.github/scripts/check_library_upgrade.py` checks that it has the current schema version, the same tables and indexes as the new library, SQLite's integrity and foreign key checks pass, and every row of the version 23 library is still there. Downloaded chapters are the exception: the app settles them against the files it finds when its window shows, so their rows may change or go, but none may appear. It also checks that 1.0.1 leaves the library exactly as 1.0.0 left it. The job uploads the installer logs, a capture of each window and the library snapshots.
+
+The workflow does not show:
+
+- That Renkan installs and runs for a standard user. The runner installs and runs it as an administrator.
+- That it installs and runs on a clean computer. The runner image has its own JDK and other tools.
+- What Microsoft Defender and SmartScreen do with an MSI downloaded from a release. The runner installs a file it built, quietly.
+- An upgrade from an MSI that an earlier commit built. Both MSIs come from the same commit, so only the installer's upgrade and the library's schema upgrade are tested.
+- What the window shows. The job reads no text in it, so a message in the window is seen only in the uploaded captures.
 
 The Apple and Windows workflows can also be started manually from the Actions tab. A pushed `v*` tag runs the Desktop release workflow, described under [Releases](#releases).
 
