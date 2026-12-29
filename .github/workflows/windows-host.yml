@@ -1,0 +1,69 @@
+name: Windows host probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'windowsHost/**'
+      - .github/workflows/windows-host.yml
+  pull_request:
+    paths:
+      - 'windowsHost/**'
+      - .github/workflows/windows-host.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build the launcher and trusted probe
+        id: build
+        shell: cmd
+        run: call windowsHost\build.cmd
+
+      - name: Verify LPAC startup before running the suite
+        env:
+          RENKAN_CLIPBOARD_FIXTURE: '1'
+        run: python -Es -X utf8 windowsHost/hosted.py
+
+      - name: Summarize hosted CI
+        if: always()
+        shell: pwsh
+        run: |
+          $report = 'build/windowsHost/results.md'
+          if (!(Test-Path $report)) {
+            New-Item -ItemType Directory -Force build/windowsHost | Out-Null
+            $stage = if ('${{ steps.build.outcome }}' -eq 'success') { 'Probe runner' } else { 'Setup or build' }
+            @"
+          ## Windows host probe (hosted CI)
+
+          | Check | Result | Detail |
+          | --- | --- | --- |
+          | $stage | FAIL | No report produced. See the step log. |
+          | Suite | UNVERIFIED | No results available |
+          "@ | Set-Content $report
+          }
+          Get-Content -Raw $report >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload hosted CI results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-host-results
+          path: build/windowsHost/results.md
+          if-no-files-found: error
+          retention-days: 7

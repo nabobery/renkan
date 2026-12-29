@@ -250,6 +250,11 @@ int wmain(int argc, wchar_t** argv) try {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     require(argc >= 2, "mode");
     auto mode = fs::path(argv[1]).string();
+    if (mode == "normal") {
+        BOOL enclosed;
+        check(IsProcessInJob(GetCurrentProcess(), nullptr, &enclosed), "query enclosing job");
+        std::cout << "enclosing job=" << (enclosed ? 1 : 0) << std::endl;
+    }
     wchar_t path[MAX_PATH];
     auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     require(length && length < MAX_PATH, "launcher path");

@@ -481,7 +481,7 @@ def run_suite():
         f"{len(changed)} new or changed, {len(unavailable)} newly inaccessible, {len(hidden)} inaccessible initially")
 
 
-if __name__ == "__main__":
+def main():
     if not __debug__:
         sys.exit("Run with assertions enabled")
     try:
@@ -493,4 +493,8 @@ if __name__ == "__main__":
         code, log = launch("recover")
         row("cleanup", not code and clean(), f"{len(profiles())} mappings")
         status = table()
-    raise SystemExit(status)
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
