@@ -74,6 +74,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryImportConflictException
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.LibraryReader
+import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.LocalChapterImport
 import app.renkan.library.storage.LocalEditionImport
@@ -646,6 +647,11 @@ class LibraryController internal constructor(
 
     override fun setFavorite(editionId: EditionId, favorite: Boolean) = edit { db ->
         db.write { it.setFavorite(editionId, favorite) }
+        null
+    }
+
+    override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) = edit { db ->
+        db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
         null
     }
 
@@ -1424,6 +1430,8 @@ class LibraryController internal constructor(
         /** The download of the current revision, and whether the chapter's source still lists it, or null for no source's. */
         val copy: OfflineCopy? = null,
         val listed: Boolean? = null,
+        /** The layout the person chose for the chapter's edition on this device, which comes before any other. */
+        val chosenLayout: ReadingLayout? = null,
     )
 
     /**
@@ -1432,12 +1440,15 @@ class LibraryController internal constructor(
      */
     private class CarriedLayout(val layout: Pair<ReadingMode, ReadingDirection>?, val atEnd: Boolean)
 
+    private fun LibraryReader.chosenLayout(chapterId: ChapterId): ReadingLayout? = chapterEdition(chapterId)?.let(::readingLayout)
+
     /**
      * The current revision of [chapterId], where reading starts in it, its layout, and its pages. A
      * saved place in an earlier revision carries over only to the page with the same image. A
-     * chapter opened from another one starts at its start or end in the [carried] layout instead. A
-     * chapter without a file is asked for at its source, which may first give it pages, or others
-     * than [replacing].
+     * chapter opened from another one starts at its start or end instead. It opens in the layout
+     * chosen for its edition, or else the [carried] one, or else the one saved with its place
+     * (ADR 0044). A chapter without a file is asked for at its source, which may first give it
+     * pages, or others than [replacing].
      */
     private suspend fun loadChapter(chapterId: ChapterId, carried: CarriedLayout?, replacing: ManifestRevisionId?): LoadedChapter {
         val db = database.await()
@@ -1447,6 +1458,7 @@ class LibraryController internal constructor(
                 reader.readingProgress(chapterId), revisions, reader.claimedPlace(chapterId),
                 copy = revisions.lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) },
                 listed = reader.remote.isListed(chapterId),
+                chosenLayout = reader.chosenLayout(chapterId),
             )
         }
         if (binding != null) {
@@ -1463,7 +1475,10 @@ class LibraryController internal constructor(
         val loaded = try {
             // Read again, since opening it may have stored its pages, and may have made the claim offerable.
             val reopened = db.read { reader ->
-                StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
+                StoredChapter(
+                    reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId),
+                    chosenLayout = reader.chosenLayout(chapterId),
+                )
             }
             loadChapter(chapterId, carried, reopened, ChapterOrigin.Source) { pages }
         } catch (failure: Throwable) {
@@ -1507,10 +1522,14 @@ class LibraryController internal constructor(
         val start = if (carried == null) saved?.anchor?.let { current.carry(it, stored.revisions) } else null
         // The session checks the revision and the generation again when the person accepts.
         val claimedPlace = stored.claimedPlace?.takeIf { start == null && carried?.atEnd != true }
+        val layout = stored.chosenLayout?.let { it.mode to it.direction }
+            ?: carried?.layout
+            ?: saved?.let { it.mode to it.direction }
+            ?: (ReadingMode.Continuous to ReadingDirection.TopToBottom)
         return LoadedChapter(
             chapterId, progress.generation, current, start, open(), progress.completed,
-            mode = carried?.layout?.first ?: saved?.mode ?: ReadingMode.Continuous,
-            direction = carried?.layout?.second ?: saved?.direction ?: ReadingDirection.TopToBottom,
+            mode = layout.first,
+            direction = layout.second,
             atEnd = carried?.atEnd == true,
             origin = origin,
             claimedPlace = claimedPlace,
@@ -2218,6 +2237,7 @@ class LibraryController internal constructor(
             sourceId = source?.id,
             importedSource = importedSource,
             hasFile = member.hasFile,
+            readingLayout = readingLayout(edition.id),
         )
     }
 
