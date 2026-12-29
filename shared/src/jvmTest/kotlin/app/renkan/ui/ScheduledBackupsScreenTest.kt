@@ -238,7 +238,7 @@ class ScheduledBackupsScreenTest {
             schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = outcome))
             waitForIdle()
             val shown = onNodeWithTag(LATEST_COPY_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
-            assertEquals(outcome.text(running.encrypted), shown)
+            assertEquals(outcome.text(), shown)
             assertFalse(folder in shown || "/" in shown || "backups" in shown, shown)
         }
         assertFalse("saved" in CopyOutcome.CleanupIncomplete.text().lowercase(), "A failed attempt can end with cleanup left to do.")
@@ -280,18 +280,14 @@ class ScheduledBackupsScreenTest {
     }
 
     @Test
-    fun aCopyTooLargeToEncryptSaysEncryptedCopiesHoldLessAndAMissingSecretSaysWhatToDo() = runComposeUiTest {
+    fun largeCopiesHaveTheSameWarningAndAMissingSecretSaysWhatToDo() = runComposeUiTest {
         val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, schedule = running.copy(latest = CopyOutcome.TooLarge)))
         setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
         fun shown() = onNodeWithTag(LATEST_COPY_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
         assertEquals("The library is larger than a copy can hold on this device.", shown())
         schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = CopyOutcome.TooLarge, encrypted = true))
         waitForIdle()
-        assertEquals(
-            "The library is larger than an encrypted copy can hold on this device, which is 64 MiB of copy data. " +
-                "A schedule set up again without encryption can hold up to 256 MiB.",
-            shown(),
-        )
+        assertEquals("The library is larger than a copy can hold on this device.", shown())
         schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = CopyOutcome.KeyUnavailable, encrypted = true))
         waitForIdle()
         assertEquals(
@@ -303,10 +299,10 @@ class ScheduledBackupsScreenTest {
     }
 
     @Test
-    fun theEncryptionChoiceSaysEncryptedCopiesHoldLess() = runComposeUiTest {
+    fun theEncryptionChoiceShowsTheSameLimitForBothKindsOfCopy() = runComposeUiTest {
         val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, encryptionAvailable = true))
         setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
-        val limit = "Encrypted copies hold up to 64 MiB of copy data, and copies without encryption up to 256 MiB."
+        val limit = "Copies hold up to 256 MiB of library data with or without encryption."
         onNodeWithText(limit).performScrollTo().assertExists()
         onNodeWithText("Encrypt copies").performScrollTo().performClick()
         onNodeWithText(limit).performScrollTo().assertExists()

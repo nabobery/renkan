@@ -789,15 +789,12 @@ class DesktopScheduledBackups internal constructor(
  * The desktop's limits for one copy, taken from the measurements in docs/capacity/scheduled-copies.md. A page-heavy
  * library of 1,015,080 rows made a 230 MB copy and stayed verified on a 1 GiB heap with a chapter open, and twice that
  * library also copied and recovered. The row limit keeps the single read, which saves wait behind, near six seconds.
- * An encrypted copy is held in memory, about three times over, while its tag is checked, so it is limited to a quarter
- * of the heap a copy reserves.
  */
 internal val DESKTOP_COPY_CAPACITY = CopyCapacity(
     limits = CopyLimits(
         totalBytes = 256L * 1024 * 1024,
         recordBytes = 64 * 1024,
         snapshot = SnapshotLimits(rows = 1_000_000, textBytes = 256L * 1024 * 1024),
-        encryptedBytes = 64L * 1024 * 1024,
     ),
     heapBytes = 256L * 1024 * 1024,
     recoveryBytes = 512L * 1024 * 1024,

@@ -139,7 +139,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
     BackupSection("Latest backup") {
         Line(schedule.lastSuccess?.let { "Last saved ${it.text}." } ?: "No copy has been saved yet.")
         Text(
-            schedule.latest.text(schedule.encrypted),
+            schedule.latest.text(),
             Modifier.repositoryContent().testTag(LATEST_COPY_TAG).announceWhen(state.problem == null && state.recovery == RecoveryState.Idle),
             style = MaterialTheme.typography.bodyMedium,
         )
@@ -342,8 +342,7 @@ private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     return "${if (total == 1) "1 file" else "$total files"} in this folder can't be used: ${parts.joinToString(", ")}."
 }
 
-/** How the latest copy ended, for a schedule whose copies are [encrypted] or not. */
-internal fun CopyOutcome.text(encrypted: Boolean = false) = when (this) {
+internal fun CopyOutcome.text() = when (this) {
     CopyOutcome.None -> "No copy has been made in this folder yet."
     CopyOutcome.Saved -> "The latest copy was saved and checked."
     CopyOutcome.CleanupIncomplete -> "Some files from an earlier attempt or older copies could not be removed yet. Renkan checks them again next time."
@@ -353,12 +352,7 @@ internal fun CopyOutcome.text(encrypted: Boolean = false) = when (this) {
             "No unencrypted copy was written. Unlock or allow the secret store, then choose Back up now. If the secret is " +
             "gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
     CopyOutcome.CapacityUnavailable -> "The latest copy waits until other work ends and free space can be checked."
-    CopyOutcome.TooLarge -> if (encrypted) {
-        "The library is larger than an encrypted copy can hold on this device, which is 64 MiB of copy data. " +
-            "A schedule set up again without encryption can hold up to 256 MiB."
-    } else {
-        "The library is larger than a copy can hold on this device."
-    }
+    CopyOutcome.TooLarge -> "The library is larger than a copy can hold on this device."
     CopyOutcome.Full -> "The latest copy failed because the folder's disk is too full."
     CopyOutcome.LostAccess -> "The latest copy failed because Renkan can no longer use the folder. Choose another one with Change folder."
     CopyOutcome.Invalid -> "The latest copy didn't read back as written, so it doesn't count."
