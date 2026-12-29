@@ -658,7 +658,8 @@ class DesktopScheduledBackupsTest {
                 assertTrue(shown.paused)
                 assertEquals(folder.toString(), shown.folder)
                 assertEquals(paused, savedSettings(root), "The schedule stays paused in its folder.")
-                delay(500)
+                // Closing joins everything the window started, so no copy it began can land after the counts.
+                second.close()
                 assertEquals(0, copies(other))
                 assertEquals(1, copies(folder))
             } finally {
