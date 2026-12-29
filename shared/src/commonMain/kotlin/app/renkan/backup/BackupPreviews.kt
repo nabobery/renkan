@@ -71,6 +71,9 @@ enum class PreviewProblem {
     /** It could not be opened or copied. */
     Unavailable,
 
+    /** The library no longer matches the one reviewed for a fresh import. */
+    LibraryChanged,
+
     /** The import was turned down because a chapter was open, opening or closing in a reader window of its own. */
     ReadersOpen,
 }

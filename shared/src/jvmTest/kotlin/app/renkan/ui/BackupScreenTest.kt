@@ -217,6 +217,10 @@ class BackupScreenTest {
             waitForIdle()
             onNode(polite).fetchSemanticsNode().config.getOrNull(SemanticsProperties.Text)!!.joinToString { it.text }
         }
+        assertEquals(
+            "The library changed after you reviewed this backup. Choose the file again to review it. Nothing was imported.",
+            texts[PreviewProblem.LibraryChanged.ordinal],
+        )
         assertEquals(texts.size, texts.filter { it.isNotBlank() }.toSet().size)
         assertTrue(texts.take(PreviewProblem.entries.size).all { it.endsWith("Nothing was imported.") })
     }

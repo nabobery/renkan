@@ -520,6 +520,8 @@ internal class RestoreController(
         if (space == null) throw PreviewRefusal(PreviewProblem.NotEnoughMemory)
         val latest = library.state.value
         if (state.listingVersion != latest.listingVersion || state.unlisted !== latest.unlisted) {
+            val reviewed = usage.phase == RestorePhase.Prepare || usage.phase == RestorePhase.Commit
+            if (reviewed && latest.loaded && latest.categoriesCurrent) throw PreviewRefusal(PreviewProblem.LibraryChanged)
             throw PreviewRefusal(PreviewProblem.Unavailable)
         }
         return space
@@ -540,7 +542,7 @@ internal class RestoreController(
         val db = library.openDatabase()
         val reviewed = confirmation.reviewedImport
         val existing = s.recorded ?: reviewed.check(db)
-        if (existing == RestoreStatus.NotApplied) throw PreviewRefusal(PreviewProblem.Unavailable)
+        if (existing == RestoreStatus.NotApplied) throw PreviewRefusal(PreviewProblem.LibraryChanged)
         if (existing != null) {
             synchronized(lock) {
                 if (!s.finishing && (session !== s || !canStart())) return null
@@ -564,8 +566,13 @@ internal class RestoreController(
         fun valid() = session === s && !ended && s.reviewed === confirmation &&
             currentListing(confirmation.version) && canStart() &&
             issued.accepts(file.contents, shown, s.id, s.requests.value.revision)
+        fun refusal() = when {
+            gate.refusedForReaders -> PreviewProblem.ReadersOpen
+            library.state.value.run { loaded && categoriesCurrent && listingVersion != confirmation.version } -> PreviewProblem.LibraryChanged
+            else -> PreviewProblem.Unavailable
+        }
         currentCoroutineContext().ensureActive()
-        if (!synchronized(lock) { valid() }) throw PreviewRefusal(PreviewProblem.Unavailable)
+        if (!synchronized(lock) { valid() }) throw PreviewRefusal(refusal())
         val rows = issued.prepare(file.contents, shown, s.id, s.requests.value.revision, map)
         check(rows.counts == reviewed.counts)
         val context = currentCoroutineContext()
@@ -589,7 +596,7 @@ internal class RestoreController(
             s.publish(RestoreFrame())
             reviewed.apply(db, rows)
         }
-        return applied ?: throw PreviewRefusal(if (gate.refusedForReaders) PreviewProblem.ReadersOpen else PreviewProblem.Unavailable)
+        return applied ?: throw PreviewRefusal(refusal())
     }
 
     /**
