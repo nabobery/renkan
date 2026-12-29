@@ -79,7 +79,15 @@ internal class HelperConnectionTest {
     private val lost = CompletableDeferred<IOException>()
     private val feed = Feed()
 
-    private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking { withTimeout(30.seconds) { block() } }
+    private val made = mutableListOf<HelperConnection>()
+
+    /** Runs [block], then ends every connection it made and the helper's output, so no reader or writer thread outlives the test. */
+    private fun test(block: suspend CoroutineScope.() -> Unit) = try {
+        runBlocking { withTimeout(30.seconds) { block() } }
+    } finally {
+        made.forEach { it.shutdown(IOException("The test ended.")) }
+        feed.end()
+    }
 
     private fun framed(bytes: ByteArray) = ByteArrayOutputStream().also { FramedOutput(it).run { write(bytes); finish() } }.toByteArray()
 
@@ -88,7 +96,7 @@ internal class HelperConnectionTest {
     }
 
     private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000) =
-        HelperConnection(feed, output, lost = { lost.complete(it) }, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes)
+        HelperConnection(feed, output, lost = { lost.complete(it) }, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes).also(made::add)
 
     @Test
     fun nothingIsReadBeforeTheConnectionStarts() = test {
