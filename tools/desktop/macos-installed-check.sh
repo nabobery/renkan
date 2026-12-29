@@ -14,7 +14,8 @@
 #   RENKAN_UPGRADE_FIXTURE  A version 23 library to use instead of writing one with :shared:writeLibraryUpgradeFixture.
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+# The physical path, as lsof reports the files the app maps, even when the checkout is reached through a link.
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 work=$root/build/macos-installed-check
 first_version=1.0.0
