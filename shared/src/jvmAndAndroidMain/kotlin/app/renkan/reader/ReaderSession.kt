@@ -24,6 +24,7 @@ import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.ReadingStateResetException
 import app.renkan.source.SourceFailure
+import app.renkan.source.canRetry
 import app.renkan.source.explanation
 import app.renkan.source.sourceProblem
 import java.io.IOException
@@ -1727,7 +1728,7 @@ class ReaderSession internal constructor(
     }
 
     private fun describeOpening(failure: Exception): PageProblem = when (failure) {
-        is SourceFailure -> PageProblem(failure.sourceProblem().explanation(), RETRY)
+        is SourceFailure -> describeSource(failure)
         is DownloadUnavailableException -> PageProblem(
             if (failure.listed) "This download can't be read on this device. Sources aren't available here."
             else "This chapter's source no longer lists it, and its whole download can't be read on this device now.",
@@ -1738,8 +1739,14 @@ class ReaderSession internal constructor(
         else -> PageProblem("This chapter can't be opened.", RETRY)
     }
 
+    /** Offers [ReaderAction.Retry] only when another attempt can help, as the source screens do. */
+    private fun describeSource(failure: SourceFailure): PageProblem {
+        val problem = failure.sourceProblem()
+        return PageProblem(problem.explanation(), if (problem.canRetry) RETRY else emptySet())
+    }
+
     private fun describePage(failure: Exception): PageProblem = when (failure) {
-        is SourceFailure -> PageProblem(failure.sourceProblem().explanation(), RETRY)
+        is SourceFailure -> describeSource(failure)
         is BudgetExceededException -> PageProblem("This page is too large to show on this device.", RETRY)
         is PageStorageException -> PageProblem("There isn't enough storage to show this page.", RETRY)
         else -> when (chapter?.origin) {
