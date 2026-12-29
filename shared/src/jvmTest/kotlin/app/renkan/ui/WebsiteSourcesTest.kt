@@ -231,7 +231,7 @@ class WebsiteSourcesTest {
         val unknown = WebsiteAccess(listOf(home), signInUnknown = true)
         val said = mapOf(
             KeyStoreProblem.Locked to "key store is locked",
-            KeyStoreProblem.Denied to "key store refused Renkan access",
+            KeyStoreProblem.Denied to "same user account",
             KeyStoreProblem.Unavailable to "key store can't be used",
         )
         for ((problem, text) in said) {
@@ -240,6 +240,8 @@ class WebsiteSourcesTest {
                 onNode(hasText(text, substring = true)).assertIsDisplayed()
                 if (problem == KeyStoreProblem.Locked) onNode(hasText("Unlock it", substring = true)).assertIsDisplayed()
                 else onAllNodesWithText("Unlock", substring = true).assertCountEquals(0)
+                // No key store Renkan uses has settings that let it in.
+                onAllNodesWithText("settings", substring = true).assertCountEquals(0)
                 onAllNodesWithText("Sign in…").assertCountEquals(0)
                 button("Sign out").performClick()
                 assertEquals(listOf("sign out s"), sources.calls)

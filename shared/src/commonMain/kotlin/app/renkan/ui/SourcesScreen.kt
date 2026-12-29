@@ -320,7 +320,7 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.KeyMissing -> "Renkan needs this source's key. Choose Change key to enter it again."
     is SourceStanding.KeyStoreUnavailable -> when (problem) {
         KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't read how you sign in to it. Unlock it, then restart Renkan. Nothing it kept was removed."
-        KeyStoreProblem.Denied -> "This device's key store refused Renkan access, so Renkan can't read how you sign in to it. Let Renkan use it in the key store's settings, then restart Renkan. Nothing it kept was removed."
+        KeyStoreProblem.Denied -> "The system key store refused Renkan, so Renkan can't read how you sign in to it. Check that you're signed in to the same user account as before, then restart Renkan. Nothing it kept was removed."
         KeyStoreProblem.Unavailable -> "This device's key store can't be used, so Renkan can't read how you sign in to it. Nothing it kept was removed."
     }
     SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again."
@@ -340,7 +340,7 @@ internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
     SourceStanding.KeyMissing -> "Renkan needs the key for $name. Enter it again under Sources."
     is SourceStanding.KeyStoreUnavailable -> when (problem) {
         KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't ask $name. Unlock it, then restart Renkan."
-        KeyStoreProblem.Denied -> "This device's key store refused Renkan access, so Renkan can't ask $name."
+        KeyStoreProblem.Denied -> "The system key store refused Renkan, so Renkan can't ask $name."
         KeyStoreProblem.Unavailable -> "This device's key store can't be used, so Renkan can't ask $name."
     }
     SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."

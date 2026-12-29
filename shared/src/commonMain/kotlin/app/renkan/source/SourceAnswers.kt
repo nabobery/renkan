@@ -143,6 +143,6 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.OriginNotApproved -> "The source needs a site you haven't allowed. Choose which sites it may use under Sources, then try again."
     SourceProblem.RuntimeUnsupported -> "This source's extension uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
     SourceProblem.KeyStoreLocked -> "This device's key store is locked, so Renkan can't read how you sign in to this source. Unlock it, then try again."
-    SourceProblem.KeyStoreDenied -> "This device's key store refused Renkan access, so Renkan can't read how you sign in to this source. Let Renkan use it in the key store's settings, then try again."
+    SourceProblem.KeyStoreDenied -> "The system key store refused Renkan, so Renkan can't read how you sign in to this source. Try again, or check that you're signed in to the same user account as before."
     SourceProblem.KeyStoreUnavailable -> "This device's key store can't be used, so Renkan can't read how you sign in to this source."
 }

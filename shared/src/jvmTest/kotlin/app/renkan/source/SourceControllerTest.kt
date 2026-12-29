@@ -1217,7 +1217,7 @@ class SourceControllerTest {
         val file = Files.list(folder).use { files -> files.toList().single() }
         val before = Files.readAllBytes(file)
         val saved = store.saves.get()
-        val guidance = mapOf(KeyStoreProblem.Locked to "Unlock it", KeyStoreProblem.Denied to "refused Renkan access", KeyStoreProblem.Unavailable to "can't be used")
+        val guidance = mapOf(KeyStoreProblem.Locked to "Unlock it", KeyStoreProblem.Denied to "same user account", KeyStoreProblem.Unavailable to "can't be used")
         for ((problem, says) in guidance) {
             store.problem = problem
             restart(DesktopSourceSecrets(folder, store))
@@ -1226,6 +1226,7 @@ class SourceControllerTest {
             val notice = until { it.notice != null }.notice!!
             assertTrue("key store" in notice && says in notice, notice)
             if (problem != KeyStoreProblem.Locked) assertFalse("Unlock" in notice, notice)
+            assertFalse("settings" in notice, notice)
             sources.dismissNotice()
             assertContentEquals(before, Files.readAllBytes(file))
         }

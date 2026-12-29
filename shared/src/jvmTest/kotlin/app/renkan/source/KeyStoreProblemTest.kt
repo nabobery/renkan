@@ -11,7 +11,7 @@ class KeyStoreProblemTest {
     fun eachReasonHasItsOwnProblemAndGuidance() {
         val said = mapOf(
             KeyStoreProblem.Locked to "Unlock it",
-            KeyStoreProblem.Denied to "refused Renkan access",
+            KeyStoreProblem.Denied to "same user account",
             KeyStoreProblem.Unavailable to "can't be used",
         )
         assertEquals(KeyStoreProblem.entries.size, KeyStoreProblem.entries.map { it.sourceProblem }.toSet().size)
@@ -19,6 +19,7 @@ class KeyStoreProblemTest {
             val explanation = problem.sourceProblem.explanation()
             assertTrue("key store" in explanation && text in explanation, explanation)
             assertFalse("extension" in explanation, explanation)
+            assertFalse("settings" in explanation, explanation)
             if (problem != KeyStoreProblem.Locked) assertFalse("Unlock" in explanation, explanation)
             assertEquals(problem, SourceFailure(problem.sourceProblem).keyStoreProblem())
         }

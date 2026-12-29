@@ -1227,7 +1227,7 @@ class SourceController(
         /** Why a change that needed the key store was refused, and what helps, after which the person can [then]. It keeps what it held. */
         fun KeyStoreProblem.refusal(then: String): String = when (this) {
             KeyStoreProblem.Locked -> "this device's key store is locked. Unlock it, then $then."
-            KeyStoreProblem.Denied -> "this device's key store refused Renkan access. Let Renkan use it in the key store's settings, then $then."
+            KeyStoreProblem.Denied -> "the system key store refused Renkan. Check that you're signed in to the same user account as before, then $then."
             KeyStoreProblem.Unavailable -> "this device's key store can't be used."
         }
 
