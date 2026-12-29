@@ -5,12 +5,11 @@ import app.renkan.backup.DpapiFailure
 import app.renkan.backup.WindowsDataProtection
 import java.io.IOException
 import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 
@@ -25,7 +24,7 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
             val attributes = Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             if (!attributes.isRegularFile) return WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
             // Larger than DPAPI makes of a key, so damaged.
-            if (attributes.size() > MAX_SEALED_BYTES) return WrappingKeyLookup.Missing
+            if (attributes.size() > MAX_SEALED_BYTES) return HOLDS_NO_KEY
             Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readNBytes(MAX_SEALED_BYTES + 1) }
         } catch (_: NoSuchFileException) {
             return WrappingKeyLookup.Missing
@@ -34,14 +33,14 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
         } catch (_: SecurityException) {
             return WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied)
         }
-        if (sealed.isEmpty() || sealed.size > MAX_SEALED_BYTES) return WrappingKeyLookup.Missing
+        if (sealed.isEmpty() || sealed.size > MAX_SEALED_BYTES) return HOLDS_NO_KEY
         val key = try {
             dpapi.unprotect(sealed, ENTROPY)
         } catch (failure: DpapiFailure) {
-            return if (failure.code in DAMAGED) WrappingKeyLookup.Missing else WrappingKeyLookup.Unavailable(problemOf(failure.code))
+            return WrappingKeyLookup.Unavailable(problemOf(failure.code))
         }
         try {
-            return if (key.size == WrappingKeyLookup.KEY_BYTES) WrappingKeyLookup.Present(key) else WrappingKeyLookup.Missing
+            return if (key.size == WrappingKeyLookup.KEY_BYTES) WrappingKeyLookup.Present(key) else HOLDS_NO_KEY
         } finally {
             key.fill(0)
         }
@@ -63,10 +62,14 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
             try {
                 Files.write(pending, sealed)
                 FileChannel.open(pending, WRITE).use { it.force(true) }
-                Files.move(pending, file, ATOMIC_MOVE, REPLACE_EXISTING)
+                // On Windows this is `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING`, which fails when a key is there.
+                // `ATOMIC_MOVE` would replace it, there and on Unix.
+                Files.move(pending, file)
             } finally {
                 Files.deleteIfExists(pending)
             }
+        } catch (_: FileAlreadyExistsException) {
+            return kept()
         } catch (failure: SourceSecretsUnavailableException) {
             throw failure
         } catch (_: IOException) {
@@ -79,23 +82,31 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
         return WrappingKeyLookup.Present(key)
     }
 
+    /** The key another writer kept first, which is used and never replaced. A file that holds none is left as it is. */
+    private fun kept(): WrappingKeyLookup.Present = when (val lookup = load()) {
+        is WrappingKeyLookup.Present -> lookup
+        is WrappingKeyLookup.Unavailable -> throw SourceSecretsUnavailableException(lookup.problem)
+        WrappingKeyLookup.Missing -> throw SourceSecretsUnavailableException(KeyStoreProblem.Unavailable)
+    }
+
     internal companion object {
         /** DPAPI seals 32 bytes in a few hundred. A larger file is damaged and is not read. */
         const val MAX_SEALED_BYTES = 4096
 
         private val ENTROPY = "Renkan source secrets wrapping key".encodeToByteArray()
 
-        private const val ERROR_ACCESS_DENIED = 5
-        private const val ERROR_INVALID_DATA = 13
-        private const val ERROR_CANCELLED = 1223
-        private const val NTE_BAD_DATA = 0x80090005.toInt()
+        /**
+         * A key file that is damaged, holds a key of another length, or was sealed with other entropy. It is never
+         * replaced, since every secret sealed with what it held would be lost; the person removes it by hand.
+         */
+        private val HOLDS_NO_KEY = WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable)
 
-        /** Codes that say the sealed bytes are damaged or were sealed with other entropy, so the key is lost. */
-        private val DAMAGED = setOf(ERROR_INVALID_DATA, NTE_BAD_DATA)
+        private const val ERROR_ACCESS_DENIED = 5
+        private const val ERROR_CANCELLED = 1223
 
         /**
-         * Why DPAPI could not answer. Any other code, such as `NTE_BAD_KEY_STATE` after the password was reset from
-         * outside the account, may not pass, but can't be told from a failing store and never counts as a lost key.
+         * Why DPAPI could not answer. A file it calls damaged, and any code such as `NTE_BAD_KEY_STATE` after the
+         * password was reset from outside the account, can't be told from a failing store and never counts as a lost key.
          */
         fun problemOf(code: Int): KeyStoreProblem = when (code) {
             ERROR_ACCESS_DENIED, ERROR_CANCELLED -> KeyStoreProblem.Denied
