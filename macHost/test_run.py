@@ -8,6 +8,12 @@ import run
 
 
 class ProbeChecks(unittest.TestCase):
+    def test_jdk21_accepts_the_first_release_and_updates_only(self):
+        for version in ("21", "21.0.5", "21.0.5+11"):
+            self.assertTrue(run.is_jdk21(version), version)
+        for version in ("17.0.12", "22", "210", "2"):
+            self.assertFalse(run.is_jdk21(version), version)
+
     def test_requires_readable_parent_live_flags_and_denial(self):
         event = dict(parent=0, read=True, sandbox=1, error=errno.EPERM, flags=0x10000)
         self.assertTrue(all(run.enforcement(event).values()))

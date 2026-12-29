@@ -83,12 +83,16 @@ def sign(path, entitlements, work):
     return digest
 
 
+def is_jdk21(version):
+    return version == "21" or version.startswith("21.")
+
+
 def package_runtime(work, service, jdk):
     resources = service / "Contents/Resources"
     resources.mkdir()
     runtime = resources / "runtime"
     version = subprocess.check_output([jdk / "bin/jlink", "--version"], text=True).strip()
-    if not version.startswith("21."):
+    if not is_jdk21(version):
         raise ValueError("Expected a JDK 21 home")
     print("jlink", version)
     subprocess.run([jdk / "bin/jlink", "--add-modules", "java.base", "--strip-debug",
