@@ -43,6 +43,7 @@ internal class SourceBroker(
     val deadline: Duration = 60.seconds,
     private val resolve: (String) -> List<InetAddress> = Dns.SYSTEM::lookup,
 ) {
+    val requests = (access as? SourceAccess.Sites)?.requests ?: SiteRequests()
     private val target = when (access) {
         is SourceAccess.Server -> Server(access)
         is SourceAccess.Sites -> Sites(access)
@@ -87,8 +88,10 @@ internal class SourceBroker(
             } catch (failure: IOException) {
                 failure
             }
+            val reason = failure.asSourceFailure()
+            if (reason.problem == SourceProblem.AddressRefused) requests.addressRefused()
             // The extension's end may be gone, which is then why this failed.
-            runCatching { section.fail(failure.asSourceFailure()) }
+            runCatching { section.fail(reason) }
         }
     }
 
@@ -111,6 +114,10 @@ internal class SourceBroker(
     }
 
     private fun head(response: Response): FetchHead {
+        when (response.code) {
+            401 -> requests.signInAsked()
+            403 -> requests.forbidden()
+        }
         target.answered(response)
         val secrets = target.secrets() ?: return FetchHead(response.code, emptyList())
         return FetchHead(response.code, response.headers.filter { (name, value) ->
@@ -189,7 +196,6 @@ internal class SourceBroker(
         }
 
         override fun answered(response: Response) {
-            if (response.code == 401) access.requests.signInAsked()
             val url = response.request.url
             val now = System.currentTimeMillis()
             for (cookie in Cookie.parseAll(url, response.headers)) {

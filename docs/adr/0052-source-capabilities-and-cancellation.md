@@ -25,6 +25,12 @@ The gateway preserves a known cause when calls overlap. A generic failure can ta
 
 The session waits for startup's result. Within a single request, only a start withdrawn by the session manager can be prepared again automatically. A deadline inside a source becomes `TimedOut` while the caller remains active. Cancellation of the caller propagates through the gateway. Leaving or replacing a request invalidates its result. Search resumes work paused for navigation under [ADR 0013](./0013-discovery-across-sources.md). A separately cancelled call stays stopped until the person asks again.
 
+## Amendment on evidence for a refusal
+
+Renkan accepts an extension's report of an unapproved site or a refused address only when the broker refused that kind of request during the call. A request to sign in needs an HTTP `401` and an account refusal needs a `403`, whether the source uses websites or a configured server. Renkan checks the opening answer and the whole of each later answer, including an image body. Its own checks, such as finding that a server key is missing, still give their own reasons.
+
+Fetches carry no call ID, so an observation during overlapping calls to the same source counts for both. An earlier observation cannot support a later call. A claim without matching evidence becomes a generic failure, which the gateway can still explain using a site refusal or sign-in request it saw during the call. After setup, only the broker supplies the sites to offer for approval.
+
 ## Consequences
 
 `SourceFailure.notStarted` records that startup failed under a still-current permission. For an `Unsupported` result during startup, `sourceProblem()` returns `HostUnsupported`. The same result during a call stays specific to that operation. A startup timeout can still be retried.
