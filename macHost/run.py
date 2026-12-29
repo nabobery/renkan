@@ -215,6 +215,28 @@ def gone(pid):
     return False
 
 
+def kill_member(pid, group, binary):
+    try:
+        if gone(pid):
+            return False
+        if pid not in running(binary) or os.getpgid(pid) != group:
+            if gone(pid):
+                return False
+            raise RuntimeError("Process identity changed")
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def jvm_started(java, stderr):
+    if java is None:
+        return False if "XPC failure" in stderr else None
+    if java["status"] or java["loadError"]:
+        return False
+    return True if java["startupNs"] > 0 and java["message"] == "A read java.base" else None
+
+
 def wait_exit(pids, seconds):
     deadline = time.monotonic() + seconds
     alive = set(pids)
@@ -268,14 +290,7 @@ def supervise(args, binary, mode, checks):
             parent.stdin.flush()
             if mode == "groupDeath" and parent.wait(timeout=3) != -signal.SIGKILL:
                 raise RuntimeError("Missing parent death")
-            signalled = []
-            for pid in (child, worker):
-                if gone(pid):
-                    continue
-                if pid not in running(binary) or os.getpgid(pid) != worker:
-                    raise RuntimeError("Process identity changed")
-                os.kill(pid, signal.SIGKILL)
-                signalled.append(pid)
+            signalled = [pid for pid in (child, worker) if kill_member(pid, worker, binary)]
             outstanding = wait_exit([worker, child], max(0, 2 - (time.monotonic() - start)))
             elapsed = time.monotonic() - start
             if mode == "groupCancel":
@@ -375,9 +390,11 @@ def trial(work, parent, requirement, mode, checks, token="", ports=(0, 0)):
     if mode == "native":
         return event, None
     java = events[1] if len(events) > 1 else None
+    if mode == "variant":
+        return event, jvm_started(java, result.stderr)
     expected = "B read java.base" if mode in ("B", "switch", "headlessSwitch") else "A read java.base"
     ok = bool(java and java["startupNs"] > 0 and java["message"] == expected)
-    if mode != "variant" and (not ok or result.returncode != (-9 if mode in ("death", "watch") else 0)):
+    if not ok or result.returncode != (-9 if mode in ("death", "watch") else 0):
         raise RuntimeError("Incomplete trial " + mode)
     return event, java if ok else None
 
@@ -464,11 +481,12 @@ def measure(work, parent, service, app, checks, mode, mask):
         matrix = {}
         for i in range(8):
             requirement = seal(work, app, service, i)
-            event, java = trial(work, parent, requirement, "variant", checks)
-            matrix[i] = java is not None
+            _, matrix[i] = trial(work, parent, requirement, "variant", checks)
             print("Matrix", matrix, flush=True)
         mask = minimum(matrix)
         if mask is None:
+            if None in matrix.values():
+                raise RuntimeError("Inconclusive entitlement trial")
             checks["Sandboxed JVM startup"] = False
             return
         print("Minimum mask", mask)
