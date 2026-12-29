@@ -9,7 +9,7 @@
 # a scratch home there, so it never opens the real library.
 #
 # Environment:
-#   RENKAN_GRADLE           The command that runs Gradle, split on spaces. Defaults to tools/gradle.sh.
+#   RENKAN_GRADLE           The command that runs Gradle, split on spaces. Defaults to tools/gradle.sh in this checkout.
 #   RENKAN_LIBRARY_CHECKER  The library checker. Defaults to .github/scripts/check_library_upgrade.py.
 #   RENKAN_UPGRADE_FIXTURE  A version 23 library to use instead of writing one with :shared:writeLibraryUpgradeFixture.
 set -euo pipefail
@@ -19,7 +19,7 @@ cd "$root"
 work=$root/build/macos-installed-check
 first_version=1.0.0
 upgrade_version=1.0.1
-read -r -a gradle <<<"${RENKAN_GRADLE:-$root/tools/gradle.sh}"
+if [ -n "${RENKAN_GRADLE:-}" ]; then read -r -a gradle <<<"$RENKAN_GRADLE"; else gradle=("$root/tools/gradle.sh"); fi
 checker=${RENKAN_LIBRARY_CHECKER:-$root/.github/scripts/check_library_upgrade.py}
 helper=$root/tools/desktop/macos_installed_check.py
 dmg_dir=$root/desktopApp/build/compose/binaries/main/dmg
@@ -31,6 +31,8 @@ data="$home/Library/Application Support/Renkan"
 mountpoint=$work/mount
 real_data="$HOME/Library/Application Support/Renkan"
 pid=
+mounted=
+real_checked=
 
 fail() {
     echo "FAILED: $*" >&2
@@ -39,29 +41,51 @@ fail() {
 
 step() { printf '\n== %s\n' "$*"; }
 
+# Compares the real library folder with the manifest taken before the run. Returns 1 and shows the difference when it
+# changed, and 2 when it could not be read.
+compare_real() {
+    python3 "$helper" manifest "$real_data" >"$work/real-after.txt" || { echo "Could not list $real_data after the run" >&2; return 2; }
+    if ! cmp -s "$work/real-before.txt" "$work/real-after.txt"; then
+        echo "The real library folder at $real_data changed during the run:" >&2
+        diff "$work/real-before.txt" "$work/real-after.txt" | head -n 40 >&2 || true
+        return 1
+    fi
+}
+
 cleanup() {
+    local status=$?
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
         echo "Stopping Renkan ($pid), which is still running" >&2
         kill -9 "$pid" 2>/dev/null || true
     fi
-    if mount | grep -q " on $mountpoint "; then hdiutil detach -quiet "$mountpoint" || hdiutil detach -force -quiet "$mountpoint" || true; fi
+    if [ -n "$mounted" ]; then hdiutil detach -quiet "$mountpoint" || hdiutil detach -force -quiet "$mountpoint" || true; fi
+    if [ -z "$real_checked" ] && [ -f "$work/real-before.txt" ]; then
+        local real=0
+        compare_real || real=$?
+        case "$real" in
+            0) echo "The real library folder at $real_data lists the same entries, modes, sizes, times and contents as before the run" >&2 ;;
+            1) echo "FAILED, separately from the failure above: the real library folder changed" >&2 ;;
+            *) echo "FAILED, separately from the failure above: could not check the real library folder" >&2 ;;
+        esac
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 
 [ "$(uname -s)" = Darwin ] || fail "This check runs on macOS"
 [ -f "$checker" ] || fail "No library checker at $checker. It comes with the Windows upgrade check; set RENKAN_LIBRARY_CHECKER to a copy of it."
 
-check() { python3 "$checker" "$@"; }
+# The JVM's option parser splits JAVA_TOOL_OPTIONS on spaces outside quotes and has no escapes, and the quit event
+# names the app inside an AppleScript string.
+case "$work" in *[\'\"\\]*) fail "The checkout's path has a quote or backslash, which JAVA_TOOL_OPTIONS and AppleScript cannot carry: $work" ;; esac
 
-# The state of the real library folder, which nothing here may change.
-real_state() {
-    if [ -e "$real_data" ]; then find "$real_data" -maxdepth 1 -exec stat -f '%N %m %z' {} + | sort; else echo absent; fi
-}
+check() { python3 "$checker" "$@"; }
 
 rm -rf "$work"
 mkdir -p "$work/tmp" "$home" "$apps" "$mountpoint"
 exec > >(tee "$work/run.log") 2>&1
-real_before=$(real_state)
+# Everything under the real library folder, which nothing here may change, or that it is absent.
+python3 "$helper" manifest "$real_data" >"$work/real-before.txt" || fail "Could not list the real library folder at $real_data"
 
 # Packages the DMG for version $1, with any further Gradle arguments, and copies it to $work/$2.dmg.
 package() {
@@ -83,6 +107,8 @@ else
 fi
 package "$upgrade_version" upgrade
 [ -f "$work/library-v23.db" ] || fail "No version 23 library was written"
+check snapshot "$work/library-v23.db" "$work/seed.json"
+check seed "$work/seed.json" || fail "$work/library-v23.db is not the frozen version 23 library"
 
 # Fails unless the app at $1 is version $2, built for this Mac, ad-hoc signed, sound, and carries its own Java runtime.
 check_app() {
@@ -109,10 +135,12 @@ check_app() {
 install() {
     local dmg=$1 version=$2
     hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$mountpoint" "$dmg"
+    mounted=1
     check_app "$mountpoint/Renkan.app" "$version"
     rm -rf "$app"
     ditto "$mountpoint/Renkan.app" "$app"
     hdiutil detach -quiet "$mountpoint"
+    mounted=
     check_app "$app" "$version"
 }
 
@@ -133,14 +161,24 @@ function run(argv) {
 EOF
 }
 
-held() { python3 "$helper" held "$1"; }
+# The PID of the process that holds a lock on the file $1, or "none". Fails when the helper cannot tell.
+holder() { python3 "$helper" holder "$1"; }
 
-# True only when the helper found the lock free, not when it could not tell.
-free() {
-    local status=0
-    held "$1" || status=$?
-    [ "$status" = 1 ]
+# Fails unless the launched app itself holds the lock on $data/$1.
+expect_held() {
+    local found
+    found=$(holder "$data/$1") || fail "Could not check who holds $1"
+    [ "$found" = "$pid" ] || fail "$1 is held by ${found/none/no process}, not by Renkan ($pid)"
 }
+
+expect_free() {
+    local found
+    found=$(holder "$data/$1") || fail "Could not check whether $1 is free"
+    [ "$found" = none ] || fail "$1 is still held, by process $found, after Renkan quit"
+}
+
+# The regular expression that matches exactly the text $1.
+literal() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 
 open_by_app() { lsof -t -p "$pid" -a "$data/library.db" >/dev/null 2>&1; }
 
@@ -148,7 +186,8 @@ open_by_app() { lsof -t -p "$pid" -a "$data/library.db" >/dev/null 2>&1; }
 wait_settled() {
     local label=$1 copy=$work/$1.settling.db deadline=$((SECONDS + 60)) status report="no consistent copy of the library was taken"
     while :; do
-        held "$data/offline/owner.lock" || fail "Renkan let go of offline/owner.lock before its downloads settled"
+        expect_held offline/owner.lock
+        expect_held library.lock
         status=0
         python3 "$helper" copy-running "$data/library.db" "$copy" || status=$?
         if [ "$status" = 0 ]; then
@@ -162,7 +201,8 @@ wait_settled() {
         [ "$SECONDS" -lt "$deadline" ] || { echo "$report"; fail "Renkan did not settle its downloads within 60 seconds"; }
         sleep 1
     done
-    held "$data/offline/owner.lock" || fail "Renkan let go of offline/owner.lock while its downloads settled"
+    expect_held offline/owner.lock
+    expect_held library.lock
     echo "$report"
     rm -f "$copy"
 }
@@ -170,10 +210,10 @@ wait_settled() {
 # Launches the installed app as a person's double-click would, but with the scratch home, and checks that it accepts
 # the library, then quits it through its quit handler and checks that it exits with 0 and frees its locks.
 launch() {
-    local label=$1 window='' deadline status
+    local label=$1 window='' deadline status report
     echo "Launching $app ($label)"
     env -i HOME="$home" USER="$USER" LOGNAME="$USER" PATH=/usr/bin:/bin:/usr/sbin:/sbin TMPDIR="$work/tmp/" \
-        JAVA_TOOL_OPTIONS="-Duser.home=$home -Djava.io.tmpdir=$work/tmp" \
+        JAVA_TOOL_OPTIONS="-Duser.home=\"$home\" -Djava.io.tmpdir=\"$work/tmp\"" \
         "$app/Contents/MacOS/Renkan" >"$work/$label.out.log" 2>"$work/$label.err.log" &
     pid=$!
 
@@ -199,13 +239,20 @@ launch() {
     esac
 
     deadline=$((SECONDS + 60))
-    until held "$data/offline/owner.lock" 2>/dev/null; do
+    local found=none
+    while :; do
         kill -0 "$pid" 2>/dev/null || fail "Renkan exited before it opened its downloads"
+        if [ -f "$data/offline/owner.lock" ]; then
+            found=$(holder "$data/offline/owner.lock") || fail "Could not check who holds offline/owner.lock"
+            [ "$found" = "$pid" ] && break
+            [ "$found" = none ] || fail "offline/owner.lock is held by process $found, not by Renkan ($pid)"
+        fi
         [ "$SECONDS" -lt "$deadline" ] || fail "Renkan did not take offline/owner.lock within 60 seconds of its window showing, so it did not accept the library"
         sleep 1
     done
+    expect_held library.lock
     open_by_app || fail "Renkan holds offline/owner.lock but does not have library.db open"
-    echo "Renkan accepted the library: it holds offline/owner.lock and has library.db open"
+    echo "Renkan accepted the library: it holds library.lock and offline/owner.lock and has library.db open"
     wait_settled "$label"
 
     kill -0 "$pid" 2>/dev/null || fail "Renkan quit before it was asked to"
@@ -225,12 +272,18 @@ launch() {
     wait "$pid" || status=$?
     pid=
     [ "$status" = 0 ] || { cat "$work/$label.err.log"; fail "Renkan quit with exit code $status"; }
-    if pgrep -f "$app/Contents/MacOS/Renkan" >/dev/null; then fail "A Renkan process is still running after the app quit"; fi
+    if pgrep -f "^$(literal "$app/Contents/MacOS/Renkan")( |\$)" >/dev/null; then fail "A Renkan process is still running after the app quit"; fi
     [ -f "$data/library.lock" ] || fail "Renkan left no library.lock"
-    free "$data/library.lock" || fail "library.lock is still held after Renkan quit"
-    free "$data/offline/owner.lock" || fail "offline/owner.lock is still held after Renkan quit"
+    expect_free library.lock
+    expect_free offline/owner.lock
     if lsof "$data/library.db" >/dev/null 2>&1; then fail "library.db is still open after Renkan quit"; fi
+    [ ! -e "$data/library.db-journal" ] || fail "Renkan left a rollback journal beside library.db"
     echo "Renkan quit with exit code 0, and library.lock and offline/owner.lock are free"
+    # A copy taken while the app ran can hold pages of a transaction that later rolled back, so check the closed file.
+    status=0
+    report=$(check settled "$data/library.db" "$data") || status=$?
+    echo "$report"
+    [ "$status" = 0 ] || fail "The library Renkan closed is not settled (exit $status)"
 }
 
 snapshot() { check snapshot "$1" "$work/$2.json"; }
@@ -260,7 +313,6 @@ snapshot "$data/library.db" new-library
 check fresh "$work/new-library.json"
 
 step "Opening $first_version on the version 23 library"
-snapshot "$work/library-v23.db" seed
 rm -rf "$data"
 mkdir -p "$data"
 cp "$work/library-v23.db" "$data/library.db"
@@ -279,12 +331,13 @@ snapshot "$data/library.db" after-upgrade
 check upgraded "$work/seed.json" "$work/after-upgrade.json" "$work/new-library.json"
 check unchanged "$work/after-first.json" "$work/after-upgrade.json"
 
-[ "$(real_state)" = "$real_before" ] || fail "The real library folder at $real_data changed"
+real_checked=1
+compare_real || fail "The real library folder at $real_data changed, or could not be listed, during the run"
 
 step "Passed"
 echo "Revision: $revision"
 echo "OS: $os"
 echo "$first_sha  Renkan-$first_version.dmg"
 echo "$upgrade_sha  Renkan-$upgrade_version.dmg"
-echo "Installed $first_version, opened a new library and then the version 23 library, replaced the app with $upgrade_version and opened the library again, which it left unchanged. The real library folder was not touched."
+echo "Installed $first_version, opened a new library and then the version 23 library, replaced the app with $upgrade_version and opened the library again, which it left unchanged. The real library folder at $real_data lists the same entries, modes, sizes, modification times and contents as before the run, or is still absent."
 echo "Log, snapshots and any window captures: $work"

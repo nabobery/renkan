@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """File checks on a running Renkan for tools/desktop/macos-installed-check.sh.
 
-  held LOCK            Exits 0 while another process holds a lock on the file LOCK, 1 while none does.
+  holder LOCK          Prints the PID of the process that holds a record lock on the file LOCK, or "none" when no
+                       process does. Takes no lock itself.
   copy-running DB OUT  Copies the SQLite database DB, which a running app may write, to OUT as a plain file. Exits 0
                        when the copy saw no commit, and 3 when it may have, so that the caller copies again.
+  manifest DIR         Prints every entry under the folder DIR with its type, mode, size, modification time and, for a
+                       file, the SHA-256 of its content, or "absent" when DIR does not exist.
 
 Any other failure exits 2.
 """
 
-import errno
 import fcntl
+import hashlib
+import os
 import shutil
+import stat
+import struct
 import sys
 from pathlib import Path
 
@@ -19,18 +25,25 @@ class NotConsistent(Exception):
     pass
 
 
-def held(lock):
-    # Java's FileChannel.tryLock on macOS takes a POSIX record lock with fcntl, as lockf does, so the two conflict.
-    # Record locks belong to a process, so this process's own test lock never hides another one.
-    with open(lock, "r+b") as file:
-        try:
-            fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as failure:
-            if failure.errno in (errno.EACCES, errno.EAGAIN):
-                return True
-            raise
-        fcntl.lockf(file, fcntl.LOCK_UN)
-        return False
+# struct flock: l_start, l_len, l_pid, l_type, l_whence on macOS; l_type, l_whence, l_start, l_len, l_pid on Linux.
+if sys.platform == "darwin":
+    _FLOCK = "qqihh"
+    _pack = lambda kind: struct.pack(_FLOCK, 0, 0, 0, kind, os.SEEK_SET)
+    _unpack = lambda raw: (lambda start, length, pid, kind, whence: (kind, pid))(*struct.unpack(_FLOCK, raw))
+else:
+    _FLOCK = "hh4xqqi4x"
+    _pack = lambda kind: struct.pack(_FLOCK, kind, os.SEEK_SET, 0, 0, 0)
+    _unpack = lambda raw: (lambda kind, whence, start, length, pid: (kind, pid))(*struct.unpack(_FLOCK, raw))
+
+
+def holder(lock):
+    """The PID of a process whose record lock on LOCK conflicts with an exclusive lock on the whole file, or None.
+
+    Java's FileChannel.tryLock takes a POSIX record lock with fcntl, so F_GETLK reports it and its owner without
+    taking a lock that could beat the app's own single tryLock. F_GETLK ignores this process's own locks."""
+    with open(lock, "rb") as file:
+        kind, pid = _unpack(fcntl.fcntl(file.fileno(), fcntl.F_GETLK, _pack(fcntl.F_WRLCK)))
+    return None if kind == fcntl.F_UNLCK else pid
 
 
 def change_counter(path):
@@ -43,7 +56,8 @@ def copy_running(db, out):
     """Copies DB without SQLite's locks: a connection would take a shared lock, and the app's writes give up at once on
     a lock because it sets no busy timeout. In rollback journal mode a commit writes a journal before it changes the
     file and raises the change counter, so a copy with no journal before or after it and one counter throughout saw
-    no commit."""
+    no commit. A transaction that spills pages during the copy and then rolls back leaves neither, so the caller also
+    checks the library itself once the app has closed it."""
     db = Path(db)
     if Path(f"{db}-wal").exists():
         raise OSError(f"{db.name} is in WAL mode, so a copy of it alone is not the library")
@@ -56,15 +70,51 @@ def copy_running(db, out):
         raise NotConsistent()
 
 
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def manifest(folder):
+    """One line per entry under FOLDER, FOLDER itself first, sorted by path. Links are listed, not followed."""
+    root = Path(folder)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return ["absent"]
+    lines = []
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        status = path.lstat()
+        name = "." if path == root else path.relative_to(root).as_posix()
+        line = f"{name!r} mode={stat.filemode(status.st_mode)} mtime_ns={status.st_mtime_ns}"
+        if stat.S_ISDIR(status.st_mode):
+            pending.extend(sorted(path.iterdir()))
+        elif stat.S_ISREG(status.st_mode):
+            line += f" size={status.st_size} sha256={sha256(path)}"
+        elif stat.S_ISLNK(status.st_mode):
+            line += f" target={os.readlink(path)!r}"
+        lines.append(line)
+    return sorted(lines)
+
+
 def main(argv):
-    commands = {"held": 1, "copy-running": 2}
+    commands = {"holder": 1, "copy-running": 2, "manifest": 1}
     if len(argv) < 2 or commands.get(argv[1]) != len(argv) - 2:
         print(__doc__, file=sys.stderr)
         return 2
     try:
-        if argv[1] == "held":
-            return 0 if held(argv[2]) else 1
-        copy_running(argv[2], argv[3])
+        if argv[1] == "holder":
+            found = holder(argv[2])
+            print("none" if found is None else found)
+        elif argv[1] == "manifest":
+            print("\n".join(manifest(argv[2])))
+        else:
+            copy_running(argv[2], argv[3])
         return 0
     except NotConsistent:
         return 3
