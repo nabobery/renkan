@@ -118,9 +118,9 @@ internal fun EditionScreen(
             CardPart(first = true, last = false) {
                 key(agreement) {
                     EditionHeader(
-                        edition, state.categories, state.writable, state.activity == null && state.writable, library,
+                        edition, state, library,
                         onCategories, { choosingLayout = true }, onRefresh, edition.sourceId?.let(sources::get), onLinkToSource, revealed,
-                        sources, actions, agreement, state.listingVersion,
+                        sources, actions, agreement,
                     )
                 }
             }
@@ -138,8 +138,7 @@ internal fun EditionScreen(
                     chapter,
                     edition.label(),
                     chapters?.selecting == null && state.canOpen(edition, chapter),
-                    state.writable,
-                    state.canStartAction,
+                    state,
                     library,
                     edition.linkFor(state.listingVersion, revealed, agreement),
                     selection = selectable?.takeIf { it.selecting != null },

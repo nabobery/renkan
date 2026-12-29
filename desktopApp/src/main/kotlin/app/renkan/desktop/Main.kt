@@ -26,6 +26,7 @@ import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
+import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.OfflineStore
 import app.renkan.library.quitDesktopLibrary
 import app.renkan.library.runDesktopLibrary
@@ -94,7 +95,7 @@ private fun openLibrary(data: Path) {
         ),
         onEditionRemoved = { downloads.queue?.editionRemoved(it) },
         beforeReading = { backups.current()::end },
-        downloads = downloads.readerRequests,
+        offline = OfflineChapters(store),
         offlineStore = store,
         multipleReaders = true,
     )

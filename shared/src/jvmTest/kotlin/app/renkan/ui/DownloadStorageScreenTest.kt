@@ -9,6 +9,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.LibraryState
+import app.renkan.library.LocalLibrary
 import app.renkan.library.downloads.DownloadStorage
 import app.renkan.library.downloads.DownloadUsage
 import app.renkan.library.downloads.Retention
@@ -71,6 +73,22 @@ class DownloadStorageScreenTest {
         waitForIdle()
         assertEquals(Retention.AfterDelay(7.days), storage.rule)
         onNodeWithText("No downloads").assertExists()
+    }
+
+    @Test
+    fun deletingADesktopCopyWarnsThatItCannotBeDownloadedAgain() = runComposeUiTest {
+        val storage = Storage()
+        val fixture = LibraryScreenTest()
+        val library = object : LocalLibrary by fixture.libraryForHome(LibraryState(loaded = true)) {
+            override val downloadStorage = storage
+        }
+        setContent { RenkanApp(library = library) }
+        onNodeWithText("More").performClick()
+        onNodeWithText("Download storage").performClick()
+        onNodeWithText("Delete").performScrollTo().performClick()
+        onNodeWithText("You can't download this chapter again on this device.", substring = true).assertExists()
+        onNodeWithText("Cancel").performClick()
+        assertTrue(!storage.deleted)
     }
 
     @Test

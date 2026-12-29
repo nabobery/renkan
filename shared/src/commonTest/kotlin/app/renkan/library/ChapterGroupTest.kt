@@ -40,6 +40,20 @@ class ChapterGroupTest {
         LibraryState(loaded = true, editions = editions.toList(), readsSources = readsSources)
 
     @Test
+    fun withoutSourcesNeighboursSkipOnlyWithinLinkedTitlesAndStillOpenFilesAndCompleteDownloads() {
+        val file = chapter("file", ChapterGroup.Listed, hasPages = true).copy(hasFile = true)
+        val partial = chapter("partial", ChapterGroup.Listed, hasPages = true, download = ChapterDownload.Partial)
+        val complete = chapter("complete", ChapterGroup.Listed, hasPages = true, download = ChapterDownload.Complete)
+        val linked = state(edition(file, partial, complete), readsSources = false)
+        assertEquals(complete, linked.adjacentChapter(file.id, forward = true))
+        assertEquals(file, linked.adjacentChapter(complete.id, forward = false))
+        val ordinary = state(edition(file, partial.copy(group = null), complete), readsSources = false)
+        assertEquals(null, ordinary.adjacentChapter(file.id, forward = true))
+        assertEquals(null, ordinary.adjacentChapter(complete.id, forward = false))
+        assertEquals(partial, linked.copy(readsSources = true).adjacentChapter(file.id, forward = true))
+    }
+
+    @Test
     fun onlyAListedChapterOpens() {
         val listed = chapter("listed", ChapterGroup.Listed, hasPages = true)
         val dropped = chapter("dropped", ChapterGroup.NoLongerListed, hasPages = true)

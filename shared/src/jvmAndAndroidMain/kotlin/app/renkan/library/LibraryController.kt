@@ -1520,8 +1520,9 @@ class LibraryController internal constructor(
         }
         // New pages come from the source, and the download of the earlier ones stays as it is.
         if (replacing == null) loadDownloaded(chapterId, carried, stored)?.let { return it }
-        // A source that no longer lists the chapter is asked nothing of it, so only a complete download opens it.
-        if (stored.listed == false) throw DownloadUnavailableException()
+        if (stored.listed != null && (!stored.listed || remoteChapters == null)) {
+            throw DownloadUnavailableException(listed = stored.listed)
+        }
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
@@ -1544,15 +1545,16 @@ class LibraryController internal constructor(
     /**
      * [chapterId] read from its download of the current revision, or null when it has none that can be read now. The
      * pages it lacks come from its source while the source lists the chapter, which is checked again before each request.
-     * One the source no longer lists asks it nothing, so it opens only when every page is in the download as the store
-     * leased it.
+     * Without an available source, every page must be in the download when the store leases it.
      */
     private suspend fun loadDownloaded(chapterId: ChapterId, carried: CarriedLayout?, stored: StoredChapter): LoadedChapter? {
         val copy = stored.copy ?: return null
         val current = stored.revisions.last()
-        val listed = stored.listed != false
-        val remote = remoteChapters?.takeIf { listed }
-        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } }, wholeOnly = !listed) ?: return null
+        val remote = remoteChapters?.takeIf { stored.listed != false }
+        val pages = offline?.open(
+            copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } },
+            wholeOnly = remote == null,
+        ) ?: return null
         try {
             return loadChapter(chapterId, carried, stored, ChapterOrigin.Download(pages)) { pages }
         } catch (failure: Throwable) {

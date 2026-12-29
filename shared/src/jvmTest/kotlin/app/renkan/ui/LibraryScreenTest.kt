@@ -1769,9 +1769,82 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun desktopExplainsSourcesAndKeepsCompleteDownloadsReadable() = queueTest {
+        val chapter = standard.chapters.first().copy(listedBySource = true, downloadPagesChanged = true)
+        val edition = standard.copy(
+            sourceName = "Site", sourceId = source(), importedFrom = ImportedOrigin("7", "Site"),
+            chapters = listOf(chapter.copy(download = ChapterDownload.Partial),
+                chapter.copy(id = ChapterId("c2"), title = "Complete", download = ChapterDownload.Complete)),
+        )
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(edition)))
+        val downloads = DownloadController(db, gateway, queue, scope, canRequest = false)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithText("Standard").performClick()
+            onNodeWithText("Sources aren't available on this device.").assertIsDisplayed()
+            onNodeWithContentDescription("Download chapters of Standard").assertDoesNotExist()
+            onNodeWithContentDescription("Select Ch. 41 for download").assertDoesNotExist()
+            onNode(hasText("Ch. 41") and hasClickAction()).assertDoesNotExist()
+            onNode(hasText("Ch. 41") and hasText("3 pages · Partly downloaded")).assertIsDisplayed()
+            onNodeWithContentDescription("More actions for Standard").performClick()
+            onNodeWithText("Check for new chapters").assertDoesNotExist()
+            onNodeWithText("Link to its source").assertDoesNotExist()
+            onNodeWithText("Add to favorites").performClick()
+            onNodeWithContentDescription("More actions for Ch. 41 in Standard").performClick()
+            onNodeWithText("Use new pages").assertDoesNotExist()
+            onNodeWithText("Bookmark").performClick()
+            onNode(hasText("Complete") and hasText("3 pages · Downloaded")).performClick()
+            onNodeWithContentDescription("Previous chapter").assertDoesNotExist()
+            val reader = library.reader.value as FakeReader
+            reader.view.value = ReaderView.Showing(
+                pages = emptyList(), notice = null,
+                problem = ReaderProblem("Damaged page", setOf(ReaderAction.DownloadAgain, ReaderAction.Retry)),
+            )
+            onNodeWithText("Damaged page").assertIsDisplayed()
+            onNodeWithText("Download again").assertDoesNotExist()
+            onNodeWithText("Retry").performClick()
+            assertEquals(1, reader.retries)
+        }
+        assertEquals(listOf("favorite e1 true", "bookmark c1 true", "open c2"), library.calls)
+    }
+
+    @Test
+    fun desktopExplainsAnImportedSourceOutsideTheLibraryAndKeepsFileLinking() = runComposeUiTest {
+        val library = outsideOf(outsideLibrary(), follows = null)
+        setContent { RenkanTheme(darkTheme = false) { LibraryScreen(library) } }
+        onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+        onNodeWithText("Collector").performClick()
+        onNodeWithText("Sources aren't available on this device.").assertIsDisplayed()
+        onNodeWithText("Link to its source").assertDoesNotExist()
+        onNodeWithContentDescription("More actions for Translated in Collector").performScrollTo().performClick()
+        onNodeWithText("Link a file…").performClick()
+        assertEquals(listOf("link file outside 1"), library.calls)
+    }
+
+    @Test
+    fun historyDistinguishesListedChaptersFromFilesEvenOutsideTheLibrary() = runComposeUiTest {
+        val entries = listOf(
+            entry("c1", standard, "Source", 0).copy(imported = true, unlisted = false),
+            entry("c2", standard, "Kept", 1).copy(unlisted = false, downloaded = true),
+            entry("c3", standard, "File", 2).copy(imported = true),
+        )
+        val library = FakeLibrary(LibraryState(loaded = true, history = entries), unlisted = standard)
+        setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library) } }
+        onNodeWithText("History").performClick()
+        onNode(hasText("Source") and hasClickAction()).assertDoesNotExist()
+        onNode(hasText("Source") and hasText("Sources aren't available on this device.", substring = true)).assertIsDisplayed()
+        onNode(hasText("Kept") and hasClickAction()).assertIsDisplayed()
+        onNode(hasText("File") and hasClickAction()).assertIsDisplayed()
+        library.state.value = library.state.value.copy(readsSources = true)
+        onNodeWithText("Source").performClick()
+        assertEquals(listOf("open c1"), library.calls)
+    }
+
+    @Test
     fun chapterRowsSayWhatIsDownloadedAndADownloadThatNeedsNewPagesCanUseThem() {
         val chapters = standard.chapters
         val edition = standard.copy(
+            sourceName = "Site",
             chapters = listOf(
                 chapters[0].copy(download = ChapterDownload.Complete),
                 chapters[1].copy(failedPages = 0, download = ChapterDownload.Partial),
@@ -1779,7 +1852,7 @@ class LibraryScreenTest {
                 chapters[0].copy(id = ChapterId("c6"), title = "Ch. 46", downloadPagesChanged = true, download = ChapterDownload.Complete, unlisted = true),
             ),
         )
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(edition)))
+        val library = FakeLibrary(LibraryState(loaded = true, readsSources = true, editions = listOf(edition)))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 

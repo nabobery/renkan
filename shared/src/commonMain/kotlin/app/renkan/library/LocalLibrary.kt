@@ -454,9 +454,15 @@ data class LibraryHistoryEntry(
     val imported: Boolean = false,
     /** Whether every page of the chapter is downloaded, so it opens also when it is [disconnected] or [unlisted]. */
     val downloaded: Boolean = false,
-    /** The chapter's source listed it before and no longer does. */
-    val unlisted: Boolean = false,
-)
+    /** True if the source dropped the chapter, false if it still lists it, null when no source listing applies. */
+    val unlisted: Boolean? = null,
+) {
+    fun canOpen(readsSources: Boolean): Boolean = when {
+        downloaded -> true
+        disconnected || unlisted == true -> false
+        else -> unlisted == null || readsSources
+    }
+}
 
 enum class ChapterAvailability {
     /** Not read since the app started. */

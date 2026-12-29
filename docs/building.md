@@ -360,6 +360,8 @@ A version of an extension becomes active only if it creates exactly the sources 
 
 ## Sources
 
+On desktop, a title restored from an Android backup can show its source and reading history. The backup contains no pages. You can link a local file or folder to an eligible chapter, or read a complete download already on this device. Desktop cannot fetch missing pages, check for new chapters or replace a deleted download. History and the reader offer only chapters you can open without the source.
+
 On Android, **Sources** under **Browse** sets up your own Komga server, or a website, read through its extension. Some extensions cannot be set up or fail while reading, as [below](#what-website-sources-cannot-do). Renkan contacts a source when you browse it, check for new chapters, download chapters or read pages you haven't downloaded.
 
 **Sources** groups the list into three parts. **Your sources** lists the sources you set up that are ready to use. Choose **Browse** beside the server address or the sites you allowed. **Unavailable** explains why you can't use a source and what to do next. You may see **Turn on**, **Change key**, **Sign out** or **Use the installed extension…**. **Set up a source** lists what your installed extensions offer. Choose **Set up** on a row marked **Your server** or **Website**.
