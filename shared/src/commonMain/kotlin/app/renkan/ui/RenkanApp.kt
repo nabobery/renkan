@@ -343,7 +343,13 @@ fun RenkanApp(
                 }
             } else if (settings != null && shown == HomeRoute.Settings) {
                 backHandler(true, back)
-                key(settings) { SettingsScreen(settings, onBack = back) }
+                key(settings) {
+                    SettingsScreen(
+                        settings, onBack = back,
+                        notificationStatus = notificationStatus?.collectAsState()?.value ?: NotificationStatus.NotApplicable,
+                        onOpenNotificationSettings = onOpenNotificationSettings,
+                    )
+                }
             } else if (exports != null && (shown == HomeRoute.Export || shown == HomeRoute.LibraryExport)) {
                 backHandler(true, back)
                 key(exports) { BackupExportScreen(exports, onBack = back) }

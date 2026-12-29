@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -38,7 +40,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import app.renkan.library.NotificationStatus
 import app.renkan.library.SettingsController
 import app.renkan.library.SettingsEdit
 import app.renkan.library.SettingsNotice
@@ -47,7 +51,12 @@ import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.RefreshInterval
 
 @Composable
-internal fun SettingsScreen(settings: SettingsController, onBack: () -> Unit) {
+internal fun SettingsScreen(
+    settings: SettingsController,
+    onBack: () -> Unit,
+    notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+    onOpenNotificationSettings: () -> Unit = {},
+) {
     LaunchedEffect(settings) { settings.load() }
     val current by settings.state.collectAsState()
     val failure = (current as? SettingsState.Ready)?.notices?.minOrNull()
@@ -85,7 +94,7 @@ internal fun SettingsScreen(settings: SettingsController, onBack: () -> Unit) {
                     SettingSwitch("Pause downloads", state.paused, state.enabled(DeviceSetting.DownloadsPaused)) {
                         settings.set(DeviceSetting.DownloadsPaused, it)
                     }
-                    if (!settings.pauseOnly) RefreshSettings(state, settings)
+                    if (!settings.pauseOnly) RefreshSettings(state, settings, notificationStatus, onOpenNotificationSettings)
                 }
             }
         }
@@ -107,8 +116,14 @@ private fun SettingSwitch(label: String, checked: Boolean, enabled: Boolean, onC
 }
 
 @Composable
-private fun RefreshSettings(state: SettingsState.Ready, settings: SettingsController) {
+private fun RefreshSettings(
+    state: SettingsState.Ready,
+    settings: SettingsController,
+    notificationStatus: NotificationStatus,
+    onOpenNotificationSettings: () -> Unit,
+) {
     Heading("Library refresh")
+    if (notificationStatus.refreshOff) RefreshNotificationsOffRow(onOpenNotificationSettings)
     val scheduled = state.interval != RefreshInterval.Off
     val scheduleEnabled = state.enabled(DeviceSetting.RefreshSchedule)
     SettingSwitch("Scheduled refresh", scheduled, scheduleEnabled) { enabled ->
@@ -147,6 +162,27 @@ private fun RefreshSettings(state: SettingsState.Ready, settings: SettingsContro
                 confirmButton = { TextButton(onClick = { choosing = false }) { Text("Done") } },
             )
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RefreshNotificationsOffRow(onOpenSettings: () -> Unit) {
+    FlowRow(
+        Modifier.repositoryContent().heightIn(min = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).heightIn(min = 48.dp).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.Center) {
+            Text("Refresh notifications are off", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Scheduled refresh updates won't show outside the app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(onClick = onOpenSettings, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open settings") }
     }
 }
 
