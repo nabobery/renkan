@@ -485,7 +485,7 @@ Each pull request and each push to `main` run these workflows:
 | --- | --- | --- | --- |
 | CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
-| Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
+| Windows | Windows | Shared JVM tests, the MSI package, installation, a launch check of the installed app, and a check that closing its window quits with exit code 0 and frees `library.lock` | `shared`, `desktopApp`, Gradle files or the workflow |
 
 The Apple and Windows workflows can also be started manually from the Actions tab. A pushed `v*` tag runs the Desktop release workflow, described under [Releases](#releases).
 
