@@ -99,7 +99,6 @@ internal class HelperConnection(
     /** Starts the source. Its answer comes on the line returned, and its fetches go to [fetches] from now on. */
     fun open(sourceId: SourceId, settings: Map<String, String>, fetches: HelperFetches): SourceLine = synchronized(lock) {
         check(!opened) { "The source was opened already." }
-        check(usedUpTo == 0 && usedAbove.isEmpty()) { "The source must be opened before any call." }
         val payload = HelperWire.open(sourceId, settings) ?: throw SourceFailure(SourceProblem.TooLarge, "Its settings are too large.")
         usable()
         roomFor(payload)
@@ -112,6 +111,7 @@ internal class HelperConnection(
     }
 
     fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine = synchronized(lock) {
+        if (!opened) throw SourceFailure(SourceProblem.Failed, "The source must be opened before any call.")
         if (number <= 0 || used(number)) throw SourceFailure(SourceProblem.Failed, "Call $number was made already, or came too late.")
         // Used even when refused, so no ID is left behind that [usedAbove] would have to keep.
         use(number)

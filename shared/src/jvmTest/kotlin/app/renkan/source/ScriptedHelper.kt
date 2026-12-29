@@ -18,7 +18,7 @@ import kotlin.system.exitProcess
  *
  * - `echo` answers each call with its argument, and an image or cover with what it fetches at the address in it.
  * - `noisy` writes a lot to its error stream first, then behaves as `echo`.
- * - `duplicate` behaves as `echo` but ends each answer twice.
+ * - `duplicate` behaves as `echo` but ends the answer to each call twice.
  * - `crash` exits before it says hello.
  * - `wrong-version` says hello in version 2.
  * - `silent` says hello, then never reads or writes again.
@@ -28,6 +28,7 @@ import kotlin.system.exitProcess
  * - `unknown-call` says hello, then answers its first call on an ID 100 higher.
  * - `hello-late` sends part of an answer before its hello.
  * - `fetch-backwards <address>` answers the open, then fetches at the address as fetch 5 and then fetch 3.
+ * - `held` answers the open, then holds the answer to its first call until a second call comes, answers both, and ends when asked.
  * - `close-output` says hello, closes its output and runs on.
  * - `cut-frame` says hello, then ends within the frame that answers its first call.
  * - `dribble` behaves as `echo` for its first call, with its answer one byte at a time.
@@ -60,6 +61,10 @@ internal object ScriptedHelper {
             while (true) {
                 val frame = reader.next() ?: exitProcess(0)
                 if (frame.type == HelperFrameType.Call) return frame
+                if (frame.type == HelperFrameType.Open) {
+                    send(HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))))
+                    send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+                }
             }
         }
         fun answerOpen() {
@@ -86,6 +91,16 @@ internal object ScriptedHelper {
                 send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", SourceWire.pages(argument)!!.single().url, emptyList(), null).toBytes()))
             }
             "wrong-type" -> raw(99, firstCall().id, 0)
+            "held" -> {
+                val held = firstCall()
+                val next = firstCall()
+                for (call in listOf(held, next)) {
+                    send(HelperFrame(HelperFrameType.Answer, call.id, framed(HelperWire.call(call.payload)!!.second)))
+                    send(HelperFrame(HelperFrameType.AnswerEnd, call.id))
+                }
+                while (reader.next()?.type.let { it != null && it != HelperFrameType.Close }) Unit
+                exitProcess(0)
+            }
             "close-output" -> output.close()
             "cut-frame" -> {
                 raw(HelperFrameType.Answer.code, firstCall().id, 100)
@@ -188,7 +203,7 @@ internal object ScriptedHelper {
                     // Cancelled, or its fetch failed, which an answer cut short says.
                 }
                 finish(id)
-                if (duplicate) send(HelperFrame(HelperFrameType.AnswerEnd, id))
+                if (duplicate && id != 0) send(HelperFrame(HelperFrameType.AnswerEnd, id))
             }
         }
 

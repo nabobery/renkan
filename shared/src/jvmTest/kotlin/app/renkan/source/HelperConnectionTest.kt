@@ -98,6 +98,18 @@ internal class HelperConnectionTest {
     private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000) =
         HelperConnection(feed, output, lost = { lost.complete(it) }, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes).also(made::add)
 
+    private val noFetches = object : HelperFetches {
+        override fun fetch(number: Int, request: ByteArray, line: SourceLine) = line.close()
+        override fun abort(number: Int) = Unit
+    }
+
+    /** Opens the source and ends the open's answer, as a helper that opened it would. */
+    private suspend fun HelperConnection.opened() = apply {
+        open(SourceId(1), emptyMap(), noFetches)
+        feed.send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+        until { !answering(0) }
+    }
+
     @Test
     fun nothingIsReadBeforeTheConnectionStarts() = test {
         feed.end()
@@ -112,7 +124,7 @@ internal class HelperConnectionTest {
     @Test
     fun callsMayArriveInAnyOrderOfTheirNumbers() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
-        val connection = connection().apply { start() }
+        val connection = connection().apply { start() }.opened()
         val second = connection.call(2, SourceCall.Popular, byteArrayOf(2))
         val first = connection.call(1, SourceCall.Popular, byteArrayOf(1))
         assertFailsWith<SourceFailure> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
@@ -132,7 +144,7 @@ internal class HelperConnectionTest {
     @Test
     fun aCallNumberHeldBackForeverLeavesABoundedHistory() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
-        val connection = connection().apply { start() }
+        val connection = connection().apply { start() }.opened()
         // Number 1 is taken but never called, as by a caller cancelled in between.
         val last = HelperConnection.MAX_REMEMBERED_CALLS + 10
         for (number in 2..last) {
@@ -150,22 +162,24 @@ internal class HelperConnectionTest {
     }
 
     @Test
-    fun anOpenAfterACallIsRefused() = test {
+    fun aCallBeforeTheOpenIsRefusedAndTheOpenStillWorks() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
         val connection = connection().apply { start() }
-        repeat(HelperConnection.MAX_CALLS) { connection.call(it + 1, SourceCall.Popular, byteArrayOf(1)) }
-        val fetches = object : HelperFetches {
-            override fun fetch(number: Int, request: ByteArray, line: SourceLine) = line.close()
-            override fun abort(number: Int) = Unit
-        }
-        assertFailsWith<IllegalStateException> { connection.open(SourceId(1), emptyMap(), fetches) }
-        assertEquals(HelperConnection.MAX_CALLS, connection.usage.calls)
+        assertFailsWith<SourceFailure> { connection.call(1, SourceCall.Popular, byteArrayOf(1)) }
+        assertEquals(0, connection.usage.calls)
+
+        connection.opened()
+        val line = connection.call(1, SourceCall.Popular, byteArrayOf(1))
+        feed.send(HelperFrame(HelperFrameType.Answer, 1, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 1))
+        assertContentEquals(byteArrayOf(1), FramedInput(line.input).readAtMost(16))
+        assertFailsWith<IllegalStateException> { connection.open(SourceId(1), emptyMap(), noFetches) }
+        assertFalse(lost.isCompleted)
     }
 
     @Test
     fun answersInOneByteFramesAreKeptInFewChunks() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
-        val connection = connection().apply { start() }
+        val connection = connection().apply { start() }.opened()
         val line = connection.call(1, SourceCall.Popular, byteArrayOf(1))
         feed.send(*Array(HelperWire.WINDOW) { HelperFrame(HelperFrameType.Answer, 1, byteArrayOf((it % 251).toByte())) })
         until { connection.usage.bufferedBytes == HelperWire.WINDOW }
@@ -199,7 +213,7 @@ internal class HelperConnectionTest {
     @Test
     fun anAnswerForANumberNeverCalledIsNoCallEvenAboveOneThatWas() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
-        val connection = connection().apply { start() }
+        val connection = connection().apply { start() }.opened()
         connection.call(5, SourceCall.Popular, byteArrayOf(5))
         feed.send(HelperFrame(HelperFrameType.AnswerEnd, 3))
         assertEquals("There is no call 3.", assertIs<HelperProtocolException>(lost.await()).message)
@@ -212,17 +226,17 @@ internal class HelperConnectionTest {
         val connection = connection(output, maxQueuedRequestBytes = 1_000_000).apply { start() }
         try {
             val argument = ByteArray(200_000)
-            connection.call(1, SourceCall.Search, argument)
-            // The writer took the first call, and stays in the pipe with it.
+            connection.open(SourceId(1), emptyMap(), noFetches)
+            // The writer took the open, and stays in the pipe with it.
             output.stalled.await()
-            (2..5).forEach { connection.call(it, SourceCall.Search, argument) }
-            assertFailsWith<SourceFailure> { connection.call(6, SourceCall.Search, argument) }
+            (1..4).forEach { connection.call(it, SourceCall.Search, argument) }
+            assertFailsWith<SourceFailure> { connection.call(5, SourceCall.Search, argument) }
             assertEquals(4 * (argument.size + 1), connection.usage.queuedRequestBytes)
 
             // A helper may end answers whose calls it never read. Their frames still wait.
-            feed.send(*(2..5).map { HelperFrame(HelperFrameType.AnswerEnd, it) }.toTypedArray())
+            feed.send(*(1..4).map { HelperFrame(HelperFrameType.AnswerEnd, it) }.toTypedArray())
             until { connection.usage.calls == 1 }
-            assertFailsWith<SourceFailure> { connection.call(7, SourceCall.Search, argument) }
+            assertFailsWith<SourceFailure> { connection.call(6, SourceCall.Search, argument) }
             assertTrue(connection.usage.queuedRequestBytes <= 1_000_000)
             assertFalse(lost.isCompleted)
         } finally {

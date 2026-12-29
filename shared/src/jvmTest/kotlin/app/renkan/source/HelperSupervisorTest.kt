@@ -16,6 +16,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -78,8 +79,14 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     private val guests = CopyOnWriteArrayList<DesktopGuest>()
 
-    /** Starts a helper that the test ends however it ends, so no helper outlives it. */
-    private suspend fun HelperSupervisor.started(): DesktopGuest = start().also(guests::add)
+    /**
+     * Starts a helper that the test ends however it ends, so no helper outlives it. Unless told not to,
+     * it opens the source too, without waiting for the helper's answer, since calls come after the open.
+     */
+    private suspend fun HelperSupervisor.started(open: Boolean = true): DesktopGuest = start().also { guest ->
+        guests += guest
+        if (open) guest.open(SourceId(1), emptyMap(), SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) }))
+    }
 
     private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking {
         try {
@@ -146,7 +153,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     fun aFetchIdThatGoesDownBreaksTheProtocol() = test {
         val held = holdAnswers()
         try {
-            val guest = HelperSupervisor(Scripted("fetch-backwards $address/held"), limits).started()
+            val guest = HelperSupervisor(Scripted("fetch-backwards $address/held"), limits).started(open = false)
             val relay = guest.relay()
             assertBrokeTheProtocol(guest, "Fetch 3 came again or out of order")
             relay.end()
@@ -159,7 +166,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     fun creditBeyondTheWindowBreaksTheProtocol() = test {
         val held = holdAnswers()
         try {
-            val guest = HelperSupervisor(Scripted("credit-overflow $address/held"), limits).started()
+            val guest = HelperSupervisor(Scripted("credit-overflow $address/held"), limits).started(open = false)
             val relay = guest.relay()
             assertBrokeTheProtocol(guest, "Fetch 1 was given more credit than it was sent")
             relay.end()
@@ -170,13 +177,16 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     @Test
     fun aCallsWatchdogEndsWithItsAnswer() = test {
-        val guest = HelperSupervisor(Scripted("echo"), limits).started()
+        val guest = HelperSupervisor(Scripted("held"), limits).started()
         val line = guest.call(1, SourceCall.Popular, byteArrayOf(1))
-        val watcher = guest.watcher(1)
+        // The helper holds the answer until the next call, so the watchdog is there to see.
+        val watcher = assertNotNull(guest.watcher(1))
+        assertTrue(watcher.isActive)
+        guest.call(2, SourceCall.Popular, byteArrayOf(2)).close()
         assertContentEquals(byteArrayOf(1), line.use { FramedInput(it.input).readAtMost(16) })
-        // Without its answer it would wait for the whole call limit.
-        watcher?.let { withTimeout(5.seconds) { it.join() } }
-        assertTrue(watcher?.isCancelled ?: true)
+        // Without its answer ending it, it would wait for the whole call limit.
+        withTimeout(5.seconds) { watcher.join() }
+        assertTrue(watcher.isCancelled)
         until { guest.watcher(1) == null }
         assertFalse(guest.died)
         guest.end()
@@ -267,7 +277,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     @Test
     fun aHelperThatEndsJustAfterItsHelloEndsItsEpochCleanly() = test {
         val process = FakeProcess(confirms = true, ends = true)
-        val guest = HelperSupervisor({ process }, limits).started()
+        val guest = HelperSupervisor({ process }, limits).started(open = false)
         assertTrue(withTimeout(15.seconds) { guest.awaitExit() })
         assertTrue(guest.died)
         assertIs<EOFException>(guest.endedBecause)
@@ -276,7 +286,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     @Test
     fun aHelperThatClosesItsOutputButRunsOnIsEnded() = test {
-        val guest = HelperSupervisor(Scripted("close-output"), limits).started()
+        val guest = HelperSupervisor(Scripted("close-output"), limits).started(open = false)
         withTimeout(15.seconds) { assertEndedAndGone(guest) }
         assertIs<EOFException>(guest.endedBecause)
     }
@@ -377,7 +387,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     @Test
     fun aHelperThatNeverAnswersTimesOutAndIsKilledWhenItIgnoresTheEnd() = test {
-        val guest = HelperSupervisor(Scripted("hang"), limits).started()
+        val guest = HelperSupervisor(Scripted("hang"), limits).started(open = false)
         val relay = guest.relay(callTimeout = 300.milliseconds)
         assertEquals(SourceProblem.TimedOut, assertFailsWith<SourceFailure> { relay.abilities() }.problem)
         assertTrue(relay.ended)
@@ -390,7 +400,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     @Test
     fun cancellingWhileThePipeToTheHelperIsFullReturnsAndEndsIt() = test {
         answerWithSizedBodies()
-        val guest = HelperSupervisor(Scripted("fetch-hang"), limits).started()
+        val guest = HelperSupervisor(Scripted("fetch-hang"), limits).started(open = false)
         val relay = guest.relay()
         val image = async { relay.image(page(4_000_000)) }
         // The helper reads nothing, so its credit runs out and the pipe fills.
@@ -405,7 +415,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     @Test
     fun concurrentImagesArriveWholeAndEveryAllowanceReturns() = test {
         answerWithSizedBodies()
-        val guest = HelperSupervisor(Scripted("echo"), limits).started()
+        val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
         val relay = guest.relay()
         repeat(2) { round ->
             // As many as the relay lets a source fetch at once, some larger than a window.
@@ -422,7 +432,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     @Test
     fun anImageBodyNobodyReadsHoldsOnlyItsWindowAndClosingItCancelsTheCall() = test {
         answerWithSizedBodies()
-        val guest = HelperSupervisor(Scripted("echo"), limits).started()
+        val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
         val relay = guest.relay()
         val image = relay.image(page(2_000_000))
         // The helper sent all its credit allows, less the length the relay read.
