@@ -257,7 +257,7 @@ class ChapterDrops internal constructor(
 /** Looking up a dropped or chosen path failed, and [refusal] tells the person why. It is an [IOException], as reading the path would fail. */
 internal open class PathLookupException(val refusal: String, cause: Throwable? = null) : IOException(refusal, cause)
 
-private class PathLookupTimeout(refusal: String) : PathLookupException(refusal), LocationTimeout
+private class PathLookupTimeout(refusal: String, override val started: Boolean) : PathLookupException(refusal), LocationTimeout
 
 private fun Path.displayName(): String = fileName?.toString() ?: toString()
 
@@ -303,6 +303,7 @@ internal suspend fun <T : Any> lookUpPath(
         } else {
             "“$name” can't be reached. Check that its drive or network share is connected."
         },
+        started = !neverStarted,
     )
 }
 

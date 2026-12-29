@@ -62,7 +62,7 @@ class PathChapterPickerTest {
 
     @Test
     fun aChosenFileOnAShareThatStopsAnsweringEndsTheAddWithANotice() {
-        assertAddNotice(stalledPicker(), "Renkan is still waiting for a drive or network share. Try again shortly.")
+        assertAddNotice(stalledPicker(), "A drive or network share didn't answer. Check that it's connected.")
     }
 
     @Test

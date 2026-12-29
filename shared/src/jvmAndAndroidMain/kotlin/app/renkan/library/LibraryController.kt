@@ -2025,7 +2025,7 @@ class LibraryController internal constructor(
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
         // Before files, since a source that did not answer fails as an IOException too.
         is SourceFailure -> failure.sourceProblem().explanation()
-        is LocationTimeout -> LocationTimeout.NOTICE
+        is LocationTimeout -> failure.notice
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
     }
