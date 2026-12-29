@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 23
+    const val VERSION = 24
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -925,6 +925,19 @@ internal object LibrarySchema {
         listOf(
             "ALTER TABLE offline_copy ADD COLUMN eligible_since INTEGER",
             "ALTER TABLE chapter_completion ADD COLUMN rereading INTEGER NOT NULL DEFAULT 0 CHECK (rereading IN (0, 1))",
+        ),
+        // The layout a person chose for an edition's chapters, on this device only and never backed up. A continuous
+        // column reads top to bottom. Like the edition's other rows, deleting an edition that has one is refused. See ADR 0044.
+        listOf(
+            """
+            CREATE TABLE edition_reading_layout (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+                mode TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                CHECK ((mode = 'continuous' AND direction = 'top_to_bottom')
+                    OR (mode IN ('single_page', 'two_pages') AND direction IN ('left_to_right', 'right_to_left', 'top_to_bottom')))
+            ) STRICT
+            """,
         ),
     )
 

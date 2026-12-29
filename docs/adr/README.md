@@ -44,6 +44,9 @@ Architecture decision records capture durable technical choices and their conseq
 | [0039](./0039-signed-desktop-extension-packages.md) | Signed desktop extension packages, verified XML metadata and immutable class and resource bytes |
 | [0040](./0040-one-desktop-process-owns-the-library.md) | One desktop process owns the library folder from startup until the offline store closes |
 | [0042](./0042-desktop-source-secrets.md) | Source secrets on the desktop, in one AES-GCM file per source under a key the system key store protects, with a locked store kept apart from a lost key (proposed) |
+| [0044](./0044-per-edition-reading-layout.md) | An optional reading layout per edition, kept on this device only and chosen before the layout a chapter carries or stored |
+| [0045](./0045-desktop-distribution-through-github-releases.md) | Desktop installers drafted as GitHub Releases with `SHA256SUMS`, an ad-hoc-signed DMG and an unsigned MSI, and signing left to a future owner-controlled job |
 | [0046](./0046-desktop-reader-windows.md) | A window for each chapter on the desktop, with the library window hidden while one is open and the last window quitting |
+| [0047](./0047-desktop-file-drops.md) | One file or folder dropped on the desktop library window, added by the same action and checks as a picked one |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
