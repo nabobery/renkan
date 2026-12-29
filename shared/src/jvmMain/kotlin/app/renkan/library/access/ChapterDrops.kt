@@ -12,6 +12,7 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -76,12 +77,12 @@ class DropPicker internal constructor(
     constructor(dialogs: ChapterPicker) : this(dialogs, PathDocuments::describe, PATH_LOOKUP_TIMEOUT)
 
     /**
-     * A dropped [path], waiting to be picked as a folder when [isFolder] or as an archive otherwise. When
-     * describing it at the pick fails, [refusal] says why, for its drop to show.
+     * A dropped [path], waiting to be picked as a folder when [isFolder] or as an archive otherwise.
+     * Once a pick takes it, [outcome] completes when describing it ended: with null when it was
+     * described or the pick stopped first, or with why it can't be added, for its drop to show.
      */
     internal class Offer(val path: Path, val isFolder: Boolean, val admits: () -> Boolean) {
-        @Volatile
-        var refusal: String? = null
+        val outcome = CompletableDeferred<String?>()
     }
 
     private val offered = AtomicReference<Offer?>(null)
@@ -112,18 +113,23 @@ class DropPicker internal constructor(
     }
 
     /**
-     * Describes the dropped path as [lookUpPath] does. When that fails, the pick ends as a closed dialog
-     * ends it, and the offer keeps why for its drop to show.
+     * Describes the dropped path as [lookUpPath] does. When that fails, or the path became a folder or
+     * stopped being one since it was dropped, the pick ends as a closed dialog ends it, and the offer's
+     * [Offer.outcome] says why for its drop to show.
      */
     private suspend fun describe(offer: Offer): LocalDocument? {
-        val document = try {
-            lookUpPath(offer.path, lookupTimeout) { describePath(offer.path) }
-        } catch (failure: PathLookupException) {
-            offer.refusal = failure.refusal
+        var refusal: String? = null
+        try {
+            val document = lookUpPath(offer.path, lookupTimeout) { describePath(offer.path) }
+            if (document.isFolder == offer.isFolder) return document
+            refusal = "“${offer.path.displayName()}” changed before it could be added. Drop it again."
             return null
+        } catch (failure: PathLookupException) {
+            refusal = failure.refusal
+            return null
+        } finally {
+            offer.outcome.complete(refusal)
         }
-        if (document.isFolder != offer.isFolder) throw NoSuchFileException(offer.path.toString(), null, "It was replaced.")
-        return document
     }
 }
 
@@ -146,6 +152,7 @@ class ChapterDrops internal constructor(
     private val scope: CoroutineScope,
     private val readAttributes: (Path) -> BasicFileAttributes,
     private val lookupTimeout: Duration = PATH_LOOKUP_TIMEOUT,
+    private val lookups: Executor = PATH_LOOKUPS.asExecutor(),
 ) {
     constructor(library: LocalLibrary, picker: DropPicker, scope: CoroutineScope) : this(
         library, picker, scope, { path -> Files.readAttributes(path, BasicFileAttributes::class.java) },
@@ -192,9 +199,9 @@ class ChapterDrops internal constructor(
     fun dismiss() = mutableState.update { it.copy(refusal = null) }
 
     private suspend fun add(attempt: Long, path: Path) {
-        val name = path.fileName?.toString() ?: path.toString()
+        val name = path.displayName()
         val attributes = try {
-            lookUpPath(path, lookupTimeout) { readAttributes(path) }
+            lookUpPath(path, lookupTimeout, lookups) { readAttributes(path) }
         } catch (failure: PathLookupException) {
             refuse(attempt, failure.refusal)
             return
@@ -218,7 +225,12 @@ class ChapterDrops internal constructor(
             }
             library.state.first { it.activity == null }
             // Another add was running when this one was asked for, and it could not take the offer.
-            if (picker.withdraw(offer)) refuse(attempt, BUSY) else offer.refusal?.let { refuse(attempt, it) }
+            if (picker.withdraw(offer)) {
+                refuse(attempt, BUSY)
+                return
+            }
+            // Some add took the offer, maybe one admitted after this drop saw the library idle, so wait for what came of describing it.
+            offer.outcome.await()?.let { refuse(attempt, it) }
         } finally {
             picker.withdraw(offer)
         }
@@ -241,17 +253,29 @@ class ChapterDrops internal constructor(
 /** Looking up a dropped path failed, and [refusal] tells the person why. */
 internal class PathLookupException(val refusal: String, cause: Throwable? = null) : Exception(refusal, cause)
 
+private fun Path.displayName(): String = fileName?.toString() ?: toString()
+
+private enum class LookupState { Waiting, Running, Abandoned }
+
 /**
- * Runs [lookUp], which reads what [path] is, on one of [PATH_LOOKUPS], and waits at most [timeout] for
- * it. A path on a share that stopped answering can hold its thread until the system gives up, and an
- * interrupt doesn't free it, so that thread is left to finish alone while the caller goes on. A lookup
- * still queued when its caller gives up never starts. A failure, or no answer in time, is thrown as a
- * [PathLookupException] that says what went wrong.
+ * Runs [lookUp], which reads what [path] is, on [lookups], one of [PATH_LOOKUPS] unless a test says
+ * otherwise, and waits at most [timeout] for it. A path on a share that stopped answering can hold its
+ * thread until the system gives up, and an interrupt doesn't free it, so that thread is left to finish
+ * alone while the caller goes on. A lookup still waiting for a thread when its caller gives up never
+ * starts, and its refusal says so instead of blaming the path. A failure, or no answer in time, is
+ * thrown as a [PathLookupException] that says what went wrong.
  */
-internal suspend fun <T : Any> lookUpPath(path: Path, timeout: Duration, lookUp: () -> T): T {
-    val name = path.fileName?.toString() ?: path.toString()
+internal suspend fun <T : Any> lookUpPath(
+    path: Path,
+    timeout: Duration,
+    lookups: Executor = PATH_LOOKUPS.asExecutor(),
+    lookUp: () -> T,
+): T {
+    val name = path.displayName()
     val result = CompletableDeferred<T>()
-    PATH_LOOKUPS.asExecutor().execute { if (result.isActive) result.completeWith(runCatching(lookUp)) }
+    val state = AtomicReference(LookupState.Waiting)
+    lookups.execute { if (state.compareAndSet(LookupState.Waiting, LookupState.Running)) result.completeWith(runCatching(lookUp)) }
+    var neverStarted = false
     val found = try {
         withTimeoutOrNull(timeout) { result.await() }
     } catch (failure: NoSuchFileException) {
@@ -264,9 +288,16 @@ internal suspend fun <T : Any> lookUpPath(path: Path, timeout: Duration, lookUp:
     } catch (failure: IOException) {
         throw PathLookupException("Renkan can't read “$name”.", failure)
     } finally {
-        result.cancel()
+        neverStarted = state.compareAndSet(LookupState.Waiting, LookupState.Abandoned)
     }
-    return found ?: throw PathLookupException("“$name” can't be reached. Check that its drive or network share is connected.")
+    if (found != null) return found
+    throw PathLookupException(
+        if (neverStarted) {
+            "Renkan is still waiting for an earlier drop's drive or network share. Try again shortly."
+        } else {
+            "“$name” can't be reached. Check that its drive or network share is connected."
+        },
+    )
 }
 
 /** How many lookups of dropped paths may run at once, so ones a dead share holds can't take more threads than this. */
