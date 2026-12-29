@@ -485,7 +485,7 @@ Each pull request and each push to `main` run these workflows:
 | --- | --- | --- | --- |
 | CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
-| Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
+| Windows | Windows | Shared JVM tests, the MSI package, installation, a launch check of the installed app, and a check that closing its window quits with exit code 0 and frees `library.lock` | `shared`, `desktopApp`, Gradle files or the workflow |
 
 The Apple and Windows workflows can also be started manually from the Actions tab. A pushed `v*` tag runs the Desktop release workflow, described under [Releases](#releases).
 
@@ -509,6 +509,8 @@ The Desktop release workflow builds the desktop installers and drafts a GitHub R
 Starting the workflow manually from the Actions tab builds the same files and attaches them to the run as artifacts. It creates no release. From a branch, the files are named `dev-<commit>` and keep the build's default version, 1.0.0.
 
 To package a version locally, pass the same property: `./gradlew -Prenkan.packageVersion=1.2.0 :desktopApp:packageDmg`.
+
+Every MSI has the same upgrade code, set as `upgradeUuid` in `desktopApp/build.gradle.kts`, so installing a release with a higher version upgrades the installed Renkan in place. Never change it. Windows Installer does not treat an MSI with another upgrade code as an upgrade of earlier releases, so installing it can leave two conflicting Renkan installations. See [ADR 0045](adr/0045-desktop-distribution-through-github-releases.md).
 
 ### Checking a download
 
