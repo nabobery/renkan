@@ -425,6 +425,8 @@ class LibraryControllerTest {
             val watching = scope.launch(start = CoroutineStart.UNDISPATCHED) { controller.focusRequests.collect { seen.update { it + 1 } } }
             controller.openChapter(one)
             val first = withTimeout(10_000) { taken.first { it.isNotEmpty() } }.single()
+            // Each request waits until the watcher took the one before it, so the watcher's own buffer drops none.
+            withTimeout(10_000) { seen.first { it == 1 } }
             controller.openChapter(two)
             withTimeout(10_000) { seen.first { it == 2 } }
             controller.openChapter(three)
