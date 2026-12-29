@@ -510,7 +510,7 @@ Starting the workflow manually from the Actions tab builds the same files and at
 
 To package a version locally, pass the same property: `./gradlew -Prenkan.packageVersion=1.2.0 :desktopApp:packageDmg`.
 
-Every MSI has the same upgrade code, set as `upgradeUuid` in `desktopApp/build.gradle.kts`, so installing a release with a higher version upgrades the installed Renkan in place. Never change it. An MSI with another upgrade code installs beside the earlier one. See [ADR 0045](adr/0045-desktop-distribution-through-github-releases.md).
+Every MSI has the same upgrade code, set as `upgradeUuid` in `desktopApp/build.gradle.kts`, so installing a release with a higher version upgrades the installed Renkan in place. Never change it. Windows Installer does not treat an MSI with another upgrade code as an upgrade of earlier releases, so installing it can leave two conflicting Renkan installations. See [ADR 0045](adr/0045-desktop-distribution-through-github-releases.md).
 
 ### Checking a download
 

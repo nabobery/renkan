@@ -32,7 +32,7 @@ compose.desktop {
                 bundleID = "app.renkan"
             }
             windows {
-                // Never change it: an MSI with another upgrade code installs beside Renkan instead of upgrading it. See ADR 0045.
+                // Never change it: Windows Installer does not treat an MSI with another upgrade code as an upgrade of earlier releases. See ADR 0045.
                 upgradeUuid = "fb1caa8e-ab62-42f6-a692-9d3bc74ad691"
             }
         }

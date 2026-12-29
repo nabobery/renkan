@@ -157,7 +157,10 @@ jobs:
             if (-not $renkan.CloseMainWindow()) { throw 'Could not ask the Renkan window to close' }
             if (-not $renkan.WaitForExit(60000)) { throw 'Renkan did not quit within 60 seconds of its window closing' }
             if ($renkan.ExitCode -ne 0) { throw "Renkan quit with exit code $($renkan.ExitCode)" }
-            if (Get-Process Renkan -ErrorAction SilentlyContinue) { throw 'A Renkan process was still running after the app quit' }
+            # The launcher may run Renkan as its own child process and exit only after that child does.
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Process Renkan -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+            if (Get-Process Renkan -ErrorAction SilentlyContinue) { throw 'A Renkan process was still running 30 seconds after the app quit' }
 
             $lock = Join-Path $env:LOCALAPPDATA 'Renkan\library.lock'
             if (-not (Test-Path $lock)) { throw "Renkan left no lock file at $lock" }

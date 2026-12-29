@@ -137,6 +137,8 @@ class DesktopScheduledBackupsTest {
 
     private fun copies(folder: Path) = Files.list(folder).use { files -> files.filter { it.fileName.toString().endsWith(".rkn") }.count() }
 
+    private fun copyNames(folder: Path) = Files.list(folder).use { files -> files.map { it.fileName.toString() }.filter { it.endsWith(".rkn") }.toList().toSet() }
+
     private suspend fun Desktop.scheduleTo(folder: Path, kept: Int = 7) {
         picked = folder
         await { it.loaded }
@@ -383,6 +385,7 @@ class DesktopScheduledBackupsTest {
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))
         var now = 0L
+        var kept = emptySet<String>()
         val first = Desktop(path, root.resolve("data"), { now })
         try {
             first.scheduleTo(folder, kept = 2)
@@ -394,8 +397,10 @@ class DesktopScheduledBackupsTest {
             assertNull(paused.problem)
             assertEquals(2, paused.schedule?.kept)
             now = 3 * DAY
+            kept = copyNames(folder)
+            assertEquals(2, kept.size)
             first.settle { foreground() }
-            assertEquals(2, copies(folder))
+            assertEquals(kept, copyNames(folder), "A paused schedule wrote a copy and pruned the oldest.")
         } finally {
             first.close()
         }
@@ -405,7 +410,7 @@ class DesktopScheduledBackupsTest {
             assertTrue(shown.paused)
             assertEquals(Moment(DAY, "at $DAY"), shown.schedule?.lastSuccess)
             reopened.settle { foreground() }
-            assertEquals(2, copies(folder))
+            assertEquals(kept, copyNames(folder), "A paused schedule wrote a copy after the restart and pruned the oldest.")
             reopened.backups.resume()
             val resumed = reopened.await { !it.paused && it.schedule?.lastSuccess?.epochMillis == 3 * DAY }
             assertEquals(CopyOutcome.Saved, resumed.schedule?.latest)
