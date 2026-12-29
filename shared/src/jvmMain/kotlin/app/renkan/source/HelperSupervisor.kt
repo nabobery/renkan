@@ -20,9 +20,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * How long a helper may take. [connect] runs from starting the process to its hello, [call] from asking
- * to the end of an answer, image bodies included, [gracefulEnd] from asking it to end to its exit, and
- * [exitConfirm] from ending it without asking to the system saying it is gone.
+ * How long a helper may take. [connect] runs from the moment its process has started to its hello: the
+ * launch itself blocks in the system, which bounds it, and no coroutine can stop it. [call] runs from
+ * asking to the end of an answer, image bodies included, [gracefulEnd] from asking it to end to its
+ * exit, and [exitConfirm] from ending it without asking to the system saying it is gone.
  */
 internal data class HelperLimits(
     val connect: Duration = 30.seconds,
