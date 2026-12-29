@@ -16,6 +16,7 @@ The current schema version is LibrarySchema.VERSION in the source this script wa
 import json
 import re
 import sqlite3
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -196,6 +197,16 @@ def is_copy_id(name):
         return False
 
 
+def regular_size(path):
+    """The size of the regular file at PATH, or None when it is missing, a link or not a file, including when the app
+    deletes it while it is read, which only means the downloads have yet to settle."""
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return None
+    return status.st_size if stat.S_ISREG(status.st_mode) else None
+
+
 def settled_state_problems(db, data):
     """What OfflineStore.reconcile has yet to settle in the library DB for the downloads in DATA/offline."""
     offline = Path(data) / "offline"
@@ -215,11 +226,11 @@ def settled_state_problems(db, data):
     kept = {}
     for copy, ordinal, size in pages:
         kept.setdefault(copy, {})[str(ordinal)] = size
-        page = offline / copy / str(ordinal)
-        if not page.is_file() or page.is_symlink():
+        found = regular_size(offline / copy / str(ordinal))
+        if found is None:
             problems.append(f"Page {ordinal} of download {copy} has no file")
-        elif page.stat().st_size != size:
-            problems.append(f"Page {ordinal} of download {copy} has {page.stat().st_size} bytes, not {size}")
+        elif found != size:
+            problems.append(f"Page {ordinal} of download {copy} has {found} bytes, not {size}")
     if offline.is_dir():
         for entry in sorted(offline.iterdir()):
             if not is_copy_id(entry.name):
@@ -228,8 +239,13 @@ def settled_state_problems(db, data):
                 problems.append(f"{entry.name} in offline is not a kept download's folder")
                 continue
             names = kept.get(entry.name, {})
-            for page in sorted(entry.iterdir()):
-                if page.name not in names or not page.is_file() or page.stat().st_size != names[page.name]:
+            try:
+                entries = sorted(entry.iterdir())
+            except FileNotFoundError:
+                problems.append(f"{entry.name} in offline went away while it was read")
+                continue
+            for page in entries:
+                if page.name not in names or regular_size(page) != names[page.name]:
                     problems.append(f"{entry.name}/{page.name} in offline is not a kept page")
     return problems
 

@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check_library_upgrade as checker
 
@@ -188,6 +189,40 @@ class SettledTest(unittest.TestCase):
         self.page_file(KEPT, 0, 3)
         status, out = self.run_settled()
         self.assertEqual(0, status, out)
+
+    def test_waits_on_a_page_the_app_deletes_while_it_is_read(self):
+        self.forget_releasing()
+        self.page_file(KEPT, 0, 2)
+        page = self.data / "offline" / KEPT / "0"
+        real_stat, real_lstat = Path.stat, Path.lstat
+
+        def vanished(original):
+            def look(path, *args, **kwargs):
+                if path == page:
+                    raise FileNotFoundError(path)
+                return original(path, *args, **kwargs)
+            return look
+
+        with mock.patch.object(Path, "stat", vanished(real_stat)), mock.patch.object(Path, "lstat", vanished(real_lstat)):
+            status, out = self.run_settled()
+        self.assertEqual(4, status, out)
+        self.assertIn(f"Page 0 of download {KEPT} has no file", out)
+
+    def test_waits_on_a_download_folder_the_app_deletes_while_it_is_read(self):
+        self.forget_releasing()
+        self.page_file(KEPT, 0, 3)
+        folder = self.data / "offline" / KEPT
+        real_iterdir = Path.iterdir
+
+        def iterdir(path):
+            if path == folder:
+                raise FileNotFoundError(path)
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", iterdir):
+            status, out = self.run_settled()
+        self.assertEqual(4, status, out)
+        self.assertIn(f"{KEPT} in offline went away while it was read", out)
 
     def test_accepts_downloads_whose_missing_pages_were_dropped(self):
         self.forget_releasing()
