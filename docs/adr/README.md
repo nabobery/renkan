@@ -50,5 +50,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0046](./0046-desktop-reader-windows.md) | A window for each chapter on the desktop, with the library window hidden while one is open and the last window quitting |
 | [0047](./0047-desktop-file-drops.md) | One file or folder dropped on the desktop library window, added by the same action and checks as a picked one |
 | [0048](./0048-closing-while-the-library-opens.md) | Closing the library while its database is still opening, cancelling the running action first and waiting for it only after the open ended |
+| [0049](./0049-desktop-windows-and-drops-while-work-runs.md) | The library window showing for an action whose last reader window closed, no window coming back once quitting begins, and drops from network shares checked off the window thread within 15 seconds on two threads |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

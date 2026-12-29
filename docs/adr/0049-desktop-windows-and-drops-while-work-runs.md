@@ -1,0 +1,24 @@
+# ADR 0049: Desktop windows and drops while work runs
+
+## Status
+
+Accepted. Supersedes [ADR 0046](./0046-desktop-reader-windows.md) where closing the last reader window while the library is hidden always quits, and where an action belongs to the reader window that started it until that action ends. Supersedes [ADR 0047](./0047-desktop-file-drops.md) in part for drops from mounted volumes and network shares and for checking a dropped path. The rest of both still holds.
+
+## Context
+
+ADR 0046 had two rules that met when the last reader window closed during its own rescan or relink: the action passes to the library window, which shows again, and the last window closing quits. Which happened first depended on timing. The library also clears an action's activity a moment before the action's job completes, so a library action admitted in that gap could be taken for the reader window's.
+
+People also drop chapters from a NAS or another computer's shared folder, which YACReader, CDisplayEx, Mihon and Komikku open like any other file. Reading what a path on such a share is can block for a long time when the share stops answering, and an interrupt doesn't free the thread that waits.
+
+## Decision
+
+- **The last reader window closing while its action runs shows the library.** When the library is hidden and the last reader window closes while an action that window started still runs, Renkan doesn't quit. The library window shows with that action and its question. With nothing of that window's running, closing it quits through the shutdown path of [ADR 0040](./0040-one-desktop-process-owns-the-library.md). One step decides between the two when the library stops listing the reader, so which window event comes first doesn't change the outcome. Back and Escape still show the library, and a reader closing beside another open reader hands its action over as ADR 0046 says.
+- **Once quitting begins, no window comes back.** Quitting from the menu, from the system or because the last window closed stops every window from showing or coming forward again, including a minimized library window when the focused reader closes, and drops a raise asked for earlier but not yet carried out. Closing the library cancels the running action as [ADR 0048](./0048-closing-while-the-library-opens.md) describes.
+- **An action belongs to its reader window only while it is the library's running action.** A window's question and file dialogs stay with it only while the job it started is the one the library runs now. An action the library admits while the window's own action is still ending belongs to the library window, and the old window closing then doesn't show the library for it.
+- **Drops from shares are accepted.** A file or folder the system presents as a path is accepted as a picked one is, on a mounted volume or a network share, a Windows UNC path (`\\server\share\…`) included. Web addresses and text stay refused without being read.
+- **Checking a dropped path runs off the window thread, within 15 seconds.** Reading what the path is, and describing it when its action picks it, each wait at most 15 seconds. A share that doesn't answer in time is refused with “… can't be reached. Check that its drive or network share is connected.” A lookup that fails says why: the file can't be found, Renkan isn't allowed to read it, or the system's own reason. A failure while the action picks the path ends that action as a closed dialog would, and the drop shows the same refusal, never the library's general failure.
+- **Lookups of dropped paths share two threads.** They run on `Dispatchers.IO.limitedParallelism(2)`, and a lookup still queued when its drop gave up never starts, so a dead share holds at most two IO threads, however often it is dropped. A lookup that times out is left blocked until the system gives up. The other remedy, keeping drops refused until the earlier blocked lookup returns, would hold the drop gate past the refusal shown and still needs a thread per lookup. The fixed budget is simpler and bounds shared IO by itself.
+
+## Consequences
+
+The window rules live in `shared/src/jvmMain/kotlin/app/renkan/ui/ReaderWindows.kt` and `DesktopWindowFrames.kt`, and `LibraryController.runningAction` reports the library's running action to them. The drop rules live in `shared/src/jvmMain/kotlin/app/renkan/library/access/ChapterDrops.kt`. While two lookups are blocked on a dead share, every later drop waits behind them and is refused as unreachable after 15 seconds, even for a reachable path, until the system gives up on the blocked ones. A share that stops answering after its path was described can still hold the add while its pages are read, until the system gives up, and the desktop picker's own dialog describes its choice with no time limit. Real SMB and UNC shares and real native windows aren't tested: the tests stand in for shares with lookups that block or fail, and for windows with Compose UI tests.
