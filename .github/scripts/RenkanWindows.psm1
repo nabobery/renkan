@@ -22,15 +22,16 @@ public static class WindowPixels {
         return Math.Abs(c.R - r) <= 12 && Math.Abs(c.G - g) <= 12 && Math.Abs(c.B - b) <= 12;
     }
 
-    // Saves the window as a PNG at path and returns its brand background, vermilion bookmark and total pixel counts.
+    // Returns the window's brand background, vermilion bookmark and total pixel counts, then whether it could also be
+    // saved as a PNG at path, as 1 or 0.
     public static int[] Capture(IntPtr window, string path) {
         Rect rect;
-        GetWindowRect(window, out rect);
+        if (!GetWindowRect(window, out rect)) throw new InvalidOperationException("GetWindowRect failed");
         int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0) throw new InvalidOperationException("The window is " + width + " by " + height);
         using (var bitmap = new Bitmap(width, height))
         using (var graphics = Graphics.FromImage(bitmap)) {
             graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, bitmap.Size);
-            bitmap.Save(path, ImageFormat.Png);
             int background = 0, vermilion = 0;
             for (int y = 0; y < height; y++) {
                 for (int x = 0; x < width; x++) {
@@ -39,7 +40,13 @@ public static class WindowPixels {
                     else if (Near(c, 0xFF, 0x50, 0x33)) vermilion++;
                 }
             }
-            return new[] { background, vermilion, width * height };
+            int saved = 1;
+            try {
+                bitmap.Save(path, ImageFormat.Png);
+            } catch (Exception) {
+                saved = 0;
+            }
+            return new[] { background, vermilion, width * height, saved };
         }
     }
 }
@@ -166,6 +173,12 @@ function Assert-OnlyInstalled($Package) {
         throw "The installed product has version $($installed.Products[0].Version), not $($Package.Version)"
     }
     if ($installed.Entries.Count -ne 1) { throw "Installed apps lists $($installed.Entries.Count) entries named Renkan, not 1" }
+    if ($installed.Entries[0].Key -ne $Package.ProductCode) {
+        throw "The Installed apps entry is $($installed.Entries[0].Key), not $($Package.Name)'s product code $($Package.ProductCode)"
+    }
+    if ($installed.Entries[0].Version -ne $Package.Version) {
+        throw "The Installed apps entry has version $($installed.Entries[0].Version), not $($Package.Version)"
+    }
 }
 
 function Assert-NothingInstalled {
@@ -209,17 +222,43 @@ function Test-LibraryHeld {
         [System.IO.File]::Open($library, 'Open', 'Read', 'Read').Dispose()
         $false
     } catch {
-        # PowerShell wraps what a .NET method throws.
-        $failure = $_.Exception
-        while ($failure.InnerException) { $failure = $failure.InnerException }
+        $failure = Get-InnermostException $_
         $sharingViolation = 32
         if (-not ($failure -is [System.IO.IOException]) -or ($failure.HResult -band 0xFFFF) -ne $sharingViolation) { throw }
         $true
     }
 }
 
-# Launches the installed Renkan, checks that its window shows and, with -ExpectLibraryOpen, that it holds the library
-# open, then closes the window as a person would and checks that it quits with 0 and frees library.lock.
+# The exception a .NET method threw, which PowerShell wraps.
+function Get-InnermostException($Record) {
+    $failure = $Record.Exception
+    while ($failure.InnerException) { $failure = $failure.InnerException }
+    $failure
+}
+
+# True when another process holds the lock on offline\owner.lock. Renkan takes it when its window shows and it opens
+# its downloads, which it does only after the library opened and passed its checks and any upgrade.
+function Test-OfflineStoreHeld {
+    $lock = Join-Path (Get-RenkanDataDirectory) 'offline\owner.lock'
+    if (-not (Test-Path $lock)) { return $false }
+    $stream = [System.IO.File]::Open($lock, 'Open', 'ReadWrite', 'ReadWrite')
+    try {
+        $stream.Lock(0, 1)
+        $stream.Unlock(0, 1)
+        $false
+    } catch {
+        $failure = Get-InnermostException $_
+        $lockViolation = 33
+        if (-not ($failure -is [System.IO.IOException]) -or ($failure.HResult -band 0xFFFF) -ne $lockViolation) { throw }
+        $true
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# Launches the installed Renkan and checks that its window shows. With -ExpectLibraryOpen it also checks that the app
+# accepted the library: it holds the downloads' lock, taken only after the library opened, and library.db is open.
+# Then it closes the window as a person would and checks that it quits with 0 and frees library.lock.
 function Invoke-RenkanLaunch {
     param(
         [Parameter(Mandatory)] [string] $Label,
@@ -248,26 +287,40 @@ function Invoke-RenkanLaunch {
         if (-not $window.Responding) { throw 'The Renkan window stopped responding' }
         Write-Host 'The Renkan window is open and responding'
 
+        # A capture can fail while the desktop is busy, so try again for a while.
         $counts = $null
-        try {
-            $counts = [WindowPixels]::Capture($window.MainWindowHandle, (Join-Path $work "$Label.png"))
-        } catch {
-            Write-Host "::warning::Could not capture the window to check its content: $($_.Exception.Message)"
-        }
+        $captureFailure = $null
+        $deadline = (Get-Date).AddSeconds(30)
+        do {
+            $window = Get-RenkanWindow
+            if (-not $window) { throw 'The Renkan window closed before it could be captured' }
+            try {
+                $counts = [WindowPixels]::Capture($window.MainWindowHandle, (Join-Path $work "$Label.png"))
+            } catch {
+                $captureFailure = (Get-InnermostException $_).Message
+                Start-Sleep -Seconds 2
+            }
+        } until ($counts -or (Get-Date) -gt $deadline)
         if ($counts) {
             Write-Host "Brand background pixels: $($counts[0]) of $($counts[2]); vermilion pixels: $($counts[1])"
+            if (-not $counts[3]) { Write-Host "::warning::Could not save the capture of the window ($Label)" }
             if ($CheckWindowContent) {
                 if ($counts[0] -lt $counts[2] / 3) { throw 'The window does not show the Renkan background' }
                 if ($counts[1] -lt 50) { throw 'The window does not show the Renkan logo' }
             }
+        } elseif ($CheckWindowContent) {
+            throw "Could not capture the window to check its content: $captureFailure"
+        } else {
+            Write-Host "::warning::Could not capture the window ($Label): $captureFailure"
         }
 
         if ($ExpectLibraryOpen) {
-            # The library opens in the background as the app starts, so allow it a little longer.
-            $deadline = (Get-Date).AddSeconds(30)
-            while (-not ($held = Test-LibraryHeld) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
-            if (-not $held) { throw 'Renkan is running but does not hold library.db open, so it could not open the library' }
-            Write-Host 'Renkan holds library.db open'
+            # The app opens its downloads once its window shows and the library opened, so allow it a little longer.
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not ($accepted = Test-OfflineStoreHeld) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            if (-not $accepted) { throw 'Renkan did not open its downloads within 60 seconds of its window showing, so it did not accept the library' }
+            if (-not (Test-LibraryHeld)) { throw 'Renkan holds the downloads lock but not library.db' }
+            Write-Host 'Renkan accepted the library: it holds the downloads lock and library.db'
         }
 
         # Closing the window quits as a person would: the library closes, the lock is released and the process exits with 0.
@@ -293,6 +346,7 @@ function Invoke-RenkanLaunch {
             $stream.Dispose()
         }
         if (Test-LibraryHeld) { throw 'library.db is still open after Renkan quit' }
+        if (Test-OfflineStoreHeld) { throw 'The downloads lock is still held after Renkan quit' }
         Write-Host 'Renkan quit with exit code 0 and library.lock is free'
     } finally {
         Get-Process Renkan -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -313,13 +367,14 @@ function Invoke-RenkanLaunch {
 # Snapshots the library to $Name.json in the work folder with the checker, failing if it fails.
 function Save-LibrarySnapshot([string] $Database, [string] $Name) {
     $out = Join-Path (Get-RenkanWork) "$Name.json"
-    & python .github/scripts/check_library_upgrade.py snapshot $Database $out
+    # Only the path is returned: the checker's report goes to the log.
+    & python .github/scripts/check_library_upgrade.py snapshot $Database $out | Write-Host
     if ($LASTEXITCODE) { throw "Could not read the library at $Database" }
     $out
 }
 
 function Invoke-LibraryCheck {
-    & python .github/scripts/check_library_upgrade.py @args
+    & python .github/scripts/check_library_upgrade.py @args | Write-Host
     if ($LASTEXITCODE) { throw "The library check $($args[0]) failed" }
 }
 
