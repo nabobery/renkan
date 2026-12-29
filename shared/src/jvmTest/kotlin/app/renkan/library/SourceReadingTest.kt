@@ -295,7 +295,7 @@ class SourceReadingTest {
     }
 
     @Test
-    fun aSourceThatTimesOutOrFailsOffersARetryThatOpensAtTheSavedPlace() = sourceTest {
+    fun aSourceThatMayAnswerLaterOffersARetryThatOpensAtTheSavedPlace() = sourceTest {
         val first = app()
         val (one) = first.addedChapters(first.addSource(secrets))
         val reader = first.open(one.id)
@@ -305,7 +305,7 @@ class SourceReadingTest {
         first.close()
 
         val answer = server.pages
-        for (problem in listOf(SourceProblem.TimedOut, SourceProblem.ServerFailed)) {
+        for (problem in listOf(SourceProblem.TimedOut, SourceProblem.ServerFailed, SourceProblem.Unavailable, SourceProblem.NotPermitted)) {
             server.pages = { throw SourceFailure(problem) }
             val app = app()
             app.state { it.editions.isNotEmpty() }
@@ -322,6 +322,32 @@ class SourceReadingTest {
             assertEquals(saved, app.progress(one.id))
             app.close()
         }
+    }
+
+    @Test
+    fun aDeviceThatDeniedStartingTheSourceOffersNoRetryInTheReader() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        server.pages = { throw SourceFailure(SourceProblem.PermissionDenied) }
+        val reader = app.open(one.id)
+        val failed = withTimeout(20_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
+        assertEquals(SourceProblem.PermissionDenied.explanation(), failed.message)
+        assertEquals(emptySet(), failed.actions)
+        assertNull(app.progress(one.id).position)
+    }
+
+    @Test
+    fun anExpiredImageAddressOffersARetry() = sourceTest {
+        refused = setOf(0)
+        refusal = SourceProblem.NotPermitted
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        val problem = reader.failed().problem!!
+        assertEquals(setOf(ReaderAction.Retry), problem.actions)
+        refused = emptySet()
+        reader.retry()
+        assertShows(1, reader.drawn())
     }
 
     @Test

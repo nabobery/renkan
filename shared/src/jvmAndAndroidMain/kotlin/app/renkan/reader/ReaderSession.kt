@@ -24,9 +24,11 @@ import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.ReadingStateResetException
 import app.renkan.source.SourceFailure
-import app.renkan.source.canRetry
+import app.renkan.source.SourceProblem
+import app.renkan.source.SourceStatus
 import app.renkan.source.explanation
 import app.renkan.source.sourceProblem
+import app.renkan.source.status
 import java.io.IOException
 import kotlin.math.floor
 import kotlinx.coroutines.CancellationException
@@ -1739,10 +1741,15 @@ class ReaderSession internal constructor(
         else -> PageProblem("This chapter can't be opened.", RETRY)
     }
 
-    /** Offers [ReaderAction.Retry] only when another attempt can help, as the source screens do. */
+    /**
+     * Offers [ReaderAction.Retry] unless the source can't do this on this device at all. An unavailable source or a
+     * refused image may pass while the reader stays open, as a file that couldn't be read for a moment or an image
+     * address that expired, so those keep it, unlike on the source screens.
+     */
     private fun describeSource(failure: SourceFailure): PageProblem {
         val problem = failure.sourceProblem()
-        return PageProblem(problem.explanation(), if (problem.canRetry) RETRY else emptySet())
+        val lasting = problem.status == SourceStatus.Unsupported || problem == SourceProblem.PermissionDenied
+        return PageProblem(problem.explanation(), if (lasting) emptySet() else RETRY)
     }
 
     private fun describePage(failure: Exception): PageProblem = when (failure) {

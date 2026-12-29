@@ -244,7 +244,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (failed != null) {
-                    Message(failed.message)
+                    Message(failed.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     Actions(failed.actions, retry, library)
                 }
                 shown?.problem?.let { Problem(it, retry, library) }
