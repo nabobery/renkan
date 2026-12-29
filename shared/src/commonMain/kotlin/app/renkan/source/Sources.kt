@@ -196,8 +196,12 @@ data class ConfiguredSource(
     val website: WebsiteAccess? = null,
 )
 
-/** What a website source may use. [asked] are sites it asked for that the person did not allow, since the app started. */
-data class WebsiteAccess(val sites: List<SiteOrigin>, val asked: List<SiteOrigin> = emptyList(), val signedIn: Boolean = false)
+/**
+ * What a website source may use. [asked] are sites it asked for that the person did not allow, since the app started.
+ * [signInUnknown] says the key store could not say whether a sign-in is kept, so one may be, and signing out, which
+ * needs no key, is offered.
+ */
+data class WebsiteAccess(val sites: List<SiteOrigin>, val asked: List<SiteOrigin> = emptyList(), val signedIn: Boolean = false, val signInUnknown: Boolean = false)
 
 /** Whether a configured source can be asked. */
 sealed interface SourceStanding {
@@ -206,6 +210,9 @@ sealed interface SourceStanding {
 
     /** This device has no key for it. */
     data object KeyMissing : SourceStanding
+
+    /** This device's key store could not answer because of [problem], so how the person signs in to it can't be read now. It is kept. */
+    data class KeyStoreUnavailable(val problem: KeyStoreProblem) : SourceStanding
 
     /** The extension it was set up with is not installed, or its repository is off. */
     data object ExtensionMissing : SourceStanding

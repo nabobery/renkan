@@ -233,6 +233,11 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection, p
             editionId.value,
         ) { CategoryId(it.getText(0)) }
 
+    override fun readingLayout(editionId: EditionId): ReadingLayout? =
+        list("SELECT mode, direction FROM edition_reading_layout WHERE edition_id = ?", editionId.value) {
+            ReadingLayout(ReadingMode.fromCode(it.getText(0)), ReadingDirection.fromCode(it.getText(1)))
+        }.singleOrNull()
+
     override fun isBookmarked(chapterId: ChapterId): Boolean =
         list("SELECT 1 FROM chapter_bookmark WHERE chapter_id = ?", chapterId.value) { true }.isNotEmpty()
 
@@ -531,6 +536,21 @@ internal class SqlLibraryWriter(connection: SQLiteConnection, packageFormat: Pac
     override fun setFavorite(editionId: EditionId, favorite: Boolean) = poisonOnFailure {
         requireEdition(editionId)
         execute("UPDATE edition SET favorite = ? WHERE id = ?", if (favorite) 1 else 0, editionId.value)
+    }
+
+    override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout) = poisonOnFailure {
+        if (list("SELECT 1 FROM edition WHERE id = ?", editionId.value) { true }.isEmpty()) stale("The library has no edition $editionId.")
+        execute(
+            """
+            INSERT INTO edition_reading_layout (edition_id, mode, direction) VALUES (?, ?, ?)
+            ON CONFLICT (edition_id) DO UPDATE SET mode = excluded.mode, direction = excluded.direction
+            """,
+            editionId.value, layout.mode.code, layout.direction.code,
+        )
+    }
+
+    override fun clearReadingLayout(editionId: EditionId) = poisonOnFailure {
+        execute("DELETE FROM edition_reading_layout WHERE edition_id = ?", editionId.value)
     }
 
     override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) = poisonOnFailure {

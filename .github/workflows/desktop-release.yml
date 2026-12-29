@@ -1,0 +1,297 @@
+name: Desktop release
+
+# A pushed v* tag builds the macOS DMGs and the Windows MSI, writes SHA256SUMS
+# and drafts a GitHub Release for a person to review and publish. A manual run
+# builds the same files as workflow artifacts and drafts nothing. No job here
+# signs with a developer identity or receives signing material: the DMG holds
+# the ad-hoc signature that Compose's packaging applies, and the MSI is unsigned.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Package version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      name: ${{ steps.version.outputs.name }}
+    steps:
+      - name: Derive the version from the tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            version=${REF_NAME#v}
+            # Compose packages a DMG only with a major version above 0, and an MSI only up to 255.255.65535.
+            # The digit limits keep each part small enough for the arithmetic comparison.
+            if ! [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$ ]] \
+              || (( BASH_REMATCH[1] < 1 || BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 65535 )); then
+              echo "::error::Tag $REF_NAME must be vMAJOR.MINOR.PATCH with MAJOR 1-255, MINOR 0-255 and PATCH 0-65535"
+              exit 1
+            fi
+            name=$version
+          else
+            version=
+            name=dev-${SHA::7}
+          fi
+          echo "Package version: ${version:-the build default}; file names use $name"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: macOS DMG (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          validate-wrappers: true
+
+      - name: Package the DMG
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          args=()
+          if [ -n "$VERSION" ]; then args+=("-Prenkan.packageVersion=$VERSION"); fi
+          ./gradlew --console=plain "${args[@]}" :desktopApp:packageDmg
+
+      - name: Check the signature and Gatekeeper's verdict
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          check_app() {
+            local app=$1 details
+            details=$(codesign --display --verbose=2 "$app" 2>&1)
+            echo "$details"
+            if ! grep -qx 'Signature=adhoc' <<<"$details"; then
+              echo "::error::$app is not ad-hoc signed"
+              exit 1
+            fi
+            codesign --verify --deep --strict --verbose=2 "$app"
+            if spctl --assess --type execute --verbose=2 "$app"; then
+              echo "::warning::Gatekeeper accepted $app, which is not notarized"
+            else
+              echo "Gatekeeper rejected $app, as expected for an app that is not notarized"
+            fi
+          }
+
+          app=desktopApp/build/compose/binaries/main/app/Renkan.app
+          built=$(lipo -archs "$app/Contents/MacOS/Renkan")
+          if [ "$built" != "$ARCH" ]; then
+            echo "::error::The launcher is built for $built, not $ARCH"
+            exit 1
+          fi
+          spctl --status || true
+          check_app "$app"
+
+          dmgs=(desktopApp/build/compose/binaries/main/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ] || [ ! -f "${dmgs[0]}" ]; then
+            echo "::error::Expected one DMG, found: ${dmgs[*]}"
+            exit 1
+          fi
+          mountpoint=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mountpoint" "${dmgs[0]}"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          check_app "$mountpoint/Renkan.app"
+
+      - name: Name the DMG
+        env:
+          NAME: ${{ needs.version.outputs.name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist
+          mv desktopApp/build/compose/binaries/main/dmg/*.dmg "dist/Renkan-$NAME-macos-$ARCH.dmg"
+          ls -l dist
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  windows:
+    name: Windows MSI
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          validate-wrappers: true
+
+      - name: Package the MSI
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $gradleArgs = @('--console=plain')
+          if ($env:VERSION) { $gradleArgs += "-Prenkan.packageVersion=$env:VERSION" }
+          ./gradlew.bat @gradleArgs :desktopApp:packageMsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Name the MSI
+        env:
+          NAME: ${{ needs.version.outputs.name }}
+        run: |
+          $msis = @(Get-ChildItem desktopApp/build/compose/binaries/main/msi -Filter *.msi)
+          if ($msis.Count -ne 1) { throw "Expected one MSI, found $($msis.Count)" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Move-Item $msis[0].FullName "dist/Renkan-$env:NAME-windows-x64.msi"
+          Get-ChildItem dist
+
+      - name: Upload the MSI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-windows-x64
+          path: dist/*.msi
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  checksums:
+    name: Checksums
+    needs: [macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download the installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write and check SHA256SUMS
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          installers=(Renkan-*.dmg Renkan-*.msi)
+          if [ "${#installers[@]}" -ne 3 ]; then
+            echo "::error::Expected two DMGs and one MSI, found: ${installers[*]}"
+            exit 1
+          fi
+          sha256sum -- "${installers[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-release
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  release:
+    name: Draft the release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, checksums]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-release
+          path: dist
+
+      - name: Check SHA256SUMS
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+
+      - name: Create or update the draft release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          Check a download against `SHA256SUMS` before opening it. On macOS, run `shasum -a 256 -c SHA256SUMS --ignore-missing` in the download folder. On Windows, compare `(Get-FileHash <file> -Algorithm SHA256).Hash` with the file's line in `SHA256SUMS`.
+
+          Confirm that the line for the installer you downloaded printed `OK`, because `--ignore-missing` skips the files you did not download.
+
+          The macOS app is ad-hoc signed and not notarized. After macOS blocks the first launch, open it with System Settings → Privacy & Security → Open Anyway. The Windows installer is not signed, so SmartScreen warns before it runs.
+          EOF
+          title="Renkan $VERSION"
+          files=(Renkan-*.dmg Renkan-*.msi SHA256SUMS)
+          # shellcheck disable=SC2016 # $ENV.TAG is read by jq, not the shell.
+          if ! draft=$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name == $ENV.TAG) | .draft'); then
+            echo "::error::The releases could not be listed. Nothing was changed."
+            exit 1
+          fi
+          if [ -z "$draft" ]; then
+            gh release create "$TAG" --repo "$REPO" --draft --verify-tag \
+              --title "$title" --notes-file "$RUNNER_TEMP/notes.md" "${files[@]}"
+          elif [ "$(wc -l <<<"$draft")" -gt 1 ]; then
+            echo "::error::More than one release uses $TAG. Nothing was changed."
+            exit 1
+          elif [ "$draft" = true ]; then
+            echo "Updating the existing draft release for $TAG"
+            gh release edit "$TAG" --repo "$REPO" --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release upload "$TAG" --repo "$REPO" --clobber "${files[@]}"
+          else
+            echo "::error::The release for $TAG is already published. Nothing was changed."
+            exit 1
+          fi

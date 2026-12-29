@@ -168,6 +168,8 @@ Navigation sits at the bottom in windows narrower than 600 dp and along the side
 
 Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.
 
+On the desktop you can also drop one CBZ or ZIP file or one folder from Finder or Explorer onto the window. It is added exactly as if you had chosen it with **Add CBZ file** or **Add folder**. A link is followed to the file or folder it leads to, as the picker follows it. Renkan refuses a drop of more than one item, a web address or anything else that isn't a file or folder on this computer, a file of another kind, and a drop while another action runs. A chapter open in its own window doesn't stop a drop on the library window. The bar at the bottom says why until you dismiss it. [ADR 0047](adr/0047-desktop-file-drops.md) records how drops relate to the pickers.
+
 - In a folder of chapters, each CBZ, ZIP or image subfolder becomes a chapter. Renkan skips loose images such as a cover.
 - A folder containing only images becomes one chapter.
 - Pages are PNG, JPEG and still WebP images. An animated WebP, or one whose structure is damaged, keeps its place in the chapter and shows a message.
@@ -204,7 +206,7 @@ On the desktop, **Backups** under **More** sets up a daily copy of your library 
 
 - Choose a folder, how many copies to keep, from 2 to 30, and whether to include notes and saved searches. Both start unchecked. **Encrypt copies** also starts unchecked. Unencrypted copies need you to confirm a warning that anyone with a copy can read your library.
 - When you choose encryption, Renkan makes a recovery secret, keeps it in the system's secret store and shows it once. Save it somewhere safe: you need it to recover on another device or after reinstalling, and Renkan can't show it again. Windows keeps it with DPAPI for your user account, macOS in the login keychain and Linux in the Secret Service through `secret-tool`. Without a store, the screen says so and offers only unencrypted copies. If the secret can't be read when a copy is due, the copy fails and no unencrypted copy is written. Turning the schedule off removes the secret from the store. [ADR 0028](adr/0028-desktop-recovery-secrets.md) has the details.
-- While Renkan is open, it makes a copy once a day and reads it back before counting it. After missed days, starting Renkan or bringing its window to the front makes one copy. A copy that fails is tried again an hour later, or when Renkan starts again.
+- While Renkan is open, it makes a copy once a day and reads it back before counting it. After missed days, starting Renkan or bringing any of its windows to the front makes one copy. A copy that fails is tried again an hour later, or when Renkan starts again.
 - The screen shows the folder, when the next copy is due, the last copy that was saved and how the latest one ended. A failed copy leaves earlier copies alone. The reasons never name files or folders.
 - Renkan deletes only older copies of this schedule beyond the number kept, and only after checking that they are its own and unchanged.
 - **Back up now** makes a copy to the schedule's folder at once and reads it back, also while the schedule is paused or waiting after a failed copy. A scheduled copy that falls due meanwhile waits for it, and pressing again while it runs starts no second copy. The schedule never deletes copies made this way, and they don't change when the next scheduled copy is due.
@@ -219,7 +221,9 @@ On the desktop, **Backups** under **More** sets up a daily copy of your library 
 
 ### Reading
 
-Open an edition in the library and choose a chapter to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. The back arrow, Escape or the Android Back gesture returns to the edition or history you opened the chapter from.
+Open an edition in the library and choose a chapter to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. On Android, where Renkan has a single window, the back arrow, Escape or the Android Back gesture returns to the edition or history you opened the chapter from.
+
+On a computer, each chapter opens in its own window, titled with the title and the chapter, and the library window stays as it was. Choosing a chapter that is already open brings its window forward. Each window has its own keyboard focus, and its pages move only its own chapter: keys go to the window in front, and the mouse wheel, drags and taps to the window they happen in. The back arrow or Escape closes the chapter's window and shows the library. Closing the window, or **Close reader** in its **Window** menu, closes the chapter too, keeping the last place it settled on. Closing the library window while a chapter is open hides it, and **Show library** in a chapter window's **Window** menu brings it back. A question about a rescan or relink you started from a chapter window shows in that window, and its file dialogs open over it. If you close that window first, the library window shows again with them. Closing the last open window quits Renkan.
 
 - Renkan saves where you stopped once scrolling comes to rest, along with the furthest point you reached. Opening, resizing or restoring a chapter never changes the saved place.
 - A chapter opens where you stopped, without showing the first page first.
@@ -435,7 +439,7 @@ To try a source without a public server, use the `fixture` build described above
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |
 
-Only one desktop window can open a library at a time. If Renkan says it is already open, use your app switcher to find the window. If it cannot open the library folder, check that you can read and write the folder above for your platform, then open Renkan again. Leave `library.lock` in place even after a crash. Quit older versions before upgrading.
+Only one Renkan process can open a library at a time. It keeps the library until it quits, however many of its windows are open. If Renkan says the library is already open, use your app switcher to find the Renkan that has it. If it cannot open the library folder, check that you can read and write the folder above for your platform, then open Renkan again. Leave `library.lock` in place even after a crash. Quit older versions before upgrading.
 
 On desktop, pages kept in files while reading go to `pages` next to `library.db`, the copy of a backup you check goes to `backups` while it is read, and a Mihon, Komikku or Aidoku export is written and checked in `export-staging` before it is copied to the folder you chose. Desktop pages are decoded with the Java runtime's image readers, so the packaged runtime must include the `java.desktop` module, which the default Compose packaging already does.
 
@@ -483,4 +487,58 @@ Each pull request and each push to `main` run these workflows:
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
 
-The Apple and Windows workflows can also be started manually from the Actions tab.
+The Apple and Windows workflows can also be started manually from the Actions tab. A pushed `v*` tag runs the Desktop release workflow, described under [Releases](#releases).
+
+## Releases
+
+The Desktop release workflow builds the desktop installers and drafts a GitHub Release. See [ADR 0045](adr/0045-desktop-distribution-through-github-releases.md) for why releases ship this way.
+
+| File | Built on | Signing |
+| --- | --- | --- |
+| `Renkan-<version>-macos-arm64.dmg` | macOS on Apple silicon | Ad-hoc, not notarized |
+| `Renkan-<version>-macos-x86_64.dmg` | macOS on Intel | Ad-hoc, not notarized |
+| `Renkan-<version>-windows-x64.msi` | Windows | None |
+| `SHA256SUMS` | Linux, from the three files above | None |
+
+### Cutting a release
+
+1. Pick a commit on `main` whose checks passed.
+2. Tag it `vMAJOR.MINOR.PATCH` and push the tag, for example `git tag v1.2.0 <commit>` and `git push origin v1.2.0`. The workflow passes the version without the `v` to Compose's `packageVersion`. MAJOR must be 1 to 255, MINOR 0 to 255 and PATCH 0 to 65535, because DMG and MSI packaging accept no other versions. The workflow stops before building for any other tag.
+3. When the workflow finishes, open the draft release, check that it has the three installers and `SHA256SUMS`, write the release notes and publish it. Publish only once no run or rerun for the tag is still going, because a rerun that already found the draft replaces its title, notes and files.
+
+Starting the workflow manually from the Actions tab builds the same files and attaches them to the run as artifacts. It creates no release. From a branch, the files are named `dev-<commit>` and keep the build's default version, 1.0.0.
+
+To package a version locally, pass the same property: `./gradlew -Prenkan.packageVersion=1.2.0 :desktopApp:packageDmg`.
+
+### Checking a download
+
+Download `SHA256SUMS` with the installer into the same folder.
+
+On macOS, run this in that folder. It checks every listed file it finds and prints `OK` for each:
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing
+```
+
+Confirm that the line for the installer you downloaded printed `OK`, because `--ignore-missing` skips the files you did not download.
+
+On Windows, print the installer's hash in PowerShell and compare it with the installer's line in `SHA256SUMS`:
+
+```powershell
+(Get-FileHash .\Renkan-1.2.0-windows-x64.msi -Algorithm SHA256).Hash
+Get-Content .\SHA256SUMS
+```
+
+`Get-FileHash` prints the hash in capitals and `SHA256SUMS` lists it in lower case. The two values must match apart from case.
+
+### Opening the app
+
+The macOS app is ad-hoc signed and not notarized, so macOS refuses to open it the first time. Drag Renkan from the DMG to Applications and open it once. When macOS says it cannot check the app, open System Settings → Privacy & Security, scroll to Security and choose Open Anyway for Renkan, then confirm. Later launches open normally.
+
+The Windows installer is not signed. SmartScreen shows "Windows protected your PC" with an unknown publisher. Choose More info, then Run anyway.
+
+### Not done yet
+
+- A Developer ID certificate for the macOS app.
+- Notarization by Apple, which needs a Developer ID signature.
+- Authenticode signing of the Windows installer.

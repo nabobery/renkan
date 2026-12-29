@@ -277,7 +277,7 @@ class DeviceSettingsStorageTest {
     }
 
     @Test
-    fun backupsCopiesAndExportsLeaveSettingsAndRulesOut() = libraryTest { path ->
+    fun backupsCopiesAndExportsLeaveSettingsRulesAndReadingLayoutsOut() = libraryTest { path ->
         val profile = SourceLinkFixture.addSources(path).first()
         val ticket = SourceLinkFixture.ticket(path, profile)
         val limits = SnapshotLimits(rows = 500, textBytes = 50_000)
@@ -302,6 +302,8 @@ class DeviceSettingsStorageTest {
                 it.settings.setOnlyUnmetered(local, true)
                 it.settings.setNewChapters(exported, NewChapterRule.Queue)
                 it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Daily
+                it.setReadingLayout(exported, ReadingLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft))
+                it.setReadingLayout(local, ReadingLayout(ReadingMode.SinglePage, ReadingDirection.TopToBottom))
             }
 
             assertEquals(rows, db.backupSnapshot(limits, BackupSelection(notes = true, searches = true)))

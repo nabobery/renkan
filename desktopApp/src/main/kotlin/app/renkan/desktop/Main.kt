@@ -1,17 +1,14 @@
 package app.renkan.desktop
 
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.renkan.backup.DesktopBackupExports
@@ -21,6 +18,8 @@ import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.ChapterDrops
+import app.renkan.library.access.DropPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.downloads.DesktopNetworkPolicy
@@ -34,14 +33,13 @@ import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.ui.ChapterDropTarget
+import app.renkan.ui.DesktopWindows
+import app.renkan.ui.LibraryWindows
 import app.renkan.ui.RenkanApp
-import app.renkan.ui.RenkanLogo
 import java.awt.Desktop
-import java.awt.Dimension
 import java.awt.EventQueue
 import java.awt.GraphicsEnvironment
-import java.awt.event.WindowAdapter
-import java.awt.event.WindowEvent
 import java.nio.file.Path
 import javax.swing.JOptionPane
 import kotlin.system.exitProcess
@@ -69,6 +67,7 @@ private fun showStartupMessage(message: String) {
 
 private fun openLibrary(data: Path) {
     val picker = DesktopChapterPicker()
+    val chapterPicker = DropPicker(picker)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     lateinit var backups: DesktopRestores
     lateinit var library: LibraryController
@@ -86,7 +85,7 @@ private fun openLibrary(data: Path) {
         databasePath = data.resolve("library.db").toString(),
         packageFormat = PackageFormat.Jar,
         documents = PathDocuments(),
-        picker = picker,
+        picker = chapterPicker,
         grants = NoGrants,
         scope = scope,
         reading = PageReading(
@@ -97,8 +96,10 @@ private fun openLibrary(data: Path) {
         beforeReading = { backups.current()::end },
         downloads = downloads.readerRequests,
         offlineStore = store,
+        multipleReaders = true,
     )
     libraryReady.complete(library)
+    val drops = ChapterDrops(library, chapterPicker, scope)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
@@ -107,6 +108,10 @@ private fun openLibrary(data: Path) {
     )
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
+    // Any window coming to the front makes one catch-up copy, however many days were missed while the computer slept.
+    val windows = DesktopWindows(library, onForeground = schedule::foreground)
+    picker.chapterOwner = windows::chapterDialogOwner
+    picker.libraryOwner = windows::libraryDialogOwner
     application(exitProcessOnExit = false) {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
@@ -137,32 +142,23 @@ private fun openLibrary(data: Path) {
             onDispose { desktop?.setQuitHandler(null) }
         }
         val windowState = rememberWindowState(size = DpSize(960.dp, 720.dp))
-        Window(
-            onCloseRequest = quit,
-            state = windowState,
-            title = "Renkan",
-            icon = rememberVectorPainter(RenkanLogo),
-        ) {
-            LaunchedEffect(windowState.isMinimized) {
-                shown.value = !windowState.isMinimized
-                if (shown.value) downloads.shown()
+        val onShown: (Boolean) -> Unit = { visible ->
+            shown.value = visible
+            if (visible) downloads.shown()
+        }
+        LibraryWindows(library, windows, windowState, onQuit = quit, onShown = onShown) {
+            // A drop leaves the window behind the app it came from, so the library takes focus back for the keyboard.
+            ChapterDropTarget(drops, onDropped = { window.toFront(); window.requestFocus() }) {
+                RenkanApp(
+                    library,
+                    settings = settings,
+                    backups = backupWindow,
+                    schedule = schedule,
+                    exports = exports,
+                    downloads = downloads.controller.collectAsState().value,
+                    libraryQuestions = false,
+                )
             }
-            LaunchedEffect(window) {
-                window.minimumSize = Dimension(360, 480)
-                picker.owner = window
-                // Coming to the front makes one catch-up copy, however many days were missed while the computer slept.
-                window.addWindowFocusListener(object : WindowAdapter() {
-                    override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
-                })
-            }
-            RenkanApp(
-                library,
-                settings = settings,
-                backups = backupWindow,
-                schedule = schedule,
-                exports = exports,
-                downloads = downloads.controller.collectAsState().value,
-            )
         }
     }
 }

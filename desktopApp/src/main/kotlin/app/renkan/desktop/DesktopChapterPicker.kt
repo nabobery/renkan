@@ -22,22 +22,26 @@ import kotlinx.coroutines.withContext
  */
 class DesktopChapterPicker : ChapterPicker {
 
-    /** The window the dialogs belong to. */
+    /** The window a dialog for a chapter belongs to, asked on the window thread as it opens. */
     @Volatile
-    var owner: Frame? = null
+    var chapterOwner: () -> Frame? = { null }
+
+    /** The window every other dialog belongs to, such as one for a backup. */
+    @Volatile
+    var libraryOwner: () -> Frame? = { null }
 
     /** Every name can be chosen, because the content decides whether a file is a backup. */
     val backups = desktopBackupPicker(::BackupDialog)
 
     /** The folder scheduled copies go to or are recovered from. */
-    val backupFolders = BackupFolderPicker { choose { chooseFolder("Choose a backup folder") } }
+    val backupFolders = BackupFolderPicker { choose { chooseFolder(libraryOwner(), "Choose a backup folder") } }
 
     /** Where an exported backup is saved. The system dialog asks before it replaces a file. */
     val exportFiles = ExportDestinationPicker { suggested -> choose { chooseDestination(suggested) } }
 
     override suspend fun pickArchive(): LocalDocument? = describe(choose(::chooseArchive))
 
-    override suspend fun pickFolder(): LocalDocument? = describe(choose { chooseFolder("Choose a folder") })
+    override suspend fun pickFolder(): LocalDocument? = describe(choose { chooseFolder(chapterOwner(), "Choose a folder") })
 
     private suspend fun choose(dialog: () -> Path?): Path? = withContext(Dispatchers.IO) {
         var path: Path? = null
@@ -48,7 +52,7 @@ class DesktopChapterPicker : ChapterPicker {
     private suspend fun describe(chosen: Path?): LocalDocument? = chosen?.let { withContext(Dispatchers.IO) { PathDocuments.describe(it) } }
 
     private inner class BackupDialog : FileNameDialog {
-        private val dialog = FileDialog(owner, "Choose a backup", FileDialog.LOAD)
+        private val dialog = FileDialog(libraryOwner(), "Choose a backup", FileDialog.LOAD)
         override val folder: String? get() = dialog.directory
         override val name: String? get() = dialog.file
 
@@ -60,7 +64,7 @@ class DesktopChapterPicker : ChapterPicker {
     }
 
     private fun chooseArchive(): Path? {
-        val dialog = FileDialog(owner, "Choose a CBZ file", FileDialog.LOAD)
+        val dialog = FileDialog(chapterOwner(), "Choose a CBZ file", FileDialog.LOAD)
         dialog.setFilenameFilter { _, name -> name.endsWith(".cbz", ignoreCase = true) || name.endsWith(".zip", ignoreCase = true) }
         if (!isMac) dialog.file = "*.cbz;*.zip"
         dialog.isVisible = true
@@ -68,13 +72,13 @@ class DesktopChapterPicker : ChapterPicker {
     }
 
     private fun chooseDestination(suggested: String): Path? {
-        val dialog = FileDialog(owner, "Save the backup", FileDialog.SAVE)
+        val dialog = FileDialog(libraryOwner(), "Save the backup", FileDialog.SAVE)
         dialog.file = suggested
         dialog.isVisible = true
         return dialog.files.firstOrNull()?.toPath()
     }
 
-    private fun chooseFolder(title: String): Path? {
+    private fun chooseFolder(owner: Frame?, title: String): Path? {
         if (!isMac) {
             val chooser = JFileChooser().apply {
                 dialogTitle = title

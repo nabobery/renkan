@@ -27,7 +27,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi)
             packageName = "Renkan"
-            packageVersion = "1.0.0"
+            packageVersion = providers.gradleProperty("renkan.packageVersion").getOrElse("1.0.0")
             macOS {
                 bundleID = "app.renkan"
             }

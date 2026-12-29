@@ -14,6 +14,24 @@ internal interface Dpapi {
     fun unprotect(sealed: ByteArray): ByteArray
 }
 
+/** DPAPI for the signed-in user, sealing with extra [entropy] that unsealing must give again. */
+internal interface DataProtection {
+    val available: Boolean
+
+    @Throws(DpapiFailure::class)
+    fun protect(plain: ByteArray, entropy: ByteArray): ByteArray
+
+    @Throws(DpapiFailure::class)
+    fun unprotect(sealed: ByteArray, entropy: ByteArray): ByteArray
+}
+
+/** A DPAPI call failed with Windows' error [code], or [UNAVAILABLE] when it could not be made. */
+internal class DpapiFailure(val code: Int) : Exception() {
+    companion object {
+        const val UNAVAILABLE = -1
+    }
+}
+
 private const val CRYPTPROTECT_UI_FORBIDDEN = 0x1
 private val entropy = "Renkan scheduled backup recovery secret".encodeToByteArray()
 
@@ -35,10 +53,10 @@ private interface LocalMemory : StdCallLibrary {
 }
 
 /**
- * DPAPI with the current user's scope, without the machine-wide flag, through the Java Native Access library the
- * desktop already uses. Windows ties the key to the user's sign-in.
+ * DPAPI with the current user's scope, without the machine-wide flag and with prompts forbidden, through the Java
+ * Native Access library the desktop already uses. Windows ties the key to the user's sign-in.
  */
-internal object WindowsDpapi : Dpapi {
+internal object WindowsDataProtection : DataProtection {
     private val crypt32 by lazy { Native.load("crypt32", Crypt32::class.java) }
     private val kernel32 by lazy { Native.load("kernel32", LocalMemory::class.java) }
 
@@ -52,25 +70,25 @@ internal object WindowsDpapi : Dpapi {
         }
     }
 
-    override fun protect(plain: ByteArray) = call(plain) { input, extra, output ->
+    override fun protect(plain: ByteArray, entropy: ByteArray) = call(plain, entropy) { input, extra, output ->
         crypt32.CryptProtectData(input, null, extra, null, null, CRYPTPROTECT_UI_FORBIDDEN, output)
     }
 
-    override fun unprotect(sealed: ByteArray) = call(sealed) { input, extra, output ->
+    override fun unprotect(sealed: ByteArray, entropy: ByteArray) = call(sealed, entropy) { input, extra, output ->
         crypt32.CryptUnprotectData(input, null, extra, null, null, CRYPTPROTECT_UI_FORBIDDEN, output)
     }
 
-    private fun call(bytes: ByteArray, function: (DataBlob, DataBlob, DataBlob) -> Boolean): ByteArray {
-        if (!available || bytes.isEmpty()) throw SecretStoreFailed()
+    private fun call(bytes: ByteArray, entropy: ByteArray, function: (DataBlob, DataBlob, DataBlob) -> Boolean): ByteArray {
+        if (!available || bytes.isEmpty()) throw DpapiFailure(DpapiFailure.UNAVAILABLE)
         val inputMemory = Memory(bytes.size.toLong()).apply { write(0, bytes, 0, bytes.size) }
         val entropyMemory = Memory(entropy.size.toLong()).apply { write(0, entropy, 0, entropy.size) }
         val input = DataBlob().apply { cbData = bytes.size; pbData = inputMemory }
         val extra = DataBlob().apply { cbData = entropy.size; pbData = entropyMemory }
         val output = DataBlob()
         try {
-            if (!function(input, extra, output)) throw SecretStoreFailed()
+            if (!function(input, extra, output)) throw DpapiFailure(Native.getLastError())
             output.read()
-            val result = output.pbData ?: throw SecretStoreFailed()
+            val result = output.pbData ?: throw DpapiFailure(DpapiFailure.UNAVAILABLE)
             try {
                 return result.getByteArray(0, output.cbData)
             } finally {
@@ -78,11 +96,26 @@ internal object WindowsDpapi : Dpapi {
                 kernel32.LocalFree(result)
             }
         } catch (_: LinkageError) {
-            throw SecretStoreFailed()
+            throw DpapiFailure(DpapiFailure.UNAVAILABLE)
         } finally {
             inputMemory.clear()
             entropyMemory.close()
             inputMemory.close()
         }
+    }
+}
+
+/** DPAPI for scheduled backups' recovery secrets, with their own entropy. */
+internal object WindowsDpapi : Dpapi {
+    override val available: Boolean get() = WindowsDataProtection.available
+
+    override fun protect(plain: ByteArray) = sealing { WindowsDataProtection.protect(plain, entropy) }
+
+    override fun unprotect(sealed: ByteArray) = sealing { WindowsDataProtection.unprotect(sealed, entropy) }
+
+    private inline fun sealing(call: () -> ByteArray): ByteArray = try {
+        call()
+    } catch (_: DpapiFailure) {
+        throw SecretStoreFailed()
     }
 }

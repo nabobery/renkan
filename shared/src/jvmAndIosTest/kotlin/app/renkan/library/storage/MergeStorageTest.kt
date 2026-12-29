@@ -89,6 +89,24 @@ class MergeStorageTest {
     }
 
     @Test
+    fun aMergeLeavesTheReadingLayoutOfAnEditionItChanges() = libraryTest { path ->
+        seed(path) { series(7, "s") { chapter("a") } }
+        val layout = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        val edition = withLibrary(path) { db ->
+            val edition = db.read { r -> r.series().flatMap { r.editions(it.id) }.single().id }
+            db.write { it.setReadingLayout(edition, layout) }
+            edition
+        }
+        fun layouts() = query(path, "SELECT edition_id || mode || direction FROM edition_reading_layout")
+        val stored = layouts()
+
+        assertEquals(mapOf("chapter" to "-0 +1", "imported_chapter" to "-0 +1"), merged(path, komikku { series(7, "s") { chapter("a"); chapter("b") } }))
+
+        assertEquals(stored, layouts())
+        assertEquals(layout, withLibrary(path) { db -> db.read { it.readingLayout(edition) } })
+    }
+
+    @Test
     fun newChaptersGoBetweenTheStoredOnesWhoseIdsStay() = libraryTest { path ->
         fun ProtoWriter.list(keys: String) = keys.forEachIndexed { at, key -> chapter("$key") { varint(10, (100 - at).toLong()) } }
         seed(path) { series(7, "s") { list("UAVBW") }; series(7, "other") { list("AB") } }

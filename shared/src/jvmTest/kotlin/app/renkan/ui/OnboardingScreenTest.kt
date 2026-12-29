@@ -3,9 +3,11 @@ package app.renkan.ui
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
@@ -19,7 +21,11 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -29,16 +35,26 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.renkan.backup.BackupState
+import app.renkan.backup.PreviewStep
+import app.renkan.library.LibraryActivity
+import app.renkan.library.LibraryState
 import app.renkan.library.NotificationStatus
 import app.renkan.library.SetupController
 import app.renkan.library.SetupState
 import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
+import app.renkan.source.ConfiguredSource
+import app.renkan.source.SourceStanding
+import app.renkan.source.SourcesState
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlinx.coroutines.CompletableDeferred
@@ -394,5 +410,288 @@ class OnboardingScreenTest {
                 assertEquals(SetupState.Welcome, next.state.value)
             }
         }
+    }
+
+    private val emptyLibrary = "Your library is empty"
+    private val fixture = LibraryScreenTest()
+
+    private fun library(state: LibraryState = LibraryState(loaded = true, categoriesCurrent = true)) = fixture.FakeLibrary(state)
+
+    private fun ComposeUiTest.action(label: String) = onNode(hasText(label) and hasClickAction())
+
+    /** Each Back registration in composition order, so a test sees every one that is enabled, as the system dispatcher does. */
+    private class BackStack {
+        private class Entry(var enabled: Boolean, var onBack: () -> Unit)
+
+        private val entries = mutableListOf<Entry>()
+        val handler: @Composable (Boolean, () -> Unit) -> Unit = { enabled, onBack ->
+            val entry = remember { Entry(enabled, onBack) }
+            SideEffect {
+                entry.enabled = enabled
+                entry.onBack = onBack
+            }
+            DisposableEffect(entry) {
+                entries += entry
+                onDispose { entries -= entry }
+            }
+        }
+        val enabled get() = entries.count { it.enabled }
+
+        fun back() = entries.last { it.enabled }.onBack()
+    }
+
+    @Composable
+    private fun WithSetup(setup: SetupController, content: @Composable () -> Unit) {
+        val notifications = SetupNotifications(
+            setup, NotificationStatus.NotApplicable, permissionMissing = false,
+            canRequest = { false }, launch = { fail("Unexpected permission request") }, onOpenNotificationSettings = {},
+        )
+        CompositionLocalProvider(LocalSetupNotifications provides notifications) { content() }
+    }
+
+    private suspend fun welcomeOnNextLaunch(db: LibraryDatabase): SetupState = coroutineScope {
+        val next = SetupController({ db }, this)
+        next.load().join()
+        next.state.value
+    }
+
+    @Test
+    fun theAppShowsTheWelcomeBeforeTheLibraryAndBackDismissesIt() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + Dispatchers.Default))
+                val back = BackStack()
+                runDesktopComposeUiTest(width = 360, height = 640) {
+                    setContent { WithSetup(setup) { RenkanApp(library = library(), backHandler = back.handler) } }
+                    awaitText(welcome)
+                    onNodeWithText(emptyLibrary).assertDoesNotExist()
+                    runOnIdle {
+                        assertEquals(1, back.enabled)
+                        back.back()
+                    }
+                    awaitText(emptyLibrary)
+                    onNodeWithText(welcome).assertDoesNotExist()
+                }
+            }
+            assertTrue(db.read { it.settings[DeviceSetting.SetupCompleted] })
+            assertEquals(SetupState.Bypassed, welcomeOnNextLaunch(db))
+        }
+    }
+
+    @Test
+    fun recreationKeepsTheWelcomeAndThenTheLibraryWhileCompletionIsSaved() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val opened = AtomicInteger()
+                val saving = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val setup = SetupController({
+                    if (opened.incrementAndGet() > 1) {
+                        saving.complete(Unit)
+                        release.await()
+                    }
+                    db
+                }, CoroutineScope(coroutineContext + Dispatchers.Default))
+                try {
+                    runDesktopComposeUiTest(width = 360, height = 640) {
+                        var attached by mutableStateOf(true)
+                        setContent {
+                            val saved = rememberSaveableStateHolder()
+                            if (attached) saved.SaveableStateProvider("app") { WithSetup(setup) { RenkanApp(library = library()) } }
+                        }
+                        awaitText(welcome)
+                        attached = false
+                        onNodeWithText(welcome).assertDoesNotExist()
+                        attached = true
+                        awaitText(welcome)
+                        onNodeWithText("Finish").performClick()
+                        awaitText(emptyLibrary)
+                        waitUntil(timeoutMillis = 10_000) { saving.isCompleted }
+                        attached = false
+                        onNodeWithText(emptyLibrary).assertDoesNotExist()
+                        attached = true
+                        awaitText(emptyLibrary)
+                        onNodeWithText(welcome).assertDoesNotExist()
+                    }
+                } finally {
+                    release.complete(Unit)
+                }
+            }
+            assertTrue(db.read { it.settings[DeviceSetting.SetupCompleted] })
+        }
+    }
+
+    private val searchable = ConfiguredSource(SourceInstanceId("s"), "Home", "https://library.example", SourceStanding.Ready, 3, "app.example")
+
+    @Test
+    fun aShareAtLaunchOpensSearchWithoutReadingSetup() = runBlocking {
+        val setup = SetupController({ fail("Unexpected setup read") }, this)
+        val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(searchable)))
+        runDesktopComposeUiTest(width = 500, height = 1200) {
+            var shared by mutableStateOf<String?>("Seed")
+            setContent {
+                WithSetup(setup) {
+                    RenkanApp(library = library(), sources = sources, shared = shared, onSharedTaken = { shared = null }, backHandler = { _, _ -> })
+                }
+            }
+            onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+            onNodeWithText(welcome).assertDoesNotExist()
+            assertNull(shared)
+            assertTrue("search " in sources.calls)
+        }
+        assertEquals(SetupState.Bypassed, setup.state.value)
+    }
+
+    @Test
+    fun aShareDuringTheWelcomeOpensSearchAndLeavesSetupForTheNextLaunch() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + Dispatchers.Default))
+                val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(searchable)))
+                runDesktopComposeUiTest(width = 500, height = 1200) {
+                    var shared by mutableStateOf<String?>(null)
+                    setContent {
+                        WithSetup(setup) { RenkanApp(library = library(), sources = sources, shared = shared, onSharedTaken = { shared = null }) }
+                    }
+                    awaitText(welcome)
+                    shared = "Seed"
+                    waitUntil(timeoutMillis = 10_000) { shared == null }
+                    onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+                    onNodeWithText(welcome).assertDoesNotExist()
+                }
+                assertEquals(SetupState.Bypassed, setup.state.value)
+            }
+            assertEquals(SetupState.Welcome, welcomeOnNextLaunch(db))
+        }
+    }
+
+    @Test
+    fun aRouteRestoredWithANewControllerStaysInPlaceOfTheWelcome() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val scope = CoroutineScope(coroutineContext + Dispatchers.Default)
+                val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(searchable)))
+                lateinit var restarted: SetupController
+                runDesktopComposeUiTest(width = 500, height = 1200) {
+                    var setup by mutableStateOf(SetupController({ db }, scope))
+                    var shared by mutableStateOf<String?>("Seed")
+                    var attached by mutableStateOf(true)
+                    setContent {
+                        val saved = rememberSaveableStateHolder()
+                        if (attached) saved.SaveableStateProvider("app") {
+                            WithSetup(setup) { RenkanApp(library = library(), sources = sources, shared = shared, onSharedTaken = { shared = null }) }
+                        }
+                    }
+                    waitUntil(timeoutMillis = 10_000) { shared == null }
+                    onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+                    attached = false
+                    waitForIdle()
+                    // A process that died loses the controller that set setup aside; only the saved route is left.
+                    restarted = SetupController({ db }, scope)
+                    setup = restarted
+                    attached = true
+                    onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+                    onNodeWithText(welcome).assertDoesNotExist()
+                }
+                assertEquals(SetupState.Bypassed, restarted.state.value)
+            }
+            assertEquals(SetupState.Welcome, welcomeOnNextLaunch(db))
+        }
+    }
+
+    @Test
+    fun aChapterOpenedDuringTheWelcomeTakesPriority() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val library = library(LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(fixture.standard)))
+            coroutineScope {
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + Dispatchers.Default))
+                val back = BackStack()
+                runDesktopComposeUiTest(width = 360, height = 640) {
+                    setContent { WithSetup(setup) { RenkanApp(library = library, backHandler = back.handler) } }
+                    awaitText(welcome)
+                    runOnIdle { library.openChapter(fixture.standard.chapters.first().id) }
+                    onNodeWithContentDescription("Back to library").assertExists()
+                    onNodeWithText(welcome).assertDoesNotExist()
+                    runOnIdle { back.back() }
+                    action("Library").assertIsDisplayed()
+                    onNodeWithText(welcome).assertDoesNotExist()
+                }
+            }
+            assertEquals(SetupState.Welcome, welcomeOnNextLaunch(db))
+        }
+    }
+
+    @Test
+    fun anImportBeingSavedTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(savingImport = true) }
+
+    @Test
+    fun aRestoreFinishingTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(updatingRestore = true) }
+
+    @Test
+    fun addingTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Adding) }
+
+    @Test
+    fun relinkingTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Relinking) }
+
+    @Test
+    fun linkingAFileOrSourceTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Linking) }
+
+    @Test
+    fun choosingABackupTakesPriority() = workInProgress { _, backups -> backups.state.value = BackupState.Working(PreviewStep.Choosing) }
+
+    private fun workInProgress(start: (LibraryScreenTest.FakeLibrary, BackupScreenTest.FakeBackups) -> Unit) = libraryTest { path ->
+        withLibrary(path) { db ->
+            val library = library()
+            val backups = BackupScreenTest.FakeBackups()
+            coroutineScope {
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + Dispatchers.Default))
+                runDesktopComposeUiTest(width = 360, height = 640) {
+                    setContent { WithSetup(setup) { RenkanApp(library = library, backups = backups) } }
+                    awaitText(welcome)
+                    runOnIdle { start(library, backups) }
+                    action("Library").assertIsDisplayed()
+                    onNodeWithText(welcome).assertDoesNotExist()
+                    runOnIdle {
+                        library.state.value = LibraryState(loaded = true, categoriesCurrent = true)
+                        backups.state.value = BackupState.Idle()
+                    }
+                    awaitText(emptyLibrary)
+                    onNodeWithText(welcome).assertDoesNotExist()
+                }
+                assertEquals(SetupState.Bypassed, setup.state.value)
+            }
+            assertEquals(SetupState.Welcome, welcomeOnNextLaunch(db))
+        }
+    }
+
+    @Test
+    fun idleWorkAndAFileCheckLeaveTheWelcomeOpen() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val library = library()
+            val backups = BackupScreenTest.FakeBackups()
+            coroutineScope {
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + Dispatchers.Default))
+                runDesktopComposeUiTest(width = 360, height = 640) {
+                    setContent { WithSetup(setup) { RenkanApp(library = library, backups = backups) } }
+                    awaitText(welcome)
+                    runOnIdle {
+                        library.state.value = library.state.value.copy(activity = LibraryActivity.Checking, notice = "Checked")
+                        backups.state.value = BackupState.Idle()
+                    }
+                    waitForIdle()
+                    onNodeWithText(welcome).assertIsDisplayed()
+                    onNodeWithText("Finish").performClick()
+                    awaitText(emptyLibrary)
+                }
+            }
+            assertTrue(db.read { it.settings[DeviceSetting.SetupCompleted] })
+        }
+    }
+
+    @Test
+    fun withoutSetupTheAppOpensTheLibraryAtOnce() = runDesktopComposeUiTest {
+        setContent { RenkanApp(library = library()) }
+        onNodeWithText(emptyLibrary).assertIsDisplayed()
+        onNodeWithText(welcome).assertDoesNotExist()
     }
 }

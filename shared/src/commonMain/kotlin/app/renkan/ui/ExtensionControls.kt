@@ -95,7 +95,7 @@ internal fun ExtensionControls(
 ) {
     var removing by rememberSaveable { mutableStateOf(false) }
     val step = status?.step
-    val announcement = if (announce) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier
+    val announcement = Modifier.announcement(announce)
     val active = status?.active?.takeIf { status.standing == Standing.Usable }
     status?.active?.let { installed ->
         Text("Installed: version code ${installed.versionCode}", style = MaterialTheme.typography.bodyMedium)
@@ -114,7 +114,7 @@ internal fun ExtensionControls(
         Progress(step, announcement)
         if (step == ExtensionStep.Trying && active != null) Text("Version code ${active.versionCode} remains in use until the trial succeeds.")
     } else if (status?.question != null) {
-        ExtensionQuestionCard(status.question, status, extensions, announcement)
+        ExtensionQuestionCard(status.question, status, extensions, announce)
     } else if (status?.problem != null) {
         ErrorText(status.problem.explanation(status.usableVersion()), announcement)
         if (active != null && status.problem.keepsVersion()) {
@@ -193,6 +193,10 @@ private fun ErrorText(text: String, modifier: Modifier = Modifier) {
     )
 }
 
+/** Marks the text that tells what changed, so a screen reader reads it out when [announce] holds. */
+private fun Modifier.announcement(announce: Boolean): Modifier =
+    if (announce) semantics { liveRegion = LiveRegionMode.Polite } else this
+
 @Composable
 private fun Progress(step: ExtensionStep, modifier: Modifier) {
     Row(modifier.fillMaxWidth().heightIn(min = 48.dp).semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
@@ -216,9 +220,10 @@ private fun ExtensionQuestionCard(
     question: ExtensionQuestion,
     status: ExtensionStatus,
     extensions: Extensions,
-    announcement: Modifier,
+    announce: Boolean,
 ) {
     val approval = question is ExtensionQuestion.Approve
+    val announcement = Modifier.announcement(announce)
     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             when (question) {
@@ -227,7 +232,7 @@ private fun ExtensionQuestionCard(
                     modifier = announcement,
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                is ExtensionQuestion.Approve -> ApprovalDetails(question, status, announcement)
+                is ExtensionQuestion.Approve -> ApprovalDetails(question, status, announce)
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
@@ -244,12 +249,12 @@ private fun ExtensionQuestionCard(
 }
 
 @Composable
-private fun ApprovalDetails(question: ExtensionQuestion.Approve, status: ExtensionStatus, announcement: Modifier) {
+private fun ApprovalDetails(question: ExtensionQuestion.Approve, status: ExtensionStatus, announce: Boolean) {
     val request = question.request
     val listed = question.listed
     Text(
         "Review ${listed.name.ifBlank { request.packageName }}",
-        modifier = announcement.semantics { heading() },
+        modifier = Modifier.announcement(announce).semantics { heading() },
         style = MaterialTheme.typography.titleLarge,
     )
     Text("Package: ${request.packageName}", style = MaterialTheme.typography.bodyMedium)
