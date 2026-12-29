@@ -67,6 +67,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 
+private const val NoTitleLayout =
+    "No layout is chosen. The next or previous chapter keeps the layout you're reading in. Other chapters open as they were last read, or as a continuous column."
+
 @OptIn(ExperimentalTestApi::class)
 class EditionScreenTest {
     private val fixtures = LibraryScreenTest()
@@ -98,7 +101,7 @@ class EditionScreenTest {
         onNodeWithContentDescription("More actions for Standard").performClick()
         onNodeWithText("Layout for this title…").performClick()
         onNodeWithText("Layout for this title").assertIsDisplayed()
-        onNodeWithText("Each chapter opens in the layout it was last read in.").assertIsDisplayed()
+        onNodeWithText(NoTitleLayout).assertIsDisplayed()
         onNodeWithText("Two pages").assertIsNotSelected()
         onNodeWithText("Right to left").assertIsNotEnabled()
         onNodeWithText("Reset layout").assertIsNotEnabled()
@@ -138,6 +141,28 @@ class EditionScreenTest {
             library.calls,
         )
         assertEquals(null, library.state.value.editions.single { it.id == second.id }.readingLayout)
+    }
+
+    @Test
+    fun aChoiceMadeBeforeTheLastOneIsShownBuildsOnTheLastOne() = runComposeUiTest {
+        val start = first.copy(readingLayout = ReadingLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft))
+        val library = fixtures.FakeLibrary(rows.copy(editions = listOf(start)))
+        val publication = CompletableDeferred<Unit>().also { library.layoutPublication = it }
+        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(library = library) } }
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Layout for this title…").performClick()
+
+        onNodeWithText("Two pages").performClick()
+        onNodeWithText("Left to right").performClick()
+        publication.complete(Unit)
+        waitForIdle()
+        onNodeWithText("Two pages").assertIsSelected()
+        onNodeWithText("Left to right").performClick()
+        waitForIdle()
+
+        assertEquals(ReadingLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight), library.state.value.editions.single().readingLayout)
+        assertTrue("layout e1 SinglePage LeftToRight" !in library.calls, "A choice was built from a layout that was already replaced: ${library.calls}")
     }
 
     @Test

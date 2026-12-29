@@ -118,6 +118,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.awaitCancellation
@@ -211,9 +212,13 @@ class LibraryScreenTest {
             calls += "bookmark ${chapterId.value} $bookmarked"
         }
 
-        override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+        /** While set, layouts are stored but shown only once it completes, as the library shows a queued change later. */
+        var layoutPublication: CompletableDeferred<Unit>? = null
+
+        override suspend fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
             calls += "layout ${editionId.value} ${layout?.let { "${it.mode} ${it.direction}" }}"
-            state.value = state.value.copy(editions = state.value.editions.map { if (it.id == editionId) it.copy(readingLayout = layout) else it })
+            layoutPublication?.await()
+            state.update { current -> current.copy(editions = current.editions.map { if (it.id == editionId) it.copy(readingLayout = layout) else it }) }
         }
 
         /** The chapters marked, as the screen passed them. */

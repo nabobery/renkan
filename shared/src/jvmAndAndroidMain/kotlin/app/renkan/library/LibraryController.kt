@@ -650,9 +650,13 @@ class LibraryController internal constructor(
         null
     }
 
-    override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) = edit { db ->
-        db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
-        null
+    override suspend fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+        val shown = CompletableDeferred<Unit>()
+        edit(shown) { db ->
+            db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
+            null
+        }
+        shown.await()
     }
 
     override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) = edit { db ->
@@ -858,11 +862,11 @@ class LibraryController internal constructor(
 
     /**
      * Queues [apply], which returns what to show once it committed, or null to leave the notice as
-     * it is.
+     * it is. [shown] completes once the listing that follows it is shown, or it failed or was refused.
      */
-    private fun edit(apply: suspend (LibraryDatabase) -> Outcome?) {
+    private fun edit(shown: CompletableDeferred<Unit>? = null, apply: suspend (LibraryDatabase) -> Outcome?) {
         synchronized(admission) { unshownEdits++ }
-        queue(Edit(alone = false, apply))
+        queue(Edit(alone = false, apply, shown))
     }
 
     /** Queues an [edit] that is accepted already. Only a library that is closing refuses one, and it shows nothing more. */
@@ -893,6 +897,7 @@ class LibraryController internal constructor(
             unshownEdits--
             if (edit.alone && --admitted == 0) mutableState.update { it.copy(savingEditionChange = false) }
         }
+        edit.shown?.complete(Unit)
     }
 
     private suspend fun apply(edit: Edit) {
@@ -922,7 +927,7 @@ class LibraryController internal constructor(
     }
 
     /** A queued change to how the library is organized, which runs [alone] when no action may run with it. */
-    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?)
+    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?, val shown: CompletableDeferred<Unit>? = null)
 
     /** What a change leaves shown: its [notice], and the edition it removed, which [undo] restores. */
     private class Outcome(val notice: String, val undo: EditionId? = null)

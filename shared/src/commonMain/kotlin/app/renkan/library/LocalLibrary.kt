@@ -116,9 +116,10 @@ interface LocalLibrary {
     /**
      * Makes [layout] the one [editionId]'s chapters open with on this device, or forgets the chosen one when it is null,
      * so they open as ADR 0044 orders. Reading progress, history and the layout saved with each chapter's place stay, and
-     * a chapter open now keeps its layout. The layout never goes into a backup or an export.
+     * a chapter open now keeps its layout. The layout never goes into a backup or an export. Returns once the library
+     * shows the result, or once the change failed or was refused, so a caller can build the next choice on what it shows.
      */
-    fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) = Unit
+    suspend fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) = Unit
 
     fun setBookmark(chapterId: ChapterId, bookmarked: Boolean)
 

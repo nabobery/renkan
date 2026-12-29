@@ -20,6 +20,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,6 +43,7 @@ import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.SourceStanding
+import kotlinx.coroutines.launch
 
 internal val LibraryState.staleListing get() = !loaded || updatingPrivacy || (!categoriesCurrent && listingVersion > 0)
 
@@ -156,32 +159,48 @@ internal fun EditionScreen(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EditionLayoutDialog(layout: ReadingLayout?, enabled: Boolean, onDone: () -> Unit, onChoose: (ReadingLayout?) -> Unit) {
+private fun EditionLayoutDialog(layout: ReadingLayout?, enabled: Boolean, onDone: () -> Unit, onChoose: suspend (ReadingLayout?) -> Unit) {
+    // A choice waits until the last one is shown, so each one builds on the layout the library holds.
+    val scope = rememberCoroutineScope()
+    var requested by remember { mutableStateOf<Requested?>(null) }
+    val shown = requested.let { if (it != null) it.layout else layout }
+    val choosing = enabled && requested == null
+    fun choose(next: ReadingLayout?) {
+        if (requested != null) return
+        requested = Requested(next)
+        scope.launch {
+            try {
+                onChoose(next)
+            } finally {
+                requested = null
+            }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDone,
         title = { Text("Layout for this title", Modifier.semantics { heading() }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    layout?.let { "Every chapter of this title opens in ${it.described()}, on this device." }
-                        ?: "Each chapter opens in the layout it was last read in.",
+                    shown?.let { "Every chapter of this title opens in ${it.described()}, on this device." }
+                        ?: "No layout is chosen. The next or previous chapter keeps the layout you're reading in. Other chapters open as they were last read, or as a continuous column.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Text("Layout", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val pagedDirection = layout?.direction?.takeIf { layout.mode != ReadingMode.Continuous } ?: ReadingDirection.RightToLeft
+                    val pagedDirection = shown?.direction?.takeIf { shown.mode != ReadingMode.Continuous } ?: ReadingDirection.RightToLeft
                     for ((mode, label) in ReadingModeChoices) {
-                        LayoutChoice(label, selected = layout?.mode == mode, enabled = enabled) {
-                            onChoose(ReadingLayout(mode, if (mode == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection))
+                        LayoutChoice(label, selected = shown?.mode == mode, enabled = choosing) {
+                            choose(ReadingLayout(mode, if (mode == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection))
                         }
                     }
                 }
                 Text("Reading direction", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val paged = layout?.takeIf { it.mode != ReadingMode.Continuous }
+                    val paged = shown?.takeIf { it.mode != ReadingMode.Continuous }
                     for ((direction, label) in ReadingDirectionChoices) {
-                        LayoutChoice(label, selected = layout?.direction == direction, enabled = enabled && paged != null) {
-                            if (paged != null) onChoose(ReadingLayout(paged.mode, direction))
+                        LayoutChoice(label, selected = shown?.direction == direction, enabled = choosing && paged != null) {
+                            if (paged != null) choose(ReadingLayout(paged.mode, direction))
                         }
                     }
                 }
@@ -189,10 +208,13 @@ private fun EditionLayoutDialog(layout: ReadingLayout?, enabled: Boolean, onDone
         },
         confirmButton = { TextButton(modifier = LibraryActionSize, onClick = onDone) { Text("Done") } },
         dismissButton = {
-            TextButton(modifier = LibraryActionSize, enabled = enabled && layout != null, onClick = { onChoose(null) }) { Text("Reset layout") }
+            TextButton(modifier = LibraryActionSize, enabled = choosing && shown != null, onClick = { choose(null) }) { Text("Reset layout") }
         },
     )
 }
+
+/** A layout asked for and not shown yet, where null asks for none. */
+private class Requested(val layout: ReadingLayout?)
 
 private fun ReadingLayout.described(): String = when (mode) {
     ReadingMode.Continuous -> "one continuous column"
