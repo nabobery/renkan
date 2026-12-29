@@ -117,6 +117,7 @@ private fun openLibrary(data: Path) {
         var quitting by remember { mutableStateOf(false) }
         // Quitting closes the library first, so the last settled place is saved, without blocking the window.
         val quit = {
+            windows.beginQuit()
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
@@ -148,7 +149,7 @@ private fun openLibrary(data: Path) {
         }
         LibraryWindows(library, windows, windowState, onQuit = quit, onShown = onShown) {
             // A drop leaves the window behind the app it came from, so the library takes focus back for the keyboard.
-            ChapterDropTarget(drops, onDropped = { window.toFront(); window.requestFocus() }) {
+            ChapterDropTarget(drops, onDropped = windows::libraryTookDrop) {
                 RenkanApp(
                     library,
                     settings = settings,

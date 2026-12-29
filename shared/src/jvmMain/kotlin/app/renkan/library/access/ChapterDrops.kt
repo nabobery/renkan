@@ -6,24 +6,36 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.io.File
 import java.io.IOException
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
-/** What was dropped on the window: paths on this computer, or why nothing can be added from it. */
+/**
+ * What was dropped on the window: the paths the system gave for it, on this computer, a mounted volume or
+ * a network share, or why nothing can be added from it.
+ */
 sealed interface DroppedItems {
     data class Local(val paths: List<Path>) : DroppedItems
 
@@ -31,8 +43,9 @@ sealed interface DroppedItems {
 }
 
 /**
- * The files and folders this drop holds. Only the system's list of files counts. A web address, a
- * list of addresses or text is refused without being read, so nothing dropped is ever fetched.
+ * The files and folders this drop holds. Only the system's list of files counts, whichever volume or
+ * share its paths are on, a Windows UNC path included. A web address, a list of addresses or text is
+ * refused without being read, so nothing dropped is ever fetched. Reading the list touches no file.
  */
 fun Transferable.droppedItems(): DroppedItems {
     if (!isDataFlavorSupported(DataFlavor.javaFileListFlavor)) return DroppedItems.Refused(NOT_LOCAL)
@@ -56,16 +69,34 @@ fun Transferable.droppedItems(): DroppedItems {
  * starts **Add CBZ file** or **Add folder** at the moment a drop offers its path, that action may add
  * the dropped file or folder in place of opening its dialog. It adds only what was dropped.
  */
-class DropPicker(private val dialogs: ChapterPicker) : ChapterPicker {
+class DropPicker internal constructor(
+    private val dialogs: ChapterPicker,
+    private val describePath: (Path) -> LocalDocument,
+    private val lookupTimeout: Duration,
+    private val lookups: Executor = PATH_LOOKUPS.asExecutor(),
+) : ChapterPicker {
+    constructor(dialogs: ChapterPicker) : this(dialogs, PathDocuments::describe, PATH_LOOKUP_TIMEOUT)
 
-    /** A dropped [path], waiting to be picked as a folder when [isFolder] or as an archive otherwise. */
-    internal class Offer(val path: Path, val isFolder: Boolean, val admits: () -> Boolean)
+    /**
+     * A dropped [path], waiting to be picked as a folder when [isFolder] or as an archive otherwise.
+     * Once a pick takes it, [outcome] completes when describing it ended: with null when it was
+     * described or the pick stopped first, or with why it can't be added, for its drop to show.
+     */
+    internal class Offer(val path: Path, val isFolder: Boolean, val admits: () -> Boolean) {
+        val outcome = CompletableDeferred<String?>()
+    }
 
     private val offered = AtomicReference<Offer?>(null)
 
-    override suspend fun pickArchive(): LocalDocument? = take(folder = false)?.let { describe(it) } ?: dialogs.pickArchive()
+    override suspend fun pickArchive(): LocalDocument? {
+        val offer = take(folder = false) ?: return dialogs.pickArchive()
+        return describe(offer)
+    }
 
-    override suspend fun pickFolder(): LocalDocument? = take(folder = true)?.let { describe(it) } ?: dialogs.pickFolder()
+    override suspend fun pickFolder(): LocalDocument? {
+        val offer = take(folder = true) ?: return dialogs.pickFolder()
+        return describe(offer)
+    }
 
     /** Offers [path] to the next pick of its kind that [admits] lets take it. */
     internal fun offer(path: Path, isFolder: Boolean, admits: () -> Boolean): Offer = Offer(path, isFolder, admits).also { offered.set(it) }
@@ -82,10 +113,24 @@ class DropPicker(private val dialogs: ChapterPicker) : ChapterPicker {
         }
     }
 
-    private suspend fun describe(offer: Offer): LocalDocument {
-        val document = withContext(Dispatchers.IO) { PathDocuments.describe(offer.path) }
-        if (document.isFolder != offer.isFolder) throw NoSuchFileException(offer.path.toString(), null, "It was replaced.")
-        return document
+    /**
+     * Describes the dropped path as [lookUpPath] does. When that fails, or the path became a folder or
+     * stopped being one since it was dropped, the pick ends as a closed dialog ends it, and the offer's
+     * [Offer.outcome] says why for its drop to show.
+     */
+    private suspend fun describe(offer: Offer): LocalDocument? {
+        var refusal: String? = null
+        try {
+            val document = lookUpPath(offer.path, lookupTimeout, lookups) { describePath(offer.path) }
+            if (document.isFolder == offer.isFolder) return document
+            refusal = "“${offer.path.displayName()}” changed before it could be added. Drop it again."
+            return null
+        } catch (failure: PathLookupException) {
+            refusal = failure.refusal
+            return null
+        } finally {
+            offer.outcome.complete(refusal)
+        }
     }
 }
 
@@ -94,20 +139,24 @@ data class DropState(val importing: Boolean = false, val refusal: String? = null
 
 /**
  * Adds one file or folder dropped on the library window through [library]'s own actions, which pick it
- * from [picker]. Exactly one regular CBZ or ZIP file or one folder on this computer is accepted. A
- * link is followed to what it leads to, as the picker follows it. Anything else, more than one item,
- * and a drop while an action or another drop runs, are refused before anything is read or written. A
- * chapter open in a window of its own leaves the library free to add, so only a chapter [library]
- * shows in place of the library refuses a drop.
+ * from [picker]. Exactly one regular CBZ or ZIP file or one folder is accepted, on this computer, a
+ * mounted volume or a network share. A link is followed to what it leads to, as the picker follows it.
+ * What the path is gets read off the calling thread, and a share that doesn't answer within
+ * [lookupTimeout] is refused as unreachable. Anything else, more than one item, and a drop while an
+ * action or another drop runs, are refused before anything is read or written. A chapter open in a
+ * window of its own leaves the library free to add, so only a chapter [library] shows in place of the
+ * library refuses a drop.
  */
 class ChapterDrops internal constructor(
     private val library: LocalLibrary,
     private val picker: DropPicker,
     private val scope: CoroutineScope,
-    private val readAttributes: suspend (Path) -> BasicFileAttributes,
+    private val readAttributes: (Path) -> BasicFileAttributes,
+    private val lookupTimeout: Duration = PATH_LOOKUP_TIMEOUT,
+    private val lookups: Executor = PATH_LOOKUPS.asExecutor(),
 ) {
     constructor(library: LocalLibrary, picker: DropPicker, scope: CoroutineScope) : this(
-        library, picker, scope, { path -> withContext(Dispatchers.IO) { Files.readAttributes(path, BasicFileAttributes::class.java) } },
+        library, picker, scope, { path -> Files.readAttributes(path, BasicFileAttributes::class.java) },
     )
 
     private val mutableState = MutableStateFlow(DropState())
@@ -141,8 +190,11 @@ class ChapterDrops internal constructor(
             try {
                 add(attempt, path)
             } finally {
-                mutableState.update { it.copy(importing = false) }
-                importing.set(false)
+                // Under the lock a new drop publishes under, so this never hides a drop admitted meanwhile.
+                synchronized(attempts) {
+                    importing.set(false)
+                    mutableState.update { it.copy(importing = false) }
+                }
             }
         }
         return true
@@ -151,14 +203,11 @@ class ChapterDrops internal constructor(
     fun dismiss() = mutableState.update { it.copy(refusal = null) }
 
     private suspend fun add(attempt: Long, path: Path) {
-        val name = path.fileName?.toString() ?: path.toString()
+        val name = path.displayName()
         val attributes = try {
-            readAttributes(path)
-        } catch (_: NoSuchFileException) {
-            refuse(attempt, "“$name” can't be found.")
-            return
-        } catch (_: IOException) {
-            refuse(attempt, "Renkan can't read “$name”.")
+            lookUpPath(path, lookupTimeout, lookups) { readAttributes(path) }
+        } catch (failure: PathLookupException) {
+            refuse(attempt, failure.refusal)
             return
         }
         val isFolder = when {
@@ -180,7 +229,12 @@ class ChapterDrops internal constructor(
             }
             library.state.first { it.activity == null }
             // Another add was running when this one was asked for, and it could not take the offer.
-            if (picker.withdraw(offer)) refuse(attempt, BUSY)
+            if (picker.withdraw(offer)) {
+                refuse(attempt, BUSY)
+                return
+            }
+            // Some add took the offer, maybe one admitted after this drop saw the library idle, so wait for what came of describing it.
+            offer.outcome.await()?.let { refuse(attempt, it) }
         } finally {
             picker.withdraw(offer)
         }
@@ -200,7 +254,65 @@ class ChapterDrops internal constructor(
     private fun String.isArchiveName() = endsWith(".cbz", ignoreCase = true) || endsWith(".zip", ignoreCase = true)
 }
 
-private const val NOT_LOCAL = "Only files and folders on this computer can be added."
+/** Looking up a dropped path failed, and [refusal] tells the person why. */
+internal class PathLookupException(val refusal: String, cause: Throwable? = null) : Exception(refusal, cause)
+
+private fun Path.displayName(): String = fileName?.toString() ?: toString()
+
+private enum class LookupState { Waiting, Running, Abandoned }
+
+/**
+ * Runs [lookUp], which reads what [path] is, on [lookups], one of [PATH_LOOKUPS] unless a test says
+ * otherwise, and waits at most [timeout] for it. A path on a share that stopped answering can hold its
+ * thread until the system gives up, and an interrupt doesn't free it, so that thread is left to finish
+ * alone while the caller goes on. A lookup still waiting for a thread when its caller gives up never
+ * starts, and its refusal says so instead of blaming the path. A failure, or no answer in time, is
+ * thrown as a [PathLookupException] that says what went wrong.
+ */
+internal suspend fun <T : Any> lookUpPath(
+    path: Path,
+    timeout: Duration,
+    lookups: Executor = PATH_LOOKUPS.asExecutor(),
+    lookUp: () -> T,
+): T {
+    val name = path.displayName()
+    val result = CompletableDeferred<T>()
+    val state = AtomicReference(LookupState.Waiting)
+    lookups.execute { if (state.compareAndSet(LookupState.Waiting, LookupState.Running)) result.completeWith(runCatching(lookUp)) }
+    var neverStarted = false
+    val found = try {
+        withTimeoutOrNull(timeout) { result.await() }
+    } catch (failure: NoSuchFileException) {
+        throw PathLookupException("“$name” can't be found.", failure)
+    } catch (failure: AccessDeniedException) {
+        throw PathLookupException("Renkan isn't allowed to read “$name”.", failure)
+    } catch (failure: FileSystemException) {
+        val reason = failure.reason?.trim()?.trimEnd('.')?.takeIf { it.isNotEmpty() }
+        throw PathLookupException(if (reason == null) "Renkan can't read “$name”." else "Renkan can't read “$name”: $reason.", failure)
+    } catch (failure: IOException) {
+        throw PathLookupException("Renkan can't read “$name”.", failure)
+    } finally {
+        neverStarted = state.compareAndSet(LookupState.Waiting, LookupState.Abandoned)
+    }
+    if (found != null) return found
+    throw PathLookupException(
+        if (neverStarted) {
+            "Renkan is still waiting for an earlier drop's drive or network share. Try again shortly."
+        } else {
+            "“$name” can't be reached. Check that its drive or network share is connected."
+        },
+    )
+}
+
+/** How many lookups of dropped paths may run at once, so ones a dead share holds can't take more threads than this. */
+internal const val PATH_LOOKUP_THREADS = 2
+
+internal val PATH_LOOKUPS: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(PATH_LOOKUP_THREADS)
+
+/** How long reading what a dropped path is may take before its volume or share counts as unreachable. */
+internal val PATH_LOOKUP_TIMEOUT: Duration = 15.seconds
+
+private const val NOT_LOCAL = "Only files and folders can be added, not web addresses or text."
 private const val ONE_AT_A_TIME = "Drop one file or folder at a time."
 private const val BUSY = "Wait for the current action to finish, then drop again."
 private const val READING = "Close the chapter to add files."

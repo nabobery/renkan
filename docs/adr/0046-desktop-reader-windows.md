@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Amends [ADR 0040](./0040-one-desktop-process-owns-the-library.md) where it says that closing the window and choosing Quit follow the same shutdown path: closing the library window while a chapter is open hides it instead. Builds on the reader registry of `LibraryController`, which keeps one reader per chapter and returns the open one for a chapter asked for again. Android keeps one reader in the activity's window.
+Accepted. Amends [ADR 0040](./0040-one-desktop-process-owns-the-library.md) where it says that closing the window and choosing Quit follow the same shutdown path: closing the library window while a chapter is open hides it instead. Builds on the reader registry of `LibraryController`, which keeps one reader per chapter and returns the open one for a chapter asked for again. Android keeps one reader in the activity's window. [ADR 0049](./0049-desktop-windows-and-drops-while-work-runs.md) supersedes it where the last reader window closing quits while an action that window started still runs, and where an action belongs to the reader window that started it until that action ends.
 
 ## Context
 

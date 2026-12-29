@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Amends [ADR 0004](./0004-device-local-file-access-and-relink.md) where access is obtained only through system pickers: on the desktop, one file or folder dropped on the library window is added too. The rest of ADR 0004 still holds.
+Proposed. Amends [ADR 0004](./0004-device-local-file-access-and-relink.md) where access is obtained only through system pickers: on the desktop, one file or folder dropped on the library window is added too. The rest of ADR 0004 still holds. [ADR 0049](./0049-desktop-windows-and-drops-while-work-runs.md) supersedes it in part for drops from mounted volumes and network shares, and for how long checking a dropped path may take and what its refusals say.
 
 ## Context
 
