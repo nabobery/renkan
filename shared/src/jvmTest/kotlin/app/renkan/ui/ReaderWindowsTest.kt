@@ -32,6 +32,7 @@ import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import app.renkan.catalog.PackageFormat
+import app.renkan.library.ChapterDownload
 import app.renkan.library.DownloadAgainState
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
@@ -185,6 +186,40 @@ class ReaderWindowsTest {
     }
 
     private fun inWindow(fixture: Fixture, handle: ReaderHandle): SemanticsMatcher = hasAnyAncestor(hasTestTag(fixture.windows.idOf(handle)))
+
+    @Test
+    fun desktopOffersOnlyTheNeighbourWithLocalPages() = runComposeUiTest {
+        val f = Fixture()
+        val standard = LibraryScreenTest().standard
+        val chapters = standard.chapters.take(3).mapIndexed { index, chapter ->
+            chapter.copy(download = if (index == 0) ChapterDownload.Partial else ChapterDownload.Complete)
+        }
+        val edition = standard.copy(sourceName = "Site", chapters = chapters)
+        f.rows.value = LibraryState(loaded = true, editions = listOf(edition))
+        val (_, handle) = f.reader("Ch. 42", "c2", showing(1))
+        setContent { ReaderWindows(f.library, f.windows, onQuit = {}, frame = f.frame) }
+        onNode(hasContentDescription("Previous chapter")).assertDoesNotExist()
+        onNode(hasContentDescription("Next chapter")).performClick()
+        waitUntil(timeoutMillis = 5_000) { handle.moves.isNotEmpty() }
+        assertEquals(listOf(ChapterId("c2") to true), handle.moves)
+        f.rows.value = f.rows.value.copy(readsSources = true)
+        onNode(hasContentDescription("Previous chapter") and hasClickAction()).assertExists()
+    }
+
+    @Test
+    fun damagedDownloadKeepsRetryButDoesNotOfferSourceActionsOnDesktop() = runComposeUiTest {
+        val f = Fixture()
+        val problem = ReaderProblem("Page 1 is damaged.", setOf(ReaderAction.DownloadAgain, ReaderAction.Retry))
+        val (reader, _) = f.reader("Ch. 1", "c1", showing(1).copy(problem = problem))
+        setContent { ReaderWindows(f.library, f.windows, onQuit = {}, frame = f.frame) }
+        onNode(hasText("Download again")).assertDoesNotExist()
+        onNode(hasText("Sources aren't available on this device.", substring = true)).assertExists()
+        onNode(hasText("Retry")).assertExists()
+        reader.view.value = showing(1).copy(problem = ReaderProblem("Changed", setOf(ReaderAction.UseNewPages)))
+        onNode(hasText("Use new pages")).assertDoesNotExist()
+        f.rows.value = f.rows.value.copy(readsSources = true)
+        onNode(hasText("Use new pages")).assertExists()
+    }
 
     @Test
     fun eachReaderWindowTakesOnlyItsOwnKeysScrollsDragsAndTaps() = runComposeUiTest {

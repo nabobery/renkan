@@ -46,6 +46,15 @@ import app.renkan.source.SourceStanding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
+internal const val SOURCES_UNAVAILABLE = "Sources aren't available on this device."
+
+@Composable
+internal fun SourceAvailability(readsSources: Boolean, fromSource: Boolean, origin: ImportedOrigin?) {
+    if (!readsSources && (fromSource || origin != null && origin.sourceKey != LOCAL_FILES)) {
+        Text(SOURCES_UNAVAILABLE, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 /** Where a title from a backup came from, and whether a file or a source it was [linked] to gives it pages. */
 @Composable
 internal fun ImportedHeader(origin: ImportedOrigin, linked: Boolean) {
@@ -173,6 +182,7 @@ internal fun OutsideDialog(
                             header = { details ->
                                 Text(details.title.seriesTitle, style = MaterialTheme.typography.titleMedium)
                                 ImportedHeader(details.title.origin, linked = details.title.linked || details.title.hasFile)
+                                SourceAvailability(state.readsSources, details.title.linked, details.title.origin)
                                 TextButton(
                                     modifier = LibraryActionSize,
                                     onClick = {
@@ -197,8 +207,7 @@ internal fun OutsideDialog(
                                 details.title.seriesTitle,
                                 // Only a linked title has groups, so its source can be asked for a chapter it lists.
                                 canOpen = state.canOpen(chapter, fromSource = chapter.group != null),
-                                writable = state.writable,
-                                canRelink = state.canStartAction,
+                                state = state,
                                 library = actions,
                                 link = ChapterLink(category, state.listingVersion, chapterAgreement),
                             )

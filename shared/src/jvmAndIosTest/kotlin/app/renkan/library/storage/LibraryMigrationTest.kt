@@ -1710,7 +1710,7 @@ class LibraryMigrationTest {
         assertEquals(before, version15Rows(path))
     }
 
-    private val version23 = version22.dropLast(1) + listOf(
+    internal val version23 = version22.dropLast(1) + listOf(
         "ALTER TABLE offline_copy ADD COLUMN eligible_since INTEGER",
         "ALTER TABLE chapter_completion ADD COLUMN rereading INTEGER NOT NULL DEFAULT 0 CHECK (rereading IN (0, 1))",
         "UPDATE offline_copy SET eligible_since = 77 WHERE id LIKE '0%'",

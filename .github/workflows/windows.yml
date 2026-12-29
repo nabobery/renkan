@@ -3,6 +3,8 @@ name: Windows
 on:
   pull_request:
     paths:
+      - .github/scripts/RenkanWindows.psm1
+      - .github/scripts/check_library_upgrade.py
       - .github/workflows/windows.yml
       - desktopApp/**
       - gradle/**
@@ -13,6 +15,8 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/scripts/RenkanWindows.psm1
+      - .github/scripts/check_library_upgrade.py
       - .github/workflows/windows.yml
       - desktopApp/**
       - gradle/**
@@ -33,7 +37,12 @@ jobs:
   desktop:
     name: Windows package and launch
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # The first MSI, then the upgrade. They differ only in version.
+      FIRST_VERSION: 1.0.0
+      UPGRADE_VERSION: 1.0.1
+      PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
     defaults:
       run:
         shell: pwsh
@@ -55,126 +64,131 @@ jobs:
           cache-provider: basic
           validate-wrappers: true
 
-      - name: Test and package
-        run: ./gradlew.bat --console=plain :shared:jvmTest :desktopApp:packageMsi
-
-      - name: Install the package
+      - name: Test, package the first MSI and write a library to upgrade
         run: |
-          $msi = Get-ChildItem desktopApp/build/compose/binaries/main/msi -Filter *.msi | Select-Object -First 1
-          if (-not $msi) { throw 'No MSI was produced' }
-          $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$env:RUNNER_TEMP\renkan-install.log`"" -Wait -PassThru
-          if ($install.ExitCode -ne 0) {
-            Get-Content "$env:RUNNER_TEMP\renkan-install.log" -Tail 50
-            throw "msiexec exited with $($install.ExitCode)"
-          }
+          $work = Join-Path $env:RUNNER_TEMP 'renkan'
+          ./gradlew.bat --console=plain "-Prenkan.packageVersion=$env:FIRST_VERSION" "-Prenkan.upgradeFixture=$work\library-v23.db" `
+            :shared:jvmTest :desktopApp:packageMsi :shared:writeLibraryUpgradeFixture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $msi = @(Get-ChildItem desktopApp/build/compose/binaries/main/msi -Filter *.msi)
+          if ($msi.Count -ne 1) { throw "Packaging produced $($msi.Count) MSIs, not 1" }
+          Copy-Item $msi[0].FullName (Join-Path $work 'first.msi')
 
-      - name: Launch and quit the installed app
+      - name: Package the upgrade MSI
+        run: |
+          ./gradlew.bat --console=plain "-Prenkan.packageVersion=$env:UPGRADE_VERSION" :desktopApp:packageMsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $msi = @(Get-ChildItem desktopApp/build/compose/binaries/main/msi -Filter *.msi)
+          if ($msi.Count -ne 1) { throw "Packaging produced $($msi.Count) MSIs, not 1" }
+          Copy-Item $msi[0].FullName (Join-Path $env:RUNNER_TEMP 'renkan\upgrade.msi')
+
+      - name: Record the packages
         shell: powershell
         run: |
-          $exe = Join-Path $env:ProgramFiles 'Renkan\Renkan.exe'
-          if (-not (Test-Path $exe)) {
-            $exe = Get-ChildItem $env:ProgramFiles, $env:LOCALAPPDATA -Recurse -Filter Renkan.exe -ErrorAction SilentlyContinue |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $exe) { throw 'Renkan.exe was not installed' }
-          Write-Host "Launching $exe"
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          $work = Get-RenkanWork
+          $first = Get-RenkanPackage (Join-Path $work 'first.msi')
+          $upgrade = Get-RenkanPackage (Join-Path $work 'upgrade.msi')
+          if ($first.Version -ne $env:FIRST_VERSION) { throw "The first MSI has version $($first.Version), not $env:FIRST_VERSION" }
+          if ($upgrade.Version -ne $env:UPGRADE_VERSION) { throw "The upgrade MSI has version $($upgrade.Version), not $env:UPGRADE_VERSION" }
+          if ($first.ProductCode -eq $upgrade.ProductCode) { throw 'Both MSIs have the same product code, so Windows Installer cannot upgrade one to the other' }
 
-          Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
-          using System;
-          using System.Drawing;
-          using System.Runtime.InteropServices;
+          $revision = git rev-parse HEAD
+          $built = if ($env:PULL_REQUEST_HEAD) { "``$revision``, the merge of pull request head ``$env:PULL_REQUEST_HEAD``" } else { "``$revision``" }
+          $os = Get-CimInstance Win32_OperatingSystem
+          $jdk = Get-Content (Join-Path $env:JAVA_HOME 'release') | ConvertFrom-StringData
+          $java = "$($jdk.IMPLEMENTOR) JDK $($jdk.JAVA_RUNTIME_VERSION)" -replace '"', ''
+          @(
+            '## Windows packages'
+            ''
+            "Built from $built on $($os.Caption) $($os.Version) ($env:ImageOS image $env:ImageVersion), $env:RUNNER_ARCH ($env:PROCESSOR_ARCHITECTURE), with $java."
+            ''
+            '| MSI | Version | SHA-256 | Product code |'
+            '| --- | --- | --- | --- |'
+            "| First | $($first.Version) | ``$($first.Sha256)`` | ``$($first.ProductCode)`` |"
+            "| Upgrade | $($upgrade.Version) | ``$($upgrade.Sha256)`` | ``$($upgrade.ProductCode)`` |"
+            ''
+            "Both carry upgrade code ``$($first.UpgradeCode)``."
+            ''
+          ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $first, $upgrade | Format-List | Out-String | Write-Host
 
-          public static class WindowPixels {
-              [StructLayout(LayoutKind.Sequential)]
-              struct Rect { public int Left, Top, Right, Bottom; }
+      - name: Install the first MSI
+        shell: powershell
+        run: |
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          $work = Get-RenkanWork
+          Assert-NothingInstalled
+          Invoke-Msiexec '/i' (Join-Path $work 'first.msi') (Join-Path $work 'install-first.log')
+          Assert-OnlyInstalled (Get-RenkanPackage (Join-Path $work 'first.msi'))
 
-              [DllImport("user32.dll")]
-              static extern bool GetWindowRect(IntPtr window, out Rect rect);
+      - name: Launch the first version on a new library and quit
+        shell: powershell
+        run: |
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          if (Test-Path (Get-RenkanDataDirectory)) { throw 'A Renkan library exists before the first launch' }
+          Invoke-RenkanLaunch -Label first-new-library -CheckWindowContent -ExpectLibraryOpen
+          $fresh = Save-LibrarySnapshot (Get-RenkanLibrary) 'new-library'
+          Invoke-LibraryCheck fresh $fresh
 
-              static bool Near(Color c, int r, int g, int b) {
-                  return Math.Abs(c.R - r) <= 12 && Math.Abs(c.G - g) <= 12 && Math.Abs(c.B - b) <= 12;
-              }
+      - name: Give the first version a version 23 library, launch it and quit
+        shell: powershell
+        run: |
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          $work = Get-RenkanWork
+          $seed = Join-Path $work 'library-v23.db'
+          $seedSnapshot = Save-LibrarySnapshot $seed 'seed'
+          # Start again from a populated library that an earlier Renkan wrote, in place of the new one.
+          Remove-Item (Get-RenkanDataDirectory) -Recurse -Force
+          $null = New-Item -ItemType Directory (Get-RenkanDataDirectory)
+          Copy-Item $seed (Get-RenkanLibrary)
 
-              // Returns the brand background, vermilion bookmark and total pixel counts of the window.
-              public static int[] Count(IntPtr window) {
-                  Rect rect;
-                  GetWindowRect(window, out rect);
-                  int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
-                  using (var bitmap = new Bitmap(width, height))
-                  using (var graphics = Graphics.FromImage(bitmap)) {
-                      graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, bitmap.Size);
-                      int background = 0, vermilion = 0;
-                      for (int y = 0; y < height; y++) {
-                          for (int x = 0; x < width; x++) {
-                              Color c = bitmap.GetPixel(x, y);
-                              if (Near(c, 0xFF, 0xF8, 0xE9) || Near(c, 0x17, 0x19, 0x20)) background++;
-                              else if (Near(c, 0xFF, 0x50, 0x33)) vermilion++;
-                          }
-                      }
-                      return new[] { background, vermilion, width * height };
-                  }
-              }
-          }
-          '@
+          Invoke-RenkanLaunch -Label first-upgraded-library -ExpectLibraryOpen
+          $after = Save-LibrarySnapshot (Get-RenkanLibrary) 'after-first'
+          Invoke-LibraryCheck upgraded $seedSnapshot $after (Join-Path $work 'new-library.json')
 
-          function Get-RenkanWindow {
-            Get-Process Renkan -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'Renkan' } | Select-Object -First 1
-          }
+      - name: Install the upgrade over the first version
+        shell: powershell
+        run: |
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          $work = Get-RenkanWork
+          Invoke-Msiexec '/i' (Join-Path $work 'upgrade.msi') (Join-Path $work 'install-upgrade.log')
+          Assert-OnlyInstalled (Get-RenkanPackage (Join-Path $work 'upgrade.msi'))
 
-          Start-Process -FilePath $exe
-          try {
-            $deadline = (Get-Date).AddSeconds(90)
-            do {
-              Start-Sleep -Seconds 2
-              $window = Get-RenkanWindow
-              if (-not $window -and -not (Get-Process Renkan -ErrorAction SilentlyContinue)) { throw 'Renkan exited before showing a window' }
-            } until ($window -or (Get-Date) -gt $deadline)
-            if (-not $window) { throw 'No window titled Renkan appeared within 90 seconds' }
+      - name: Launch the upgrade on the library and quit
+        shell: powershell
+        run: |
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          $work = Get-RenkanWork
+          Invoke-RenkanLaunch -Label upgrade -ExpectLibraryOpen
+          $after = Save-LibrarySnapshot (Get-RenkanLibrary) 'after-upgrade'
+          Invoke-LibraryCheck upgraded (Join-Path $work 'seed.json') $after (Join-Path $work 'new-library.json')
+          # The first version already settled the library, so the upgrade has nothing to change.
+          Invoke-LibraryCheck unchanged (Join-Path $work 'after-first.json') $after
+          (Get-FileHash (Get-RenkanLibrary) -Algorithm SHA256).Hash | Out-File (Join-Path $work 'library-before-uninstall.sha256') -Encoding ascii
 
-            Start-Sleep -Seconds 10
-            $window = Get-RenkanWindow
-            if (-not $window) { throw 'The Renkan window closed after it appeared' }
-            if (-not $window.Responding) { throw 'The Renkan window stopped responding' }
-            Write-Host 'The Renkan window is open and responding'
+      - name: Uninstall and check the library stays
+        shell: powershell
+        run: |
+          Import-Module ./.github/scripts/RenkanWindows.psm1
+          $work = Get-RenkanWork
+          $upgrade = Get-RenkanPackage (Join-Path $work 'upgrade.msi')
+          Invoke-Msiexec '/x' $upgrade.ProductCode (Join-Path $work 'uninstall.log')
+          Assert-NothingInstalled
+          $installed = Join-Path $env:ProgramFiles 'Renkan'
+          if (Test-Path (Join-Path $installed 'Renkan.exe')) { throw "Renkan.exe is still in $installed after uninstalling" }
+          if (Test-Path $installed) { Write-Host "::warning::Uninstalling left $installed behind: $((Get-ChildItem $installed -Recurse -Name) -join ', ')" }
 
-            $counts = $null
-            try {
-              $counts = [WindowPixels]::Count($window.MainWindowHandle)
-            } catch {
-              Write-Host "::warning::Could not capture the window to check its content: $($_.Exception.Message)"
-            }
-            if ($counts) {
-              Write-Host "Brand background pixels: $($counts[0]) of $($counts[2]); vermilion pixels: $($counts[1])"
-              if ($counts[0] -lt $counts[2] / 3) { throw 'The window does not show the Renkan background' }
-              if ($counts[1] -lt 50) { throw 'The window does not show the Renkan logo' }
-            }
-
-            # Closing the window quits as a person would: the library closes, the lock is released and the process exits with 0.
-            $renkan = Get-RenkanWindow
-            if (-not $renkan) { throw 'The Renkan window closed before it was asked to' }
-            # The exit code of a process found with Get-Process can only be read if its handle was opened before it ended.
-            $null = $renkan.Handle
-            if (-not $renkan.CloseMainWindow()) { throw 'Could not ask the Renkan window to close' }
-            if (-not $renkan.WaitForExit(60000)) { throw 'Renkan did not quit within 60 seconds of its window closing' }
-            if ($renkan.ExitCode -ne 0) { throw "Renkan quit with exit code $($renkan.ExitCode)" }
-            # The launcher may run Renkan as its own child process and exit only after that child does.
-            $deadline = (Get-Date).AddSeconds(30)
-            while ((Get-Process Renkan -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
-            if (Get-Process Renkan -ErrorAction SilentlyContinue) { throw 'A Renkan process was still running 30 seconds after the app quit' }
-
-            $lock = Join-Path $env:LOCALAPPDATA 'Renkan\library.lock'
-            if (-not (Test-Path $lock)) { throw "Renkan left no lock file at $lock" }
-            $stream = [System.IO.File]::Open($lock, 'Open', 'ReadWrite', 'ReadWrite')
-            try {
-              $stream.Lock(0, 1)
-              $stream.Unlock(0, 1)
-            } finally {
-              $stream.Dispose()
-            }
-            Write-Host 'Renkan quit with exit code 0 and library.lock is free'
-          } finally {
-            Get-Process Renkan -ErrorAction SilentlyContinue | Stop-Process -Force
-          }
+          $library = Get-RenkanLibrary
+          if (-not (Test-Path $library)) { throw "Uninstalling removed the library at $library" }
+          $before = (Get-Content (Join-Path $work 'library-before-uninstall.sha256')).Trim()
+          if ((Get-FileHash $library -Algorithm SHA256).Hash -ne $before) { throw 'Uninstalling changed the library' }
+          Write-Host "The library at $library is unchanged after uninstalling"
+          @(
+            '## Upgrade'
+            ''
+            "Installed $env:FIRST_VERSION, opened a new library, then a version 23 library, installed $env:UPGRADE_VERSION over it as the only Renkan installed, opened the library again and uninstalled, leaving the library unchanged."
+          ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload test reports
         if: failure()
@@ -182,4 +196,16 @@ jobs:
         with:
           name: test-reports
           path: shared/build/test-results/**/*.xml
+          retention-days: 7
+
+      - name: Upload installer logs, window captures and library snapshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-upgrade
+          path: |
+            ${{ runner.temp }}/renkan/*.log
+            ${{ runner.temp }}/renkan/*.png
+            ${{ runner.temp }}/renkan/*.json
+          if-no-files-found: ignore
           retention-days: 7

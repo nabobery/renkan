@@ -321,6 +321,8 @@ fun RenkanApp(
                             onPreviousChapter = state.adjacentChapter(reader.chapterId, forward = false)?.let { { library.openAdjacentChapter(reader.chapterId, forward = false) } },
                             onNextChapter = state.adjacentChapter(reader.chapterId, forward = true)?.let { { library.openAdjacentChapter(reader.chapterId, forward = true) } },
                             questionOpen = state.question != null,
+                            fromSource = state.editionOf(reader.chapterId)?.fromSource == true,
+                            readsSources = state.readsSources,
                             onUseNewPages = { library.useNewPages(reader.chapterId) },
                             onDownloadAgain = { library.downloadAgain(reader.chapterId) },
                             downloadingAgain = state.downloadAgain?.takeIf { it.chapterId == reader.chapterId }?.pending == true,
@@ -329,9 +331,9 @@ fun RenkanApp(
                     )
                 }
                 if (libraryQuestions) state.question?.let { QuestionDialog(it) }
-            } else if (storage != null && shown == HomeRoute.Storage) {
+            } else if (library != null && storage != null && shown == HomeRoute.Storage) {
                 backHandler(true, back)
-                key(storage) { DownloadStorageScreen(storage, onBack = back) }
+                key(storage) { DownloadStorageScreen(storage, readsSources = library.state.collectAsState().value.readsSources, onBack = back) }
             } else if (paired != null && showingBackup) {
                 key(paired, library, visit) {
                     backHandler(true, leaveBackup)
