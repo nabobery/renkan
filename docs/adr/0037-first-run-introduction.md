@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The welcome can run on its own. The app does not show it yet.
+Proposed. Android supplies the controller, and the app root shows the welcome on a device where setup was never completed.
 
 ## Context
 

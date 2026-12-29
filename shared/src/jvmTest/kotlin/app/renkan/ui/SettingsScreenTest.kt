@@ -7,6 +7,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
@@ -24,6 +25,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
+import app.renkan.library.NotificationStatus
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
@@ -40,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -56,10 +59,14 @@ class SettingsScreenTest {
     private val schedule = "Scheduled refresh"
     private val refreshNetwork = "Only on unmetered networks"
     private val battery = "Only when the battery isn't low"
+    private val refreshNotificationsOff = "Refresh notifications are off"
+    private val openNotificationSettings = "Open settings"
 
     private fun withSettings(
         pauseOnly: Boolean = false,
         fontScale: Float = 1f,
+        notificationStatus: MutableStateFlow<NotificationStatus>? = null,
+        onOpenNotificationSettings: () -> Unit = {},
         beforeAccess: suspend () -> Unit = {},
         onDownload: suspend () -> Unit = {},
         onRefresh: suspend () -> Unit = {},
@@ -94,7 +101,12 @@ class SettingsScreenTest {
                     val saved = rememberSaveableStateHolder()
                     if (showingApp.value) saved.SaveableStateProvider("app") {
                         CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
-                            RenkanApp(library = library, settings = settings)
+                            RenkanApp(
+                                library = library,
+                                settings = settings,
+                                notificationStatus = notificationStatus,
+                                onOpenNotificationSettings = onOpenNotificationSettings,
+                            )
                         }
                     }
                 }
@@ -458,5 +470,45 @@ class SettingsScreenTest {
         toggle(pause, true)
         assertEquals(true, db.readSetting(DeviceSetting.DownloadsPaused))
         assertEquals(listOf("downloads"), calls)
+    }
+
+    @Test
+    fun mutedRefreshNotificationsOfferTheSystemSettings() {
+        val status = MutableStateFlow(NotificationStatus.RefreshOff)
+        var opened = 0
+        withSettings(notificationStatus = status, onOpenNotificationSettings = { opened++ }) {
+            onNodeWithText(refreshNotificationsOff).assertIsDisplayed()
+            onNodeWithText("Scheduled refresh updates won't show outside the app.").assertIsDisplayed()
+            onNodeWithText(refreshNotificationsOff).assertHeightIsAtLeast(48.dp)
+            onNodeWithText(openNotificationSettings).assertHeightIsAtLeast(48.dp).performClick()
+            assertEquals(1, opened)
+
+            val shown = mapOf(
+                NotificationStatus.Off to true,
+                NotificationStatus.On to false,
+                NotificationStatus.DownloadsOff to false,
+                NotificationStatus.NotApplicable to false,
+            )
+            for ((next, visible) in shown) {
+                status.value = next
+                waitForIdle()
+                if (visible) {
+                    onNodeWithText(refreshNotificationsOff).assertIsDisplayed()
+                    onNodeWithText(openNotificationSettings).assertIsDisplayed()
+                } else {
+                    onNodeWithText(refreshNotificationsOff).assertDoesNotExist()
+                    onNodeWithText(openNotificationSettings).assertDoesNotExist()
+                }
+            }
+            onNodeWithText(schedule).assertIsOff()
+            assertEquals(1, opened)
+        }
+    }
+
+    @Test
+    fun theDefaultLauncherShowsNoRefreshNotificationWarning() = withSettings {
+        onNodeWithText("Library refresh").assertExists()
+        onNodeWithText(refreshNotificationsOff).assertDoesNotExist()
+        onNodeWithText(openNotificationSettings).assertDoesNotExist()
     }
 }
