@@ -68,7 +68,7 @@ The service always kept App Sandbox. The mask adds 1 for JIT, 2 for unsigned exe
 | 4 | No Java reply. XPC was interrupted, and the cause was not measured. |
 | 5, 6, 7 | PASS. Java verified the embedded runtime and read its java.base module list. |
 
-The runner now counts a mask as failed only when Java replies with a startup status or a load error. A trial without a Java reply is inconclusive, and the runner stops instead of choosing a minimum. A rerun therefore needs evidence for mask 4 before mask 5 can be shown to be the minimum.
+The runner now counts a mask as failed only when Java replies with a startup status or a load error. A trial without a Java reply is inconclusive. The runner chooses a passing mask only when every mask with fewer entitlements failed, and otherwise stops. A rerun therefore needs evidence for mask 4 before mask 5 can be shown to be the minimum.
 
 The fresh JVMs reported A, B, A, B, A in distinct processes. Time from dlopen through JNI_CreateJavaVM was 20.759, 20.239, 20.608, 34.639 and 20.131 ms. Median 20.608 ms. These are cold process starts with potentially warm filesystem caches. They exclude XPC startup and the Java call.
 
