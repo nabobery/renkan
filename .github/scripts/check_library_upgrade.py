@@ -19,9 +19,14 @@ from pathlib import Path
 
 SCHEMA_SOURCE = Path(__file__).resolve().parents[2] / "shared/src/commonMain/kotlin/app/renkan/library/storage/LibrarySchema.kt"
 
-# Tables the app settles against the files it finds whenever its window shows: downloads whose pages are missing
-# or that were being deleted. Their rows may change or go, but none may appear.
-SETTLED_AT_LAUNCH = {"offline_copy", "offline_page"}
+# Tables the app settles against the files it finds whenever its window shows, with the columns it may change on a row
+# it keeps. OfflineStore.reconcile deletes the pages of downloads whose files are missing and forgets downloads that
+# were being deleted. SqlOfflineCopies then sets a kept download's state, account and eligibility again by the pages
+# it has left. Rows may go, but none may appear, and no other column of a kept row may change.
+SETTLED_AT_LAUNCH = {
+    "offline_copy": {"state", "account_token", "eligible_since"},
+    "offline_page": set(),
+}
 
 # Table and index structure, as LibraryMigrationTest's schemaOf compares it.
 SCHEMA_SQL = (
@@ -116,6 +121,23 @@ def projected(table, columns):
     return [[row[i] for i in indexes] for row in table["rows"]]
 
 
+def settled_problems(name, columns, keys, before_rows, after_rows, changeable):
+    """What is wrong with the rows of a table the app settles: a row that appeared, or a kept row whose fixed columns changed."""
+    key_columns = keys or columns
+    key = lambda row: json.dumps([row[columns.index(column)] for column in key_columns])
+    before = {key(row): row for row in before_rows}
+    problems = []
+    for row in after_rows:
+        earlier = before.get(key(row))
+        if earlier is None:
+            problems.append(f"A row appeared in {name}: {row}")
+            continue
+        changed = [column for i, column in enumerate(columns) if row[i] != earlier[i] and column not in changeable]
+        if changed:
+            problems.append(f"Row {key(row)} of {name} changed {changed}: {earlier} became {row}")
+    return problems
+
+
 def upgraded(seed_path, after_path, fresh_path):
     seed, after, new = load(seed_path), load(after_path), load(fresh_path)
     version = current_version()
@@ -138,11 +160,7 @@ def upgraded(seed_path, after_path, fresh_path):
             continue
         before_rows, after_rows = table["rows"], projected(later, table["columns"])
         if name in SETTLED_AT_LAUNCH:
-            keys = table["keys"] or table["columns"]
-            key = lambda row: json.dumps([row[table["columns"].index(column)] for column in keys])
-            appeared = sorted({key(row) for row in after_rows} - {key(row) for row in before_rows})
-            if appeared:
-                problems.append(f"Rows appeared in {name}: {appeared}")
+            problems += settled_problems(name, table["columns"], table["keys"], before_rows, after_rows, SETTLED_AT_LAUNCH[name])
             if after_rows != before_rows:
                 changed += 1
                 print(f"{name}: {len(before_rows)} rows before, {len(after_rows)} after, settled by the app at launch")
@@ -171,8 +189,6 @@ def report(problems, success):
 
 
 def main(argv):
-    # A Windows runner's pipes default to its ANSI code page, which cannot show every title.
-    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     commands = {"snapshot": (snapshot, 2), "fresh": (fresh, 1), "upgraded": (upgraded, 3), "unchanged": (unchanged, 2)}
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][1]:
         print(__doc__, file=sys.stderr)
@@ -188,4 +204,6 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    # A Windows runner's pipes default to its ANSI code page, which cannot show every title.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main(sys.argv))
