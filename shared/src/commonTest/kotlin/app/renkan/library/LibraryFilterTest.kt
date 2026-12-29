@@ -32,6 +32,20 @@ class LibraryFilterTest {
     )
 
     @Test
+    fun historyNeedsSourceAccessOnlyForAListedChapterWithoutLocalPages() {
+        val file = entry(standard)
+        val listed = file.copy(unlisted = false)
+        for (readsSources in listOf(true, false)) {
+            assertEquals(true, file.canOpen(readsSources))
+            assertEquals(readsSources, listed.canOpen(readsSources))
+            assertEquals(false, listed.copy(unlisted = true).canOpen(readsSources))
+            assertEquals(false, file.copy(disconnected = true).canOpen(readsSources))
+            assertEquals(true, listed.copy(downloaded = true).canOpen(readsSources))
+            assertEquals(true, listed.copy(unlisted = true, downloaded = true).canOpen(readsSources))
+        }
+    }
+
+    @Test
     fun editionsOfHiddenCategoriesAreListedOnlyWhenTheirCategoryIsChosen() {
         assertEquals(listOf(standard, plain), state.editionsFor(LibraryFilter.All))
         assertEquals(listOf(standard), state.editionsFor(LibraryFilter.Favorites))

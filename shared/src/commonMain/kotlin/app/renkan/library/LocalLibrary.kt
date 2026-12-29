@@ -18,6 +18,7 @@ import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.ChapterReader
 import kotlinx.coroutines.flow.StateFlow
@@ -86,7 +87,8 @@ interface LocalLibrary {
 
     /**
      * Opens the chapter after [from] in its edition's order when [forward], or the one before it,
-     * in place of [from], keeping the layout it is read in. The next chapter opens at its start and
+     * in place of [from], keeping the layout it is read in unless the edition has a layout chosen for
+     * it with [setReadingLayout], which comes first. The next chapter opens at its start and
      * the previous one at its end. Neither saves a place or counts as read until the person moves.
      * Does nothing unless [from] is the open chapter and has such a neighbour, so a request made
      * for a chapter that was already left changes nothing.
@@ -110,6 +112,15 @@ interface LocalLibrary {
     fun useNewDownloadPages(chapterId: ChapterId) = Unit
 
     fun setFavorite(editionId: EditionId, favorite: Boolean)
+
+    /**
+     * Makes [layout] the one [editionId]'s chapters open with on this device, or forgets the chosen one when it is null,
+     * so they open as ADR 0044 orders. Reading progress, history and the layout saved with each chapter's place stay, and
+     * a chapter open now keeps its layout. The layout never goes into a backup or an export. [LibraryEdition.readingLayout]
+     * shows [layout] at once, and chapters open with it while the change waits to be saved, so a next choice can build on
+     * what the listing shows. A change that can't be saved is forgotten, and the listing shows the stored layout again.
+     */
+    fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) = Unit
 
     fun setBookmark(chapterId: ChapterId, bookmarked: Boolean)
 
@@ -343,6 +354,8 @@ data class LibraryEdition(
     val importedSource: SourceInstanceId? = null,
     /** Whether a file is bound to the edition or to one of its chapters, so linking it a source would lose it. */
     val hasFile: Boolean = false,
+    /** The layout the person chose for the edition's chapters on this device, or null when they chose none. */
+    val readingLayout: ReadingLayout? = null,
 ) {
     val fromSource: Boolean get() = sourceName != null
 }
@@ -441,9 +454,15 @@ data class LibraryHistoryEntry(
     val imported: Boolean = false,
     /** Whether every page of the chapter is downloaded, so it opens also when it is [disconnected] or [unlisted]. */
     val downloaded: Boolean = false,
-    /** The chapter's source listed it before and no longer does. */
-    val unlisted: Boolean = false,
-)
+    /** True if the source dropped the chapter, false if it still lists it, null when no source listing applies. */
+    val unlisted: Boolean? = null,
+) {
+    fun canOpen(readsSources: Boolean): Boolean = when {
+        downloaded -> true
+        disconnected || unlisted == true -> false
+        else -> unlisted == null || readsSources
+    }
+}
 
 enum class ChapterAvailability {
     /** Not read since the app started. */

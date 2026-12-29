@@ -244,6 +244,17 @@ class LinkedListingStorageTest {
     }
 
     @Test
+    fun historyNeedsNoSourceForAChapterWithAFileBinding() = libraryTest { path ->
+        val edition = linked(path, book("B3"))
+        val chapter = keys(path, edition).entries.single { it.value == book("B3") }.key
+        rawExecute(path, "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('bound', 'local/kept', '${chapter.value}')")
+
+        val row = withLibrary(path) { db -> db.read { it.display.history(10, includeHidden = true).single() } }
+        assertEquals(chapter, row.chapterId)
+        assertNull(row.unlisted)
+    }
+
+    @Test
     fun historySaysWhichChaptersCanOpen() = libraryTest { path ->
         val edition = linked(path, book("B1"), book("B2"))
         val ids = keys(path, edition)
@@ -261,6 +272,7 @@ class LinkedListingStorageTest {
 
         assertEquals(listOf(book("B1"), book("B2"), book("B3")), history.map { ids.getValue(it.chapterId) })
         // The chapter the source lists now opens without pages, and the two that cannot open are named apart.
+        assertEquals(listOf(false, true, null), history.map { it.unlisted })
         assertEquals(listOf(false, true, true), history.map { it.disconnected })
         assertEquals(1, withRawConnection(path) { it.long("SELECT count(*) FROM manifest_revision WHERE chapter_id = '${byKey.getValue(book("B2")).value}'") })
     }
