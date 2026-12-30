@@ -149,6 +149,11 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
         require(!data.transfer(false, &header, sizeof(header), GetTickCount64() + 200), "unexpected data");
         std::cout << "cancelled read\n";
     } else if (mode != "kill" && mode != "scratch") {
+        if (mode == "after-reply") {
+            char ack = '!';
+            require(control.transfer(true, &ack, 1, deadline), "reply acknowledgement timeout");
+            std::cout << "reply acknowledged\n";
+        }
         DWORD exitWait = mode == "crash" ? 30000 : 5000;
         require(WaitForSingleObject(process, exitWait) == WAIT_OBJECT_0, "exit timeout");
         DWORD status;
@@ -258,7 +263,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess, directory);
     } catch (...) {
         reap(owner, pi.hProcess);
-        if (mode == "scratch") reportScratchSize(directory);
+        if (mode == "scratch" || mode == "after-reply") reportScratchSize(directory);
         throw;
     }
     reap(owner, pi.hProcess);
@@ -286,7 +291,7 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
-            mode == "fail-profile" ||
+            mode == "after-reply" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";

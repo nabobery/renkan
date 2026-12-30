@@ -403,8 +403,9 @@ def dump_snapshot(roots):
     return dumps, inaccessible
 
 
-def scratch_test():
-    code, log = launch("scratch")
+def scratch_test(mode="scratch"):
+    code, log = launch(mode)
+    name = mode + " cutoff"
     poll = re.search(r"^write limit exceeded at (\d+) bytes$", log, re.MULTILINE)
     file = re.search(r"^scratch file bytes=(\d+)$", log, re.MULTILINE)
     limit = 1024 * 1024
@@ -413,9 +414,11 @@ def scratch_test():
         detail = (f"first over-limit job poll {writes} bytes ({writes - limit} over), "
                   f"final file {size} bytes ({max(0, size - limit)} over), {timing(log)}")
         passed = code != 0 and writes > limit and "active=0 exit=77" in log and clean()
-        row("scratch cutoff", passed, detail)
+        if mode == "after-reply":
+            passed = passed and "reply acknowledged" in log[:poll.start()]
+        row(name, passed, detail)
     else:
-        row("scratch cutoff", False, log[-400:])
+        row(name, False, log[-400:])
 
 
 def crash_and_lifecycle():
@@ -526,6 +529,7 @@ def run_suite():
         limited = confined("lpac", fixture)
         compare(before, ordinary, limited)
     scratch_test()
+    scratch_test("after-reply")
     crash_and_lifecycle()
 
 

@@ -90,6 +90,13 @@ public final class Probe {
         }
     }
 
+    private static void fillScratch() throws IOException {
+        try (var file = Files.newOutputStream(Path.of("large"))) {
+            byte[] chunk = new byte[65536];
+            for (int i = 0; i < 32; i++) file.write(chunk);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         System.load(Path.of("..", "image", "checks.dll").toAbsolutePath().normalize().toString());
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -113,15 +120,15 @@ public final class Probe {
         if (mode.equals("junction")) win32("junction", junction());
         if (mode.equals("printing")) record("print", "A\033\r\t\u007fB");
         byte[] data = report.toString().getBytes(StandardCharsets.UTF_8);
-        if (mode.equals("scratch")) {
-            try (var file = Files.newOutputStream(Path.of("large"))) {
-                byte[] chunk = new byte[65536];
-                for (int i = 0; i < 32; i++) file.write(chunk);
-            }
-        }
+        if (mode.equals("scratch")) fillScratch();
         out.writeInt(mode.equals("oversize") ? Integer.MAX_VALUE : data.length);
         if (!mode.equals("oversize")) out.write(data);
         out.flush();
+        if (mode.equals("after-reply")) {
+            if (in.read() != '!') throw new IOException("missing reply acknowledgement");
+            fillScratch();
+            in.read();
+        }
         if (mode.equals("crash")) crash();
         if (mode.equals("oversize") || mode.equals("stall") || mode.equals("scratch") || mode.equals("readonly-file")) {
             in.read();

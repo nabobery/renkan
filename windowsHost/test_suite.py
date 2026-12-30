@@ -39,6 +39,15 @@ class EvidenceTest(unittest.TestCase):
             suite.scratch_test()
         self.assertEqual(suite.results[0][1], "FAIL")
 
+    def test_exit_wait_requires_cutoff_after_acknowledgement(self):
+        poll = "write limit exceeded at 1200000 bytes\n"
+        ack = "reply acknowledged\n"
+        for log, expected in ((ack, "FAIL"), (poll + ack, "FAIL"), (ack + poll, "PASS")):
+            log += "reap 1 ms active=0 exit=77\nscratch file bytes=1200000\n"
+            with patch.object(suite, "launch", return_value=(1, log)), patch.object(suite, "clean", return_value=True):
+                suite.scratch_test("after-reply")
+            self.assertEqual(suite.results[-1][:2], ("after-reply cutoff", expected))
+
     def test_dump_in_removed_session_is_visible(self):
         log = ("crash=armed\nHotSpot fatal exception 0xE0524B4E in checks.dll\n"
                "reap 1 ms active=0 exit=1\nsession dump found\n")
