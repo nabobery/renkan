@@ -339,7 +339,22 @@ class SourceSearchTest {
     }
 
     @Test
-    fun aTimeoutInsideTheSourceIsAFailureRatherThanACancellation() = runBlocking {
+    fun aCancelledCallIsQuietAndResumingDoesNotRepeatIt() = searching {
+        search.search("seed", listOf(HOME))
+        val call = host.calls.receive()
+        host.fail(call, CancellationException("cancelled by the caller"))
+        settled()
+        assertEquals(PageStatus.Cancelled, results(HOME).status)
+        search.resume()
+        assertEquals(PageStatus.Cancelled, results(HOME).status)
+        search.retry(HOME)
+        assertEquals(call, host.calls.receive())
+        host.answer(call, "a")
+        until(HOME, PageStatus.Complete)
+    }
+
+    @Test
+    fun aTimeoutInsideTheSourceIsReportedSeparately() = runBlocking {
         withTimeout(TIMEOUT) {
             val scope = CoroutineScope(coroutineContext + SupervisorJob())
             val search = SourceSearch<Instance, Title>(scope, Title::key) { _, _, _ ->
@@ -348,7 +363,7 @@ class SourceSearchTest {
             search.search("q", listOf(HOME))
             scope.coroutineContext.job.children.toList().joinAll()
 
-            assertIs<PageStatus.Failed>(search.state.value.sources.single().status)
+            assertEquals(PageStatus.TimedOut, search.state.value.sources.single().status)
             scope.cancel()
         }
     }

@@ -19,6 +19,7 @@ import app.renkan.library.access.GrantStore
 import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
+import app.renkan.library.access.LocationTimeout
 import app.renkan.library.access.TreeAccess
 import app.renkan.library.access.TreeJournal
 import app.renkan.library.access.TreePermissions
@@ -98,6 +99,7 @@ import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
 import app.renkan.source.SourceFailure
 import app.renkan.source.explanation
+import app.renkan.source.sourceProblem
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -1520,8 +1522,9 @@ class LibraryController internal constructor(
         }
         // New pages come from the source, and the download of the earlier ones stays as it is.
         if (replacing == null) loadDownloaded(chapterId, carried, stored)?.let { return it }
-        // A source that no longer lists the chapter is asked nothing of it, so only a complete download opens it.
-        if (stored.listed == false) throw DownloadUnavailableException()
+        if (stored.listed != null && (!stored.listed || remoteChapters == null)) {
+            throw DownloadUnavailableException(listed = stored.listed)
+        }
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
@@ -1544,15 +1547,16 @@ class LibraryController internal constructor(
     /**
      * [chapterId] read from its download of the current revision, or null when it has none that can be read now. The
      * pages it lacks come from its source while the source lists the chapter, which is checked again before each request.
-     * One the source no longer lists asks it nothing, so it opens only when every page is in the download as the store
-     * leased it.
+     * Without an available source, every page must be in the download when the store leases it.
      */
     private suspend fun loadDownloaded(chapterId: ChapterId, carried: CarriedLayout?, stored: StoredChapter): LoadedChapter? {
         val copy = stored.copy ?: return null
         val current = stored.revisions.last()
-        val listed = stored.listed != false
-        val remote = remoteChapters?.takeIf { listed }
-        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } }, wholeOnly = !listed) ?: return null
+        val remote = remoteChapters?.takeIf { stored.listed != false }
+        val pages = offline?.open(
+            copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } },
+            wholeOnly = remote == null,
+        ) ?: return null
         try {
             return loadChapter(chapterId, carried, stored, ChapterOrigin.Download(pages)) { pages }
         } catch (failure: Throwable) {
@@ -2020,7 +2024,8 @@ class LibraryController internal constructor(
         is CategoryNameTakenException -> "A category named “${failure.name}” already exists."
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
         // Before files, since a source that did not answer fails as an IOException too.
-        is SourceFailure -> failure.problem.explanation()
+        is SourceFailure -> failure.sourceProblem().explanation()
+        is LocationTimeout -> failure.notice
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
     }

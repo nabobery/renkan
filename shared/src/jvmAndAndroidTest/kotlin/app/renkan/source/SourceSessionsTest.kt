@@ -57,6 +57,17 @@ class SourceSessionsTest {
     fun cleanUp() = scope.cancel()
 
     @Test
+    fun cancellationInsideStartDoesNotStartAnotherProcess() = runBlocking {
+        var attempts = 0
+        runner.starting = { if (++attempts == 1) throw CancellationException("Stopped") }
+        val sessions = sessions()
+        assertFailsWith<CancellationException> { sessions.source("a") }
+        assertEquals(1, attempts)
+        assertTrue(runner.started.isEmpty())
+        sessions.source("a").close()
+    }
+
+    @Test
     fun usersOfOneSourceShareItAndItStaysForTheNext() = runBlocking {
         val sessions = sessions()
         val first = sessions.source("a")

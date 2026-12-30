@@ -49,10 +49,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -228,6 +230,38 @@ class SourceGatewayTest {
         assertEquals("key-0", start.access.secret)
         assertEquals(sourceIds[0], start.sourceId)
         assertEquals(emptyList(), db.read { it.series() })
+    }
+
+    @Test
+    fun aCallerDeadlineRemainsCancellation() = gatewayTest {
+        val source = source()
+        val entered = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        coroutineScope {
+            val caller = async { withTimeout(1_000L) { gateway.titles(source, SourceQuery.Popular, 1) } }
+            withTimeout(3_000) { entered.await() }
+            assertFailsWith<TimeoutCancellationException> { caller.await() }
+        }
+    }
+
+    @Test
+    fun aDeadlineInsideStartupIsReportedOnceAndADeadlineInsideACallIsLocal() = gatewayTest {
+        val source = source()
+        var starts = 0
+        runner.starting = { if (++starts == 1) withTimeout(1L) { awaitCancellation() } }
+        val start = assertFailsWith<SourceFailure> { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertEquals(SourceProblem.TimedOut, start.problem)
+        assertTrue(start.notStarted)
+        assertEquals(1, starts)
+
+        server.abilities = { withTimeout(1L) { awaitCancellation() } }
+        val call = assertFailsWith<SourceFailure> { gateway.abilities(source) }
+        assertEquals(SourceProblem.TimedOut, call.problem)
+        assertFalse(call.notStarted)
+        assertEquals(listOf(title), gateway.titles(source, SourceQuery.Popular, 1).titles)
     }
 
     @Test

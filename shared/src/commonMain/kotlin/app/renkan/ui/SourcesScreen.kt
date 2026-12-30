@@ -82,6 +82,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -93,6 +94,7 @@ import app.renkan.discovery.SourceResults
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.SavedSearch
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
@@ -105,13 +107,16 @@ import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceStanding
+import app.renkan.source.SourceStatus
 import app.renkan.source.Sources
 import app.renkan.source.SourcesState
 import app.renkan.source.TitleStatus
+import app.renkan.source.canRetry
 import app.renkan.source.explanation
 import app.renkan.source.linkIn
 import app.renkan.source.mayGoOn
 import app.renkan.source.sourceProblem
+import app.renkan.source.status
 
 /** The sources the person set up, and the ones installed extensions offer. */
 @Composable
@@ -126,7 +131,7 @@ internal fun SourcesScreen(
     val canChoose = state.loaded && !state.unread && state.available
     var settingUp by remember(sources, canChoose) { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember(sources, canChoose) { mutableStateOf<ConfiguredSource?>(null) }
-    SourceList("Sources", backLabel, onBack, state, sources, modifier) {
+    SourceList({ RepositoryTitle("Sources") }, backLabel, onBack, state, sources, modifier) {
         if (!state.loaded || state.unread) {
             item(key = "status") {
                 Explanation(
@@ -136,7 +141,7 @@ internal fun SourcesScreen(
             }
             return@SourceList
         }
-        val (ready, unavailable) = state.sources.partition { state.available && it.standing == SourceStanding.Ready }
+        val (ready, blocked) = state.sources.partition { state.available && it.standing == SourceStanding.Ready }
         if (ready.isNotEmpty()) {
             item(key = "search") { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
             item(key = "configured") { SourceHeading("Your sources") }
@@ -144,8 +149,11 @@ internal fun SourcesScreen(
                 SourceCard(source, sources, onChangeKey = { changingKey = source })
             }
         }
-        if (!state.available || unavailable.isNotEmpty()) {
-            item(key = "unavailable") { SourceHeading("Unavailable") }
+        val groups = blocked.groupBy { if (state.available) it.standing.status else SourceStatus.Unavailable }
+        for ((status, label) in listOf(SourceStatus.Unsupported to "Unsupported", SourceStatus.Denied to "Permission denied", SourceStatus.Unavailable to "Unavailable")) {
+            val group = groups[status].orEmpty()
+            if (group.isEmpty() && (state.available || status != SourceStatus.Unavailable)) continue
+            item(key = "status:$status") { SourceHeading(label) }
             if (!state.available) {
                 item(key = "check-failed") {
                     Explanation(
@@ -154,7 +162,7 @@ internal fun SourcesScreen(
                     )
                 }
             }
-            items(unavailable, key = { "source:${it.id.value}" }) { source ->
+            items(group, key = { "source:${it.id.value}" }) { source ->
                 SourceCard(source, sources, onChangeKey = { changingKey = source }, available = state.available)
             }
         }
@@ -207,7 +215,7 @@ internal fun SourcesScreen(
 /** A screen of one list below its title and the last notice. */
 @Composable
 internal fun SourceList(
-    title: String,
+    title: @Composable () -> Unit,
     backLabel: String,
     onBack: () -> Unit,
     state: SourcesState,
@@ -400,9 +408,9 @@ internal fun SourceBrowseScreen(
 ) {
     val source = state.sources.firstOrNull { it.id == browsing.source }
     if (source == null || !source.standing.mayGoOn || (browsing.connection != null && source.connection != browsing.connection)) {
-        SourceList(source?.name.orEmpty(), "Back to sources", onBack, state, sources) {
+        SourceList({ RepositoryTitle(source?.name.orEmpty()) }, "Back to sources", onBack, state, sources) {
             item(key = "unavailable") {
-                Explanation(SourceProblem.Unavailable.explanation(), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                Explanation(source?.standing?.explanation() ?: SourceProblem.Unavailable.explanation(), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
         return
@@ -438,7 +446,7 @@ internal fun SourceBrowseScreen(
         }
         return
     }
-    SourceList(source.name, "Back to sources", onBack, state, sources) {
+    SourceList({ RepositoryTitle(source.name) }, "Back to sources", onBack, state, sources) {
         item(key = "queries") {
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -460,7 +468,7 @@ internal fun SourceBrowseScreen(
                         TextButton(onClick = { filtering = true }) { Text(if (browsing.filters.isEmpty()) "Filters" else "Filters (${browsing.filters.size})") }
                     }
                 }
-                browsing.offersProblem?.let { FiltersProblem(it, sources) }
+                browsing.offersProblem?.let { FiltersProblem(it, source, sources, showSites = false) }
                 SavedSearches(browsing.saved, selection, sources, onSave = { naming = true }, onSearch = repeatSearch)
             }
         }
@@ -470,7 +478,7 @@ internal fun SourceBrowseScreen(
             key = { index, title -> "title:${source.connection}:$index:${source.id.value}:${title.key}" },
         ) { _, title -> TitleRow(browsing, title, sources) }
         item(key = "end") {
-            ListEnd(browsing.loading, browsing.problem, source, sources) {
+            ListEnd(browsing, source, sources) {
                 if (browsing.hasMore) {
                     TextButton(onClick = sources::more) { Text("Show more") }
                 } else if (browsing.titles.isEmpty()) {
@@ -641,39 +649,98 @@ private val TitleStatus.label: String
         TitleStatus.OnHiatus -> "On hiatus"
     }
 
+private data class SiteAnnouncements(
+    val lastAnnounced: Set<SiteOrigin> = emptySet(),
+    val pinnedMessageCoveredSites: Boolean = false,
+    val titleStatus: String? = null,
+) {
+    // A failure can arrive before its sites. Once it covers a set, allowing those sites
+    // must not let the same pinned message swallow the next refusal.
+    fun update(asked: Set<SiteOrigin>, message: String?, pinned: Boolean): SiteAnnouncements {
+        val newSite = !lastAnnounced.containsAll(asked)
+        return SiteAnnouncements(
+            lastAnnounced = if (newSite) asked else lastAnnounced,
+            pinnedMessageCoveredSites = pinned && (pinnedMessageCoveredSites || asked.isNotEmpty()),
+            titleStatus = when {
+                asked == lastAnnounced -> titleStatus
+                !newSite || message == null || (pinned && !pinnedMessageCoveredSites) -> null
+                message == titleStatus -> "The requested sites changed. $message"
+                else -> message
+            },
+        )
+    }
+}
+
 @Composable
-private fun TitleMessages(notice: String?, problem: SourceProblem?, source: ConfiguredSource?, sources: Sources) {
+private fun TitleMessages(
+    notice: String?,
+    opened: OpenedTitle,
+    source: ConfiguredSource?,
+    unavailable: String?,
+    sources: Sources,
+) {
+    val problem = opened.problem.takeUnless { opened.loading }
+    val approvalNotice = notice == SourceProblem.OriginNotApproved.explanation()
+    val approvalProblem = source != null && opened.problem == SourceProblem.OriginNotApproved
+    val separateNotice = approvalNotice || approvalProblem
+    val duplicateApproval = approvalNotice && approvalProblem
+    // Retrying can replace the opened title with a loading snapshot that has no problem.
+    var noticeCovered by remember(notice) { mutableStateOf(false) }
+    if (duplicateApproval) SideEffect { noticeCovered = true }
     Column(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
             .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
-            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            .semantics(mergeDescendants = true) {
+                if (source == null || problem != null || !separateNotice) liveRegion = LiveRegionMode.Polite
+            },
     ) {
         if (notice != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(notice, Modifier.weight(1f))
+                val message = when {
+                    duplicateApproval && !opened.loading -> Modifier.clearAndSetSemantics {}
+                    separateNotice -> Modifier.semantics(mergeDescendants = true) {
+                        if (!noticeCovered && !duplicateApproval) liveRegion = LiveRegionMode.Polite
+                    }
+                    else -> Modifier
+                }
+                Text(notice, Modifier.weight(1f).then(message))
                 TextButton(onClick = sources::dismissNotice, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
             }
         }
         if (source == null) {
-            Explanation(SourceProblem.Unavailable.explanation())
+            Explanation(unavailable ?: SourceProblem.Unavailable.explanation())
             return@Column
         }
         if (problem != null) {
-            Text(problem.explanation(), color = MaterialTheme.colorScheme.error)
-            if (problem == SourceProblem.SignInNeeded) WebsiteSignInButton(source, sources)
-            TextButton(onClick = sources::retry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
+            SourceMessage(problem, source, sources, "listing chapters", announce = false, showSites = false)
         }
     }
 }
 
 /** The chapters of [opened], which can be read at once or added to the library. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
+    val browsing = state.browsing
+    val configured = state.sources.firstOrNull { it.id == browsing?.source }
+    key(browsing?.source, browsing?.connection ?: configured?.connection, opened.title.key) {
+        SourceTitleContent(opened, state, configured, sources, onBack, modifier)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourceTitleContent(
+    opened: OpenedTitle,
+    state: SourcesState,
+    configured: ConfiguredSource?,
+    sources: Sources,
+    onBack: () -> Unit,
+    modifier: Modifier,
+) {
     val name = opened.title.title.ifBlank { opened.title.key }
     val browsing = state.browsing
-    val source = state.sources.firstOrNull {
-        it.id == browsing?.source && it.standing.mayGoOn && (browsing.connection == null || it.connection == browsing.connection)
+    val source = configured?.takeIf {
+        it.standing.mayGoOn && (browsing?.connection == null || it.connection == browsing.connection)
     }
     val ready = source?.standing == SourceStanding.Ready && state.loaded && state.available && !state.unread
     val pending = state.link?.takeIf { ready && it.agreement.active && state.linkSourceSelection == null }
@@ -686,16 +753,29 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         linking = choice != null
     }
     val problem = opened.problem.takeUnless { opened.loading }
-    // The pinned title messages announce the notice together with any current failure.
+    val refused = source?.website?.let(::refusedSites)
+    val asked = source?.website?.asked.orEmpty().toSet()
+    val approval = problem == SourceProblem.OriginNotApproved || state.notice == SourceProblem.OriginNotApproved.explanation()
+    var previous by remember { mutableStateOf(SiteAnnouncements()) }
+    val announcements = previous.update(asked, refused, approval)
+    SideEffect { previous = announcements }
     val listState = state.copy(notice = null)
-    SourceList(name, if (browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, listState, sources, modifier) {
+    val backLabel = if (browsing?.titleOnly == true) "Back to the search" else "Back to the list"
+    SourceList({
+        RepositoryTitle(name, Modifier.semantics {
+            announcements.titleStatus?.let {
+                liveRegion = LiveRegionMode.Polite
+                stateDescription = it
+            }
+        })
+    }, backLabel, onBack, listState, sources, modifier) {
         if (state.notice != null || source == null || problem != null) {
             stickyHeader(key = "messages") {
-                TitleMessages(state.notice, problem, source, sources)
+                TitleMessages(state.notice, opened, source, configured?.standing?.explanation(), sources)
             }
         }
         if (source == null) return@SourceList
-        source.website?.let(::refusedSites)?.let { refused ->
+        if (refused != null) {
             item(key = "refused-sites") {
                 Column(Modifier.repositoryContent()) {
                     Text(refused, style = MaterialTheme.typography.bodyMedium)
@@ -820,7 +900,7 @@ internal fun SourceSearchScreen(
         }
     }
     LaunchedEffect(sources) { sources.resumeSearch() }
-    SourceList("Search all sources", "Back to sources", onBack, state, sources) {
+    SourceList({ RepositoryTitle("Search all sources") }, "Back to sources", onBack, state, sources) {
         item(key = "text") {
             OutlinedTextField(
                 value = text,
@@ -863,7 +943,7 @@ internal fun SourceSearchScreen(
                 )
             }
             if (results.status != PageStatus.Complete || results.entries.isEmpty()) {
-                item(key = "end:$group") { FoundEnd(results, source.name, sources) }
+                item(key = "end:$group") { FoundEnd(results, source, sources) }
             }
         }
     }
@@ -881,27 +961,53 @@ private fun searching(search: () -> Unit): () -> Unit {
 
 /** What is known about the next part of [results]. */
 @Composable
-private fun FoundEnd(results: SourceResults<SearchedSource, ListedTitle>, name: String, sources: Sources) {
+private fun FoundEnd(results: SourceResults<SearchedSource, ListedTitle>, source: ConfiguredSource, sources: Sources) {
+    val name = source.name
     Column(Modifier.repositoryContent()) {
         when (val status = results.status) {
             is PageStatus.Loading -> Asking()
             PageStatus.More -> TextButton(onClick = { sources.searchMore(results.source) }) { Text("Show more from $name") }
             PageStatus.Complete -> Explanation("Nothing found.")
             PageStatus.Unsupported -> Explanation("This source can't be searched.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            PageStatus.Stopped, is PageStatus.Failed -> {
-                if (status is PageStatus.Failed) {
-                    Text(status.cause.sourceProblem().explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                }
-                TextButton(onClick = { sources.retrySearch(results.source) }) { Text("Ask $name again") }
+            PageStatus.Stopped, PageStatus.Cancelled -> TextButton(onClick = { sources.retrySearch(results.source) }) { Text("Ask $name again") }
+            PageStatus.TimedOut, is PageStatus.Failed -> {
+                val problem = if (status is PageStatus.Failed) status.cause.sourceProblem() else SourceProblem.TimedOut
+                SourceMessage(problem, source, sources, "searching", retryLabel = "Ask $name again", retry = { sources.retrySearch(results.source) })
             }
         }
     }
 }
 
 @Composable
-internal fun FiltersProblem(problem: SourceProblem, sources: Sources) {
-    Text("The filters couldn't be loaded. ${problem.explanation()}", color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
+internal fun FiltersProblem(problem: SourceProblem, source: ConfiguredSource?, sources: Sources, showSites: Boolean = true) {
+    SourceMessage(
+        problem, source, sources, "loading filters", prefix = "The filters couldn't be loaded. ",
+        retryLabel = "Load the filters again", retry = sources::loadFilters, showSites = showSites,
+    )
+}
+
+@Composable
+private fun SourceMessage(
+    problem: SourceProblem,
+    source: ConfiguredSource?,
+    sources: Sources,
+    operation: String,
+    prefix: String = "",
+    retryLabel: String = "Try again",
+    retry: () -> Unit = sources::retry,
+    announce: Boolean = true,
+    showSites: Boolean = true,
+) {
+    if (problem != SourceProblem.Cancelled) {
+        val message = if (problem == SourceProblem.Unsupported) "This source doesn't support $operation." else prefix + problem.explanation()
+        val modifier = if (announce) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier
+        Text(message, color = MaterialTheme.colorScheme.error, modifier = modifier)
+    }
+    if (source != null) {
+        if (problem == SourceProblem.SignInNeeded) WebsiteSignInButton(source, sources)
+        if (showSites && problem == SourceProblem.OriginNotApproved && !source.website?.asked.isNullOrEmpty()) SitesButton(source, sources)
+    }
+    if (problem.canRetry) TextButton(onClick = retry, modifier = Modifier.heightIn(min = 48.dp)) { Text(retryLabel) }
 }
 
 @Composable
@@ -915,18 +1021,21 @@ internal fun Asking() {
 
 /** That more is on its way, why it is not, or [otherwise]. Sites [source] asked for in vain can be allowed here, even when only covers needed them. */
 @Composable
-private fun ListEnd(loading: Boolean, problem: SourceProblem?, source: ConfiguredSource?, sources: Sources, otherwise: @Composable ColumnScope.() -> Unit) {
+private fun ListEnd(browsing: Browsing, source: ConfiguredSource, sources: Sources, otherwise: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.repositoryContent()) {
         when {
-            loading -> Asking()
-            problem != null -> {
-                Text(problem.explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                if (problem == SourceProblem.SignInNeeded && source != null) WebsiteSignInButton(source, sources)
-                TextButton(onClick = sources::retry) { Text("Try again") }
+            browsing.loading -> Asking()
+            browsing.problem != null -> {
+                val operation = when (browsing.query) {
+                    SourceQuery.Popular -> "listing popular titles"
+                    SourceQuery.Latest -> "listing new titles"
+                    is SourceQuery.Search -> "this search"
+                }
+                SourceMessage(browsing.problem, source, sources, operation, showSites = false)
             }
             else -> otherwise()
         }
-        source?.website?.let(::refusedSites)?.let { refused ->
+        source.website?.let(::refusedSites)?.let { refused ->
             Text(refused, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
             SitesButton(source, sources)
         }

@@ -6,7 +6,7 @@ import app.renkan.backup.FileNameDialog
 import app.renkan.backup.desktopBackupPicker
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
-import app.renkan.library.access.PathDocuments
+import app.renkan.library.access.PathChapterPicker
 import java.awt.EventQueue
 import java.awt.FileDialog
 import java.awt.Frame
@@ -17,8 +17,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * The native file dialogs. The app reads chosen files directly by path, so nothing is persisted
- * beyond the path. macOS chooses folders in its own dialog; other systems use the Swing chooser,
- * because their native dialog cannot choose folders.
+ * beyond the path, and what a chapter dialog chose is read within the time a dropped path gets.
+ * macOS chooses folders in its own dialog; other systems use the Swing chooser, because their
+ * native dialog cannot choose folders.
  */
 class DesktopChapterPicker : ChapterPicker {
 
@@ -39,17 +40,17 @@ class DesktopChapterPicker : ChapterPicker {
     /** Where an exported backup is saved. The system dialog asks before it replaces a file. */
     val exportFiles = ExportDestinationPicker { suggested -> choose { chooseDestination(suggested) } }
 
-    override suspend fun pickArchive(): LocalDocument? = describe(choose(::chooseArchive))
+    private val chapters = PathChapterPicker({ choose(::chooseArchive) }, { choose { chooseFolder(chapterOwner(), "Choose a folder") } })
 
-    override suspend fun pickFolder(): LocalDocument? = describe(choose { chooseFolder(chapterOwner(), "Choose a folder") })
+    override suspend fun pickArchive(): LocalDocument? = chapters.pickArchive()
+
+    override suspend fun pickFolder(): LocalDocument? = chapters.pickFolder()
 
     private suspend fun choose(dialog: () -> Path?): Path? = withContext(Dispatchers.IO) {
         var path: Path? = null
         EventQueue.invokeAndWait { path = dialog() }
         path
     }
-
-    private suspend fun describe(chosen: Path?): LocalDocument? = chosen?.let { withContext(Dispatchers.IO) { PathDocuments.describe(it) } }
 
     private inner class BackupDialog : FileNameDialog {
         private val dialog = FileDialog(libraryOwner(), "Choose a backup", FileDialog.LOAD)

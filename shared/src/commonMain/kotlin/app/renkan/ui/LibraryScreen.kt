@@ -521,7 +521,7 @@ private fun LibraryContent(
 ) {
     val history = state.historyFor(includeHidden = showHidden)
     if (historyOnly) {
-        History(history, heading = false, onOpen = library::openChapter, modifier = modifier)
+        History(history, heading = false, onOpen = library::openChapter, readsSources = state.readsSources, modifier = modifier)
     } else Panes(
         state, library, history, detail, selection, select, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
         onLinkToSource, chapters, modifier,
@@ -571,7 +571,7 @@ private fun Panes(
                     onBack = { select(null) }, modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
             } else if (wide) {
-                History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
+                History(history, heading = true, onOpen = library::openChapter, readsSources = state.readsSources, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
         }
     }
@@ -734,9 +734,7 @@ internal fun CardPart(first: Boolean, last: Boolean, modifier: Modifier = Modifi
 @Composable
 internal fun EditionHeader(
     edition: LibraryEdition,
-    categories: List<LibraryCategory>,
-    writable: Boolean,
-    idle: Boolean,
+    state: LibraryState,
     library: LocalLibrary,
     onCategories: () -> Unit,
     onLayout: () -> Unit,
@@ -747,7 +745,6 @@ internal fun EditionHeader(
     sources: Map<SourceInstanceId, SourceStanding>,
     downloads: ChapterDownloads?,
     agreement: Agreement,
-    listingVersion: Long,
 ) {
     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -764,7 +761,8 @@ internal fun EditionHeader(
                 Text("From $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             edition.sourceName?.let { standing?.noteInLibrary(it) }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            edition.tags(categories)?.let {
+            SourceAvailability(state.readsSources, edition.fromSource, edition.importedFrom)
+            edition.tags(state.categories)?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -775,7 +773,7 @@ internal fun EditionHeader(
             fun act(action: () -> Unit) {
                 close()
                 val current = library.state.value
-                if (agreement.active && !current.staleListing && current.listingVersion == listingVersion &&
+                if (agreement.active && !current.staleListing && current.listingVersion == state.listingVersion &&
                     edition in current.editions
                 ) action()
             }
@@ -783,35 +781,35 @@ internal fun EditionHeader(
             if (onLinkToSource != null && canLink) {
                 DropdownMenuItem(
                     text = { Text("Link to its source") },
-                    enabled = writable,
+                    enabled = state.writable,
                     onClick = { act { onLinkToSource(edition.id, revealed) } },
                 )
             }
             if (edition.fromSource && onRefresh != null) {
                 DropdownMenuItem(
                     text = { Text("Check for new chapters") },
-                    enabled = writable,
+                    enabled = state.writable,
                     onClick = { act { onRefresh(edition.id) } },
                 )
             }
             DropdownMenuItem(
                 text = { Text(if (edition.favorite) "Remove from favorites" else "Add to favorites") },
-                enabled = writable,
+                enabled = state.writable,
                 onClick = { act { library.setFavorite(edition.id, !edition.favorite) } },
             )
             DropdownMenuItem(
                 text = { Text("Categories…") },
-                enabled = writable,
+                enabled = state.writable,
                 onClick = { act(onCategories) },
             )
             DropdownMenuItem(
                 text = { Text("Layout for this title…") },
-                enabled = writable,
+                enabled = state.writable,
                 onClick = { act(onLayout) },
             )
             DropdownMenuItem(
                 text = { Text("Remove from library") },
-                enabled = idle,
+                enabled = state.activity == null && state.writable,
                 onClick = { act { library.removeEdition(edition.id) } },
             )
         }
@@ -835,8 +833,7 @@ internal fun Chapter(
     chapter: LibraryChapter,
     editionLabel: String,
     canOpen: Boolean,
-    writable: Boolean,
-    canRelink: Boolean,
+    state: LibraryState,
     library: LocalLibrary,
     link: ChapterLink? = null,
     selection: ChapterDownloads? = null,
@@ -880,7 +877,7 @@ internal fun Chapter(
                     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
                     if (selection == null && translation != null) Text(translation, style = style, color = secondary)
                     Text(
-                        chapter.detail(LocalUtcOffset.current), style = style,
+                        chapter.detail(LocalUtcOffset.current, state.readsSources), style = style,
                         color = if (needsAttention || chapter.failedPages > 0) MaterialTheme.colorScheme.error else secondary,
                     )
                     if (needsAttention) {
@@ -894,7 +891,7 @@ internal fun Chapter(
                     when {
                         chapter.group == ChapterGroup.FromImportOnly -> Text("Only in the backup", style = style, color = secondary)
                         chapter.unlisted || chapter.group == ChapterGroup.NoLongerListed -> Text("No longer listed", style = style, color = secondary)
-                        chapter.listedBySource && chapter.downloadDetail() == null -> Text("Not downloaded", style = style, color = secondary)
+                        chapter.listedBySource && chapter.downloadDetail(state.readsSources) == null -> Text("Not downloaded", style = style, color = secondary)
                     }
                 }
             }
@@ -905,7 +902,7 @@ internal fun Chapter(
             Spacer(Modifier.size(8.dp))
             OutlinedButton(
                 onClick = { library.relink(chapter.id) },
-                enabled = canRelink,
+                enabled = state.canStartAction,
                 modifier = LibraryActionSize.semantics { contentDescription = "Relink ${chapter.title}" },
             ) { Text("Relink") }
         }
@@ -913,7 +910,7 @@ internal fun Chapter(
             if (link != null && chapter.group == null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Link a file…") },
-                    enabled = canRelink,
+                    enabled = state.canStartAction,
                     onClick = {
                         close()
                         library.linkFile(chapter, link.hiddenCategory, link.listingVersion, link.agreement)
@@ -921,7 +918,7 @@ internal fun Chapter(
                 )
                 DropdownMenuItem(
                     text = { Text("Link a folder…") },
-                    enabled = canRelink,
+                    enabled = state.canStartAction,
                     onClick = {
                         close()
                         library.linkFolder(chapter, link.hiddenCategory, link.listingVersion, link.agreement)
@@ -932,7 +929,7 @@ internal fun Chapter(
             if (chapter.claim != null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Clear imported reading") },
-                    enabled = writable,
+                    enabled = state.writable,
                     onClick = {
                         close()
                         library.clearImportedReading(chapter)
@@ -942,7 +939,7 @@ internal fun Chapter(
             if (!chapter.read && chapter.revision != null) {
                 DropdownMenuItem(
                     text = { Text("Mark as read") },
-                    enabled = writable,
+                    enabled = state.writable,
                     onClick = {
                         close()
                         if (link == null) library.markRead(chapter) else library.markRead(chapter, link.hiddenCategory, link.agreement)
@@ -952,17 +949,17 @@ internal fun Chapter(
             if (chapter.read || chapter.started || (chapter.claim != null && chapter.revision != null)) {
                 DropdownMenuItem(
                     text = { Text("Mark as unread") },
-                    enabled = writable,
+                    enabled = state.writable,
                     onClick = {
                         close()
                         if (link == null) library.markUnread(chapter) else library.markUnread(chapter, link.hiddenCategory, link.agreement)
                     },
                 )
             }
-            if (chapter.offersNewDownloadPages()) {
+            if (state.readsSources && chapter.offersNewDownloadPages()) {
                 DropdownMenuItem(
                     text = { Text("Use new pages") },
-                    enabled = writable,
+                    enabled = state.writable,
                     onClick = {
                         close()
                         library.useNewDownloadPages(chapter.id)
@@ -971,7 +968,7 @@ internal fun Chapter(
             }
             DropdownMenuItem(
                 text = { Text(if (chapter.bookmarked) "Remove bookmark" else "Bookmark") },
-                enabled = writable,
+                enabled = state.writable,
                 onClick = {
                     close()
                     library.setBookmark(chapter.id, !chapter.bookmarked)
@@ -1015,7 +1012,7 @@ private fun LibraryChapter.claimDetails(offsetAt: (Instant) -> Duration): List<S
     }
 }
 
-private fun LibraryChapter.detail(offsetAt: (Instant) -> Duration): String = when (availability) {
+private fun LibraryChapter.detail(offsetAt: (Instant) -> Duration, readsSources: Boolean): String = when (availability) {
     ChapterAvailability.Disconnected -> (listOf("Not connected") + claimDetails(offsetAt)).joinToString(" · ")
     ChapterAvailability.Unavailable -> "Can't open the file"
     ChapterAvailability.Changed -> "Pages changed. Rescan to update."
@@ -1028,15 +1025,15 @@ private fun LibraryChapter.detail(offsetAt: (Instant) -> Duration): String = whe
         if (availability == ChapterAvailability.Unverified) append(" · Not fully checked")
         if (read) append(" · Read") else if (started) append(" · In progress")
         if (bookmarked) append(" · Bookmarked")
-        downloadDetail()?.let { append(" · $it") }
+        downloadDetail(readsSources)?.let { append(" · $it") }
     }
 }
 
 /** Whether [LocalLibrary.useNewDownloadPages] is offered, which only a source that still lists the chapter can answer. */
 private fun LibraryChapter.offersNewDownloadPages(): Boolean = downloadPagesChanged && !unlisted && group != ChapterGroup.NoLongerListed
 
-private fun LibraryChapter.downloadDetail(): String? = when {
-    offersNewDownloadPages() -> "Its source has new pages to download"
+private fun LibraryChapter.downloadDetail(readsSources: Boolean): String? = when {
+    readsSources && offersNewDownloadPages() -> "Its source has new pages to download"
     download == ChapterDownload.Complete -> "Downloaded"
     download == ChapterDownload.Partial -> "Partly downloaded"
     else -> null

@@ -103,6 +103,7 @@ internal data class CapacityConfig(
     /** What the run models as the most chapters its library admits, or null for no cap. */
     val capChapters: Int? = null,
     val localChapterCount: Int = 100,
+    val sqliteExtension: String? = null,
     val timeoutMillis: Long = 60_000L + chapters * 3L,
     /**
      * What the merge capacity answers a phase, or null for the least that a comparison's limits allow. A check
@@ -110,6 +111,10 @@ internal data class CapacityConfig(
      */
     val mergeAnswer: (suspend (MergePhase) -> Long?)? = null,
 ) {
+    init {
+        require(sqliteExtension == null || scenario == Scenario.Restore || scenario == Scenario.Merge)
+    }
+
     val spec: CapacitySpec get() = CapacitySpec(shape, chapters, seed)
 
     /** What the controller is given, which is exactly what the app would have for a library on this class. */
@@ -258,6 +263,7 @@ private class CloseTimedOut : Exception()
 
 private class CapacityReport(val config: CapacityConfig, private val probe: Probe) {
     val platform = probe.platform
+    val profile = config.sqliteExtension?.let { SqliteProfile() }
     val timings = LinkedHashMap<String, Long>()
     val restoreUsage = ArrayList<RestoreUsageRow>()
     val mergeUsage = ArrayList<MergeUsageRow>()
@@ -290,6 +296,7 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
     fun build(sampler: Sampler): CapacityResult {
         if (outcome == CapacityResult.OUTCOME_IMPORTED || outcome == CapacityResult.OUTCOME_MERGED) {
             checks["counts"] = expected == found
+            if (profile != null) checks["sqliteProfile"] = profile.complete
         }
         val failing = checks.filterValues { !it }.keys.toList()
         val passed = outcome in acceptable && failing.isEmpty()
@@ -318,6 +325,7 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
                 else -> "it failed: " + failing.joinToString(",")
             },
             timings = timings.toMap(),
+            sqliteProfile = profile,
             memory = sampler.peaks(),
             disk = sampler.disk(),
             freeBytesDb = freeBytesDb,
@@ -359,7 +367,7 @@ private class CapacityRun(
     private val backups: Map<String, Path>,
     private val scope: CoroutineScope,
 ) {
-    private val driver = TimingDriver()
+    private val driver = TimingDriver(config.sqliteExtension)
     private val picker = FolderPicker()
     private val staging = config.workDir.resolve(STAGING)
     private val saving = CompletableDeferred<Long>()
@@ -574,6 +582,7 @@ private class CapacityRun(
     }
 
     private suspend fun awaitReady(library: LibraryController, controller: RestoreController) {
+        if (report.profile != null) library.openDatabase()
         library.state.first { it.loaded && it.categoriesCurrent }
         controller.status.first { it !is RestoreStatus.Loading }
     }
@@ -591,7 +600,7 @@ private class CapacityRun(
         competing: Boolean = false,
         searches: Boolean = false,
     ): RestoreStatus {
-        driver.reset()
+        driver.reset(if (competing) report.profile else null)
         val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backups.getValue(name)) }
         window.choose()
         val shown = window.frame.first { frame -> frame.state is BackupState.Shown || frame.step == RestoreStep.Refused }
@@ -682,7 +691,7 @@ private class CapacityRun(
         searches: Boolean,
         priorReceipts: Long,
     ): RestoreStatus? {
-        driver.reset()
+        driver.reset(report.profile)
         val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backup) }
         window.choose()
         val asked = window.frame.first { frame ->
@@ -867,6 +876,7 @@ private class CapacityRun(
         sampler.at("reopen")
         val again = open()
         val started = System.nanoTime()
+        if (report.profile != null) again.openDatabase()
         again.state.first { it.loaded && it.categoriesCurrent }
         report.timings[TimingNames.Reopen] = (System.nanoTime() - started) / 1_000_000
         if (expected != null) report.check("reopened", shows(again.state.value, expected))

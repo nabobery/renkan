@@ -4,9 +4,12 @@ import androidx.sqlite.SQLiteException
 import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.proto
 import app.renkan.library.LibraryController
+import app.renkan.library.ReaderHandle
+import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportGroup
 import app.renkan.library.storage.ImportOutcome
@@ -17,7 +20,12 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import java.io.InputStream
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
@@ -33,6 +41,8 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -127,6 +137,7 @@ internal class RestoreFixture(
     merge: MergePolicy? = null,
     val libraryDispatcher: CountingDispatcher? = null,
     reading: app.renkan.reader.PageReading? = null,
+    multipleReaders: Boolean = false,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val libraryScope = libraryDispatcher?.let { CoroutineScope(SupervisorJob() + it) } ?: scope
@@ -135,9 +146,10 @@ internal class RestoreFixture(
         override suspend fun pickArchive() = pickArchive.invoke()
         override suspend fun pickFolder() = error("Unexpected folder")
     }, NoGrants, libraryScope, app.renkan.library.index.LocalChapterIndexer(), {}, reading,
-        open = { app.renkan.library.storage.LibraryDatabase.open(it, driver, PackageFormat.Apk) })
+        open = { app.renkan.library.storage.LibraryDatabase.open(it, driver, PackageFormat.Apk) }, multipleReaders = multipleReaders)
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
+    var afterConfirmation: suspend () -> Unit = {}
     var scratch = 1024L
     var largestFile = 16L shl 20
     var probe: suspend (RestoreUsage) -> RestoreSpace? = { RestoreSpace(64L shl 20, scratch) }
@@ -149,7 +161,7 @@ internal class RestoreFixture(
         check(target.database == Path.of(path) && target.staging == directory)
         usage.add(request)
         if (request.chapters > 50_000 || request.physicalBytes > largestFile) null else probe(request)
-    }, afterAdmission = { afterAdmission() }, ids = { ids() }, merge = merge) { file, preview, limits ->
+    }, afterAdmission = { afterAdmission() }, afterConfirmation = { afterConfirmation() }, ids = { ids() }, merge = merge) { file, preview, limits ->
         maps++
         mapping()
         check(file.limits === limits)
@@ -541,6 +553,7 @@ class RestoreControllerTest {
         assertEquals(before, library.restoreLifetime)
         assertTrue(controller.status.value == RestoreStatus.Empty)
         assertEquals(RestoreStep.Refused, w.frame.value.step)
+        assertEquals(BackupState.Idle(PreviewProblem.LibraryChanged), w.frame.value.state)
         assertEquals(0, maps)
         assertEquals(0, driver.writes)
     }
@@ -683,6 +696,41 @@ class RestoreControllerTest {
     }
 
     @Test
+    fun aFreshRestoreRefusedForAChapterOpeningInItsOwnWindowSaysToCloseIt() = libraryTest { path ->
+        withTimeout(15_000) {
+            val pages = Files.createTempDirectory("renkan-fresh-reading")
+            val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(pages, Long.MAX_VALUE)), DesktopPageImaging())
+            val f = RestoreFixture(path, reading = reading, multipleReaders = true)
+            try {
+                f.ready()
+                with(f) {
+                    val w = window(bytes)
+                    w.choose()
+                    val confirm = w.review()
+                    // The write's last check runs once it holds the listing, so a chapter that starts to open then waits for it.
+                    val opening = CompletableDeferred<Deferred<ReaderHandle?>>()
+                    probe = { request ->
+                        if (request.phase == RestorePhase.Commit && !opening.isCompleted) {
+                            opening.complete(scope.async(start = CoroutineStart.UNDISPATCHED) { library.openReader(ChapterId("unlisted")) })
+                        }
+                        RestoreSpace(64L shl 20, scratch)
+                    }
+                    confirm.confirm()
+                    val refused = w.frame.first { (it.state as? BackupState.Idle)?.problem != null }
+                    assertEquals(PreviewProblem.ReadersOpen, (refused.state as BackupState.Idle).problem)
+                    assertEquals(RestoreStep.Refused, refused.step)
+                    assertEquals(0, driver.writes)
+                    assertEquals(null, opening.await().await())
+                    assertTrue(library.openDatabase().read { it.imports.isFresh() })
+                }
+            } finally {
+                f.end()
+                pages.toFile().deleteRecursively()
+            }
+        }
+    }
+
+    @Test
     fun optInUsesChargedValidationAndReleasesBeforeListing() = fixture {
         val w = window(bytes)
         w.choose()
@@ -768,6 +816,7 @@ class RestoreControllerTest {
         w.choose()
         val result = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
         assertEquals(RestoreStep.Refused, result.step)
+        assertEquals(BackupState.Idle(PreviewProblem.Unavailable), result.state)
         assertTrue(usage.isEmpty())
         assertEquals(0, maps)
     }
@@ -827,26 +876,122 @@ class RestoreControllerTest {
     }
 
     @Test
+    fun listingChangeDuringStageSpaceCheckIsUnavailable() = fixture {
+        val w = duringSpaceCheck(RestorePhase.Stage) { relist(current = true) }
+        val result = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
+        assertEquals(BackupState.Idle(PreviewProblem.Unavailable), result.state)
+        assertEquals(RestoreStep.Refused, result.step)
+        assertEquals(listOf(RestorePhase.Stage), usage.map { it.phase })
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+    }
+
+    @Test
+    fun unchangedListingDuringStageSpaceCheckAllowsPreview() = fixture {
+        val w = duringSpaceCheck(RestorePhase.Stage) {}
+        val result = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
+        assertIs<BackupState.Shown>(result.state)
+        assertTrue(result.canReview)
+        w.current().end()
+    }
+
+    @Test
     fun listChangeWhilePreparingRejectsBeforeMapping() = fixture {
+        checkRelistDuringPrepare(current = true, expected = PreviewProblem.LibraryChanged)
+    }
+
+    @Test
+    fun failedListingDuringPrepareSpaceCheckIsUnavailable() = fixture {
+        checkRelistDuringPrepare(current = false, expected = PreviewProblem.Unavailable)
+    }
+
+    private suspend fun RestoreFixture.checkRelistDuringPrepare(current: Boolean, expected: PreviewProblem) {
+        // If requireSpace misses the change, fail the lease before the later consent check can give the same refusal.
+        val w = duringSpaceCheck(RestorePhase.Prepare, RestoreSpace(available, 1)) { relist(current) }
+        val refused = w.frame.first { it.state is BackupState.Idle }
+        assertEquals(BackupState.Idle(expected), refused.state)
+        assertEquals(RestoreStep.Refused, refused.step)
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+    }
+
+    private suspend fun RestoreFixture.relist(current: Boolean) {
+        if (!current) driver.beforeListing = { throw java.io.IOException() }
+        val version = library.state.value.listingVersion
+        library.retryListing()
+        val latest = library.state.first { it.listingVersion != version }
+        assertTrue(latest.loaded)
+        assertEquals(current, latest.categoriesCurrent)
+    }
+
+    private suspend fun RestoreFixture.duringSpaceCheck(
+        phase: RestorePhase,
+        space: RestoreSpace = RestoreSpace(64L shl 20, scratch),
+        change: suspend () -> Unit,
+    ): RestoreWindow {
         val paused = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
+        val admit = probe
         probe = {
-            if (it.phase == RestorePhase.Prepare) {
+            if (it.phase == phase) {
                 paused.complete(Unit)
                 resume.await()
-            }
-            RestoreSpace(64L shl 20, 1024)
+                space
+            } else admit(it)
+        }
+        val w = window(bytes)
+        w.choose()
+        if (phase == RestorePhase.Prepare) w.review().confirm()
+        paused.await()
+        try {
+            change()
+        } finally {
+            resume.complete(Unit)
+        }
+        return w
+    }
+
+    @Test
+    fun anOccupiedLibraryWhoseListingFailsAfterConfirmationIsUnavailable() = fixture {
+        val w = window(bytes)
+        w.choose()
+        val confirm = w.review()
+        afterConfirmation = {
+            library.openDatabase().write { it.createCategory("Other") }
+            driver.beforeListing = { throw java.io.IOException() }
+            library.retryListing()
+            library.state.first { !it.categoriesCurrent }
+        }
+        confirm.confirm()
+        val refused = withTimeout(5_000) { w.frame.first { it.step == RestoreStep.Refused } }
+        assertEquals(BackupState.Idle(PreviewProblem.Unavailable), refused.state)
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+    }
+
+    @Test
+    fun aListingChangeDuringMappingRefusesTheReviewedImport() = fixture {
+        checkRelistDuringMapping(PreviewProblem.LibraryChanged)
+    }
+
+    @Test
+    fun aFailedListingDuringMappingLeavesTheLibraryUnavailable() = fixture {
+        driver.beforeListing = { throw java.io.IOException() }
+        checkRelistDuringMapping(PreviewProblem.Unavailable)
+    }
+
+    private suspend fun RestoreFixture.checkRelistDuringMapping(expected: PreviewProblem) {
+        mapping = {
+            val version = library.state.value.listingVersion
+            library.retryListing()
+            library.state.first { it.listingVersion != version }
         }
         val w = window(bytes)
         w.choose()
         w.review().confirm()
-        paused.await()
-        val version = library.state.value.listingVersion
-        library.retryListing()
-        library.state.first { it.listingVersion != version }
-        resume.complete(Unit)
-        w.frame.first { it.step == RestoreStep.Refused }
-        assertEquals(0, maps)
+        val refused = withTimeout(5_000) { w.frame.first { it.step == RestoreStep.Refused } }
+        assertEquals(BackupState.Idle(expected), refused.state)
+        assertEquals(1, maps)
         assertEquals(0, driver.writes)
     }
 

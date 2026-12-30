@@ -24,7 +24,11 @@ import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.ReadingStateResetException
 import app.renkan.source.SourceFailure
+import app.renkan.source.SourceProblem
+import app.renkan.source.SourceStatus
 import app.renkan.source.explanation
+import app.renkan.source.sourceProblem
+import app.renkan.source.status
 import java.io.IOException
 import kotlin.math.floor
 import kotlinx.coroutines.CancellationException
@@ -1726,15 +1730,30 @@ class ReaderSession internal constructor(
     }
 
     private fun describeOpening(failure: Exception): PageProblem = when (failure) {
-        is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
-        is DownloadUnavailableException -> PageProblem("This chapter's source no longer lists it, and its whole download can't be read on this device now.", RETRY)
+        is SourceFailure -> describeSource(failure)
+        is DownloadUnavailableException -> PageProblem(
+            if (failure.listed) "This download can't be read on this device. Sources aren't available here."
+            else "This chapter's source no longer lists it, and its whole download can't be read on this device now.",
+            RETRY,
+        )
         is ChapterUnavailableException, is IOException ->
             PageProblem("Renkan can't open this chapter's file. Rescan your library or relink the chapter.", REACH)
         else -> PageProblem("This chapter can't be opened.", RETRY)
     }
 
+    /**
+     * Offers [ReaderAction.Retry] unless the source can't do this on this device at all. An unavailable source or a
+     * refused image may pass while the reader stays open, as a file that couldn't be read for a moment or an image
+     * address that expired, so those keep it, unlike on the source screens.
+     */
+    private fun describeSource(failure: SourceFailure): PageProblem {
+        val problem = failure.sourceProblem()
+        val lasting = problem.status == SourceStatus.Unsupported || problem == SourceProblem.PermissionDenied
+        return PageProblem(problem.explanation(), if (lasting) emptySet() else RETRY)
+    }
+
     private fun describePage(failure: Exception): PageProblem = when (failure) {
-        is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
+        is SourceFailure -> describeSource(failure)
         is BudgetExceededException -> PageProblem("This page is too large to show on this device.", RETRY)
         is PageStorageException -> PageProblem("There isn't enough storage to show this page.", RETRY)
         else -> when (chapter?.origin) {
@@ -1746,7 +1765,7 @@ class ReaderSession internal constructor(
 
     /** A downloaded page whose file no longer holds what was kept is downloaded again, never asked of the source here. */
     private fun describeDownloadedPage(failure: Exception): PageProblem = when (failure) {
-        is StoredPageException -> PageProblem("This downloaded page is damaged. Download it again to read it.", DOWNLOAD_AGAIN)
+        is StoredPageException -> PageProblem("This downloaded page is damaged.", DOWNLOAD_AGAIN)
         is StoredPageUnreadableException -> PageProblem("This device couldn't read the downloaded page. Try again.", RETRY)
         is PageNotDownloadedException -> PageProblem("This page wasn't downloaded, and its source can't be asked for it now.", RETRY)
         else -> describeSourcePage(failure)

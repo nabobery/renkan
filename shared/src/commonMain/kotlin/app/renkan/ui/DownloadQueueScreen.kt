@@ -90,6 +90,7 @@ internal fun DownloadQueueScreen(
     DownloadQueueScreen(
         state, onBack, downloads::pauseAll, downloads::resumeAll, downloads::cancel, downloads::retry,
         downloads::pause, downloads::moveTo, message = downloads.message.collectAsState().value,
+        canRequest = downloads.canRequest,
         dismissMessage = downloads::dismissMessage,
         notificationStatus = notificationStatus,
         onOpenNotificationSettings = onOpenNotificationSettings,
@@ -114,6 +115,7 @@ fun DownloadQueueScreen(
     dismissMessage: () -> Unit = {},
     notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
     onOpenNotificationSettings: () -> Unit = {},
+    canRequest: Boolean = true,
 ) {
     Scaffold(
         modifier = modifier,
@@ -135,9 +137,12 @@ fun DownloadQueueScreen(
                         Modifier.padding(horizontal = 16.dp),
                         style = MaterialTheme.typography.bodyMedium,
                     )
+                    if (!canRequest) {
+                        Text(SOURCES_UNAVAILABLE, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium)
+                    }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
                         if (state.canPauseAll) TextButton(onClick = onPauseAll) { Text("Pause all") }
-                        if (state.canResumeAll) TextButton(onClick = onResumeAll) { Text("Resume all") }
+                        if (canRequest && state.canResumeAll) TextButton(onClick = onResumeAll) { Text("Resume all") }
                     }
                 }
                 state.stopped?.let { reason ->
@@ -184,7 +189,7 @@ fun DownloadQueueScreen(
                     SectionHeader(section)
                 }
                 itemsIndexed(section.rows, key = { _, row -> row.key }) { index, row ->
-                    QueueItem(row, index, section, list, positions, onCancel, onRetry, onPause, onMove)
+                    QueueItem(row, index, section, list, positions, onCancel, onRetry.takeIf { canRequest }, onPause, onMove)
                 }
             }
         }
@@ -243,7 +248,7 @@ private fun QueueItem(
     list: LazyListState,
     positions: Map<String, Int>,
     onCancel: (DownloadRequestId, DownloadState) -> Unit,
-    onRetry: (DownloadRequestId) -> Unit,
+    onRetry: ((DownloadRequestId) -> Unit)?,
     onPause: (DownloadRequestId, DownloadState) -> Unit,
     onMove: MoveDownload,
 ) {
@@ -343,7 +348,7 @@ private fun QueueItemMenu(
     previous: Int?,
     next: Int?,
     onCancel: (DownloadRequestId, DownloadState) -> Unit,
-    onRetry: (DownloadRequestId) -> Unit,
+    onRetry: ((DownloadRequestId) -> Unit)?,
     onPause: (DownloadRequestId, DownloadState) -> Unit,
     move: (Int) -> Unit,
 ) {
@@ -358,7 +363,7 @@ private fun QueueItemMenu(
             if (row.canPause) {
                 DropdownMenuItem(text = { Text("Pause") }, onClick = { choose { onPause(row.id, row.status.state) } })
             }
-            if (row.status == DownloadStatus.Failed(DownloadFailure.RetriesExhausted)) {
+            if (onRetry != null && row.status == DownloadStatus.Failed(DownloadFailure.RetriesExhausted)) {
                 DropdownMenuItem(text = { Text("Retry") }, onClick = { choose { onRetry(row.id) } })
             }
             if (previous != null) {

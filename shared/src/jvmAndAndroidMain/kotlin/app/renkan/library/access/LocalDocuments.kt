@@ -85,6 +85,19 @@ interface ChapterPicker {
     suspend fun pickFolder(): LocalDocument?
 }
 
+/** Reading a chosen location didn't finish in time. [started] is false when the lookup never got a thread to run on. */
+internal interface LocationTimeout {
+    val started: Boolean
+
+    /** What the library says, naming no path and no text from the system. */
+    val notice: String get() = if (started) STALLED else NOTICE
+
+    companion object {
+        const val NOTICE = "Renkan is still waiting for a drive or network share. Try again shortly."
+        const val STALLED = "A drive or network share didn't answer. Check that it's connected."
+    }
+}
+
 /** The platform did not let this app keep reading the chosen document after a restart. */
 class AccessNotKeptException(val name: String) : IOException("Lasting access to $name was not granted.")
 

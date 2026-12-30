@@ -302,11 +302,17 @@ def validate_normal_heap(results):
 
 def rows_for(results):
     device = validate_normal_heap(results)
+    profiling = any("sqliteProfile" in run for run in results)
+    if profiling and any(
+        "sqliteProfile" not in run and (run.get("passed") is not False or run.get("timings") or run.get("memory"))
+        for run in results
+    ):
+        raise SystemExit("Summarise SQLite profiles and ordinary runs separately")
     rows = []
     for key, runs in sorted(grouped(results).items()):
         platform, heap, scenario, shape, chapters = key
         timings, memory = measurements(runs)
-        gates = gates_of(runs, memory, heap * MIB)
+        gates = None if profiling else gates_of(runs, memory, heap * MIB)
         rows.append(
             {
                 "platform": platform,
@@ -322,6 +328,46 @@ def rows_for(results):
             }
         )
     return rows
+
+
+def checked_profile(run):
+    def numbers(data, keys, minimum=0):
+        return isinstance(data, dict) and all(type(data.get(key)) is int and data[key] >= minimum for key in keys)
+
+    profile = run["sqliteProfile"]
+    cache = ("writeCacheBytes", "writeSamples", "listingCacheBytes", "listingSamples")
+    statement = ("prepares", "steps", "prepareNanos", "stepNanos")
+    if not (numbers(profile, cache, 1) and numbers(profile, ("beginNanos", "commitNanos", "otherNanos"))
+            and numbers(run.get("timings"), ("importWrite",))
+            and isinstance(profile.get("statements"), dict) and profile["statements"]
+            and all(numbers(group, statement) for group in profile["statements"].values())):
+        raise SystemExit(f"Incomplete SQLite profile for run {run['run']}")
+    return profile
+
+
+def sqlite_ledger(rows):
+    out = ["### SQLite diagnostics (instrumented runs, no gate verdicts)", ""]
+    for row in rows:
+        for run in row["runs"]:
+            out.append(f"#### {row['scenario']} {row['shape']}, {row['chapters']} chapters, "
+                       f"{row['heap']} MiB, run {run['run']}, {run['outcome']}")
+            out.append("")
+            if not run["passed"] or not run.get("admitted"):
+                out.extend(["Failed run" if not run["passed"] else "No import", ""])
+                continue
+            profile = checked_profile(run)
+            out.append(f"Sampled cache maxima in bytes, write {profile['writeCacheBytes']} "
+                       f"({profile['writeSamples']} samples), listing {profile['listingCacheBytes']} "
+                       f"({profile['listingSamples']} samples).")
+            out.append("")
+            out.append(f"Write {run['timings']['importWrite']} ms, BEGIN {profile['beginNanos'] / 1e6:.1f} ms, "
+                       f"COMMIT {profile['commitNanos'] / 1e6:.1f} ms, other {profile['otherNanos'] / 1e6:.1f} ms.")
+            out.extend(["", "| statements | prepares | steps | prepare ms | step ms |", "| --- | --- | --- | --- | --- |"])
+            for name, stats in profile["statements"].items():
+                out.append(f"| {name} | {stats['prepares']} | {stats['steps']} | "
+                           f"{stats['prepareNanos'] / 1e6:.1f} | {stats['stepNanos'] / 1e6:.1f} |")
+            out.append("")
+    return out
 
 
 def ledger(rows):
@@ -362,6 +408,9 @@ def ledger(rows):
                     cells.append(f"{max(values) / MIB:.1f}" if values else "-")
             out.append("| " + " | ".join(cells) + " |")
         out.append("")
+        if here[0]["gates"] is None:
+            out.extend(sqlite_ledger(here))
+            continue
         gate_names = GATE_NAMES
         out.append("| heap MiB | chapters | scenario | shape | " + " | ".join(gate_names) + " |")
         out.append("| --- | --- | --- | --- | " + " | ".join("---" for _ in gate_names) + " |")

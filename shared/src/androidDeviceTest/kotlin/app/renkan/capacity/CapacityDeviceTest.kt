@@ -62,6 +62,7 @@ class CapacityDeviceTest {
             productionAvailableBytes = productionAvailableBytes(heapMiB),
             databasePath = database.toPath(),
             workDir = work.toPath(),
+            sqliteExtension = if (arguments.getString(ARG_SQLITE)?.toBooleanStrict() == true) "librenkan_cache.so" else null,
             capChapters = if (scenario == Scenario.OverCap) CAPACITY_CHAPTER_CAP else null,
         )
         val result = try {
@@ -107,6 +108,7 @@ class CapacityDeviceTest {
         const val STATUS_PATH = "capacityResult"
 
         const val ARG_ENTRY = "renkan.capacity"
+        const val ARG_SQLITE = "renkan.capacitySqlite"
         const val ARG_BATCH = "renkan.capacityBatch"
         const val ARG_RUN = "renkan.capacityRun"
         const val ARG_HEAP = "renkan.capacityHeap"

@@ -58,7 +58,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Sets up sources in the library's database and browses them through [gateway].
@@ -348,7 +347,7 @@ class SourceController(
             show { it.copy(offersProblem = null) }
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(source) { gateway.abilities(source, browsing.connection) } }
+                val answer = browseAnswer { withKey(source) { gateway.abilities(source, browsing.connection) } }
                 synchronized(lock) {
                     if (describing === job) show { if (it.source == source) it.copy(offers = answer.getOrNull() ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
                 }
@@ -450,7 +449,7 @@ class SourceController(
             val page = listed + 1
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
+                val answer = browseAnswer { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
                 synchronized(lock) {
                     if (listing !== job) return@synchronized
                     answer.onSuccess { listed = page }
@@ -494,7 +493,7 @@ class SourceController(
             val pending = mutableState.value.link
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
+                val answer = browseAnswer { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
                 val found = answer.getOrNull()
                 val offer = if (found != null && pending != null) offerFor(pending, browsing.source, found) else null
                 // A change to Ready and the first matches for a title must not pass each other.
@@ -914,7 +913,11 @@ class SourceController(
                 SearchReply.Page(listOf(ListedTitle(listing.seriesKey, listing.seriesTitle)), hasMore = false)
             }
         } catch (failure: SourceFailure) {
-            if (failure.problem == SourceProblem.Unsupported) SearchReply.Unsupported else throw failure
+            when (failure.sourceProblem()) {
+                SourceProblem.TimedOut -> SearchReply.TimedOut
+                SourceProblem.Unsupported -> SearchReply.Unsupported
+                else -> throw failure
+            }
         }
     }
 
@@ -969,7 +972,7 @@ class SourceController(
         scope.launch(work) {
             try {
                 library.showStored("Checking “$title” for new chapters…")
-                val found = answerOf { gateway.refresh(editionId) }
+                val found = browseAnswer { gateway.refresh(editionId) }
                 library.showStored(
                     found.fold(
                         { count ->
@@ -1236,6 +1239,14 @@ class SourceController(
         /** Shown when a title from a backup can't be added as an edition of its source, naming nothing of it. */
         const val KEPT_SEPARATELY =
             "This title is kept separately in your library, so it wasn't added. Use Add to library or Restore where it shows."
+
+        /** A call may end while its screen stays open. Leaving the screen still cancels the job. */
+        suspend fun <T> browseAnswer(ask: suspend () -> T): Result<T> = try {
+            answerOf(ask)
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(cancelled)
+        }
 
         /** [ask]'s answer or why there is none, except for being cancelled. */
         suspend fun <T> answerOf(ask: suspend () -> T): Result<T> = try {

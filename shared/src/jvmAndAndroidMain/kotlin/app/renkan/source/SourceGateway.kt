@@ -70,6 +70,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -909,11 +910,14 @@ class SourceGateway(
             val answer = request()
             if (isEmpty(answer) && seen.problemSince(before) == SourceProblem.SignInNeeded) throw SourceFailure(SourceProblem.SignInNeeded)
             return answer
+        } catch (failure: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw SourceFailure(SourceProblem.TimedOut, cause = failure)
         } catch (failure: SourceFailure) {
             val problem = if (failure.problem == SourceProblem.Failed) seen.problemSince(before) ?: failure.problem else failure.problem
             val refused = if (problem == SourceProblem.OriginNotApproved) seen.refusedSince(before) else emptySet()
             if (problem == failure.problem && refused.isEmpty()) throw failure
-            throw SourceFailure(problem, failure.detail, failure, refused)
+            throw SourceFailure(problem, failure.detail, failure, refused, failure.notStarted)
         } finally {
             if (seen.problemSince(before) == SourceProblem.OriginNotApproved) mutableRefusals.update { it + 1 }
         }

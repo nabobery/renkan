@@ -110,7 +110,7 @@ class ScheduledBackupsScreenTest {
         val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, paused = true, schedule = failed))
         setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
         onNodeWithText("Last saved today.").assertExists()
-        onNodeWithText("The latest copy failed because the folder's disk is too full.").assertExists()
+        onNodeWithText("There was not enough disk space for the latest copy.").assertExists()
         onNodeWithText("Back up now").performScrollTo().performClick()
         assertEquals(listOf("backUpNow"), schedule.calls)
         onNodeWithText("Resume").assertIsEnabled()
