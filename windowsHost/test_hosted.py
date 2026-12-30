@@ -72,10 +72,11 @@ class HostedTest(unittest.TestCase):
         self.assertEqual(hosted.run(suite, self.report), 1)
         self.assertIn("| packages | FAIL | open &#124; open &lt;bad&gt; |", self.read_report())
 
-    def storage_report(self, log, expected, code=0):
+    def storage_report(self, log, expected, code=0, mode="readonly"):
         self.launch.side_effect = [(0, "fresh=true\n" + EXIT), (code, log), (0, "")]
-        self.run_suite.side_effect = suite.readonly_test
+        self.run_suite.side_effect = lambda: suite.readonly_test(mode)
         self.assertEqual(hosted.run(suite, self.report), expected)
+        self.assertEqual(self.launch.call_args_list[1].args, (mode,))
         return self.read_report()
 
     def test_writable_profile_is_a_measurement(self):
@@ -96,6 +97,24 @@ class HostedTest(unittest.TestCase):
 
     def test_storage_cannot_mask_launcher_failure(self):
         self.assertIn("| read-only storage | FAIL |", self.storage_report(WRITES + ANSWER + EXIT, 1, code=1))
+
+    def test_profileless_reports_absence_separately_from_access_denied(self):
+        for folder, write in (("absent", "win3"), ("absent", "denied"), ("present", "denied"), ("present", "wrote")):
+            with self.subTest(folder=folder, write=write):
+                suite.results.clear()
+                log = "profile=derived\n" + WRITES.replace("wrote", write) + ANSWER + EXIT + f"AC folder={folder}\n"
+                report = self.storage_report(log, 0, mode="readonly-profileless")
+                self.assertIn(f"| profileless storage | MEASURED | JVM answered, working=denied, temp=denied, "
+                              f"AC folder={folder}, AC write={write} |", report)
+
+    def test_profileless_requires_a_derived_sid_and_consistent_folder_evidence(self):
+        for log in (WRITES + "AC folder=present\n", "profile=derived\n" + WRITES,
+                    "profile=derived\n" + WRITES + "AC folder=absent\n",
+                    "profile=derived\n" + WRITES.replace("wrote", "win3") + "AC folder=present\n"):
+            with self.subTest(log=log):
+                suite.results.clear()
+                report = self.storage_report(log + ANSWER + EXIT, 1, mode="readonly-profileless")
+                self.assertIn("| profileless storage | FAIL |", report)
 
     def test_interrupt_keeps_partial_results_and_fails_despite_cleanup(self):
         suite.row("registry default", True, "open -> win5 -> win5")

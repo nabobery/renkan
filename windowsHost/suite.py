@@ -403,21 +403,32 @@ def dump_snapshot(roots):
     return dumps, inaccessible
 
 
-def readonly_test():
-    code, log = launch("readonly")
-    print("readonly", log.strip(), sep="\n")
+def readonly_test(mode="readonly"):
+    code, log = launch(mode)
+    print(mode, log.strip(), sep="\n")
     report = parse(log.encode())
-    writes = [report.get(key + " write") for key in ("working", "temp", "AC")]
+    working, temp, ac = (report.get(key + " write") for key in ("working", "temp", "AC"))
+    outcomes = ("denied", "wrote")
+    if mode == "readonly-profileless":
+        label = "profileless storage"
+        folder = report.get("AC folder")
+        observed = (report.get("profile") == "derived" and
+                    ((folder == "absent" and ac in ("win3", "win2", "denied")) or
+                     (folder == "present" and ac in outcomes)))
+        detail = f"AC folder={folder}, AC write={ac}"
+    else:
+        label = "read-only storage"
+        observed = ac in outcomes
+        detail = f"AC={ac}"
     jvm = report.get("jvm", "")
     answered = (jvm == "answered" and report.get("runtime") == "open" and report.get("user.home") == "true"
                 and report.get("java.io.tmpdir") == "true" and report.get("ErrorFileToStderr") == "true")
     failed = re.fullmatch(r"(load|create) failed -?[1-9]\d*", jvm)
     if (not code and "active=0 exit=0" in log and clean() and (answered or failed)
-            and all(value in ("denied", "wrote") for value in writes)):
-        results.append(("read-only storage", "MEASURED",
-                        f"JVM {jvm}, working={writes[0]}, temp={writes[1]}, AC={writes[2]}"))
+            and working in outcomes and temp in outcomes and observed):
+        results.append((label, "MEASURED", f"JVM {jvm}, working={working}, temp={temp}, {detail}"))
     else:
-        row("read-only storage", False, log[-400:])
+        row(label, False, log[-400:])
 
 
 def exchange_evidence(log):
@@ -568,6 +579,7 @@ def run_suite():
     if code or not clean():
         raise RuntimeError("startup cleanup failed " + log)
     readonly_test()
+    readonly_test("readonly-profileless")
     with fixtures() as fixture:
         before = control(fixture)
         ordinary = confined("check", fixture)
