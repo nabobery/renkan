@@ -78,6 +78,10 @@ private object SystemOfflineFiles : OfflineFiles {
         Files.move(from, to, ATOMIC_MOVE)
     }
 
+    // Android's allocatable bytes count cache the system clears only for a StorageManager.allocateBytes call, which
+    // needs a Context. Pages, SQLite and the reader's spill files are written without one, so the check counts only
+    // the space they can use now (ADR 0029).
+    @Suppress("UsableSpace")
     override fun usableSpace(directory: Path): Long = directory.toFile().usableSpace
 
     override fun attributes(path: Path): BasicFileAttributes? = try {
