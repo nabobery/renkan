@@ -131,7 +131,7 @@ The hosted CI job summary and `windows-host-results` artifact contain the same t
 | Scratch cutoff | Compare the first job write count above 1 MiB with the final length of the scratch file after termination. The probe attempts 2 MiB. Neither observation establishes a worst case. |
 | After-reply cutoff | Check for a poll above 1 MiB after acknowledgement, the final file length and `active=0 exit=77`. An exit timeout alone fails. |
 | Crash and dumps | Check the global and `bootstrap.exe` LocalDumps keys. Session cleanup and the scan of readable locations both count `.dmp`, `.mdmp`, `.hdmp`, `.dump`, `.hprof` and `.cab` files. Recovery tests each suffix with a synthetic marker. The workflow leaves WER settings unchanged. A clean scan covers only this crash and the locations observed. |
-| Registry survey | Compare the opened, denied and unwalked counts for each subtree and the truncation reason. Check the targeted locations and the HKCU categories. The full key list stays in `build/windowsHost/registry-survey/` and is not uploaded. |
+| Registry survey | Compare the opened, denied and unwalked counts for each subtree and the truncation reason. Check the targeted locations and the HKCU categories. Fail on a list write error, an enumeration or subkey query error, a missing target or unexpected outcome, or a listed byte count that differs from the copy. The full key list stays in `build/windowsHost/registry-survey/` and is not uploaded. |
 | Cleanup | Require both `.sid profile recovery` and `protected AC recovery` to remove the session, profile and folder. Check read-only file recovery, the exact-name and junction tests, the parent marker and the final profile count. The walk uses the held directory handles. |
 
 [GitHub's hosted Windows runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) run as administrators. The physical machine evidence below covers a filtered and a Basic User token, Defender and a clean start. A separately created standard-user account and a clean installation remain unverified.
@@ -151,13 +151,17 @@ These results match hosted CI. The job read back `UI=255`, the ordinary AppConta
 
 The `registry-survey` mode runs the probe in the production configuration: LPAC with only `registryRead`. Native code walks `HKLM\SOFTWARE`, `HKLM\SYSTEM\CurrentControlSet` and `HKCU`, opening each key with `KEY_READ` relative to its parent. It reads no values. Each subtree is bounded to depth 4, 20,000 attempted keys and 20 seconds. The probe writes the opened names to scratch, and the launcher copies them out after the job ends. The suite reports only counts and generic categories. It keeps the full list in an untracked file under `build/`.
 
+Open and denied below describe a `KEY_READ` open, which needs more rights than querying values. A denied key may still have values readable with narrower rights. The walk skips the descendants of a key it cannot open, so it does not cover readable keys below a denied parent.
+
+The suite reports FAIL when the probe cannot write its key list, when an enumeration or a subkey query fails, when a targeted key is missing or returns an unexpected error, and when the probe's byte count differs from the launcher's copy. The measurements below were taken before these checks were added.
+
 | Subtree | Opened | Denied | Below depth 4 | Stopped by |
 | --- | --- | --- | --- | --- |
 | `HKLM\SOFTWARE` | 19,900 | 100 | 1,522 | key limit |
 | `HKLM\SYSTEM\CurrentControlSet` | 6,552 | 417 | 13,465 | complete |
 | `HKCU` | 3,272 | 186 | 1,161 | complete |
 
-Both tokens opened the same 29,721 keys. The `HKLM\SOFTWARE` walk reached its key limit in under a second, so it does not cover the whole subtree. Under `HKCU` the helper opened 5 of 16 top-level keys: `Control Panel`, `EUDC`, `Environment`, `Keyboard Layout` and `Software`. Under `HKCU\Software` it opened `Classes`, `Microsoft` and `Policies`, which is 3 of 60 subkeys, and 7 of 116 keys under `Microsoft`. No other vendor's key was readable.
+The table's 29,724 opened keys include the three roots. Both tokens listed the same 29,721 keys below them. The `HKLM\SOFTWARE` walk reached its key limit in under a second, so it does not cover the whole subtree. Under `HKCU` the helper opened 5 of 16 top-level keys: `Control Panel`, `EUDC`, `Environment`, `Keyboard Layout` and `Software`. Under `HKCU\Software` it opened `Classes`, `Microsoft` and `Policies`, which is 3 of 60 subkeys, and 7 of 116 keys under `Microsoft`. No other vendor key directly under `HKCU\Software` opened with `KEY_READ` during this walk. The 5, 3 and 7 are the direct children in the helper's listing. The 16, 60 and 116 come from enumerating the same keys under the signed-in user's own token with PowerShell `Get-ChildItem`, cross-checked with `reg query`. Both counts cover only the subkeys their token can enumerate.
 
 | Targeted key | LPAC with `registryRead` |
 | --- | --- |
@@ -172,9 +176,9 @@ Both tokens opened the same 29,721 keys. The `HKLM\SOFTWARE` walk reached its ke
 | `HKLM\...\Winlogon` | Open |
 | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` | Open |
 | `HKLM\...\Session Manager\Environment` | Open |
-| `HKLM\SAM` and `HKLM\SECURITY` | Denied |
+| `HKLM\SAM\SAM` and `HKLM\SECURITY\Policy` | Denied |
 
-Credential Manager keeps its credentials in DPAPI-protected files, not in the registry, so the survey does not cover it. LSA secrets live under `HKLM\SECURITY`, which was denied.
+Credential Manager keeps its credentials in DPAPI-protected files, not in the registry, so the survey does not cover it. LSA secrets live under `HKLM\SECURITY\Policy\Secrets`. The `KEY_READ` open of `HKLM\SECURITY\Policy` was denied, and the survey did not try the keys below it.
 
 The survey read no values, so it cannot say whether any key holds a secret now. Several readable keys can hold one:
 
@@ -183,7 +187,7 @@ The survey read no values, so it cannot say whether any key holds a secret now. 
 - Explorer's history records typed commands and paths, and a typed command can include a token.
 - Internet Settings can hold a proxy address with embedded credentials.
 
-The browser key that was readable sits under `HKCU\Software\Microsoft`. The survey does not show what it holds.
+The readable browser key is `HKCU\Software\Microsoft\Internet Explorer\IntelliForms`, where Internet Explorer kept form autocomplete data. `HKCU\Software\Microsoft\Edge` exists but did not open. The survey does not show what IntelliForms holds.
 
 ### Defender
 
