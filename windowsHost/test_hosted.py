@@ -116,6 +116,12 @@ class HostedTest(unittest.TestCase):
                 report = self.storage_report(log + ANSWER + EXIT, 1, mode="readonly-profileless")
                 self.assertIn("| profileless storage | FAIL |", report)
 
+    def test_profileless_summary_identifies_a_check_of_the_expected_path(self):
+        log = ("profile=derived\nAC lookup HRESULT=-2147024894\n" + WRITES.replace("wrote", "win3")
+               + ANSWER + EXIT + "AC folder=absent\n")
+        report = self.storage_report(log, 0, mode="readonly-profileless")
+        self.assertIn("AC folder=absent, AC write=win3, expected path (lookup HRESULT -2147024894)", report)
+
     def test_interrupt_keeps_partial_results_and_fails_despite_cleanup(self):
         suite.row("registry default", True, "open -> win5 -> win5")
         self.run_suite.side_effect = KeyboardInterrupt()

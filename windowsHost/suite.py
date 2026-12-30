@@ -416,6 +416,8 @@ def readonly_test(mode="readonly"):
                     ((folder == "absent" and ac in ("win3", "win2", "denied")) or
                      (folder == "present" and ac in outcomes)))
         detail = f"AC folder={folder}, AC write={ac}"
+        if "AC lookup HRESULT" in report:
+            detail += f", expected path (lookup HRESULT {report['AC lookup HRESULT']})"
     else:
         label = "read-only storage"
         observed = ac in outcomes

@@ -179,28 +179,34 @@ inline void removeEntry(HANDLE entry, const wstring& name) {
     check(SetFileInformationByHandle(entry, FileDispositionInfo, &remove, sizeof(remove)), "remove session entry");
 }
 
+inline fs::path packageDirectory(const wstring& name) {
+    wchar_t local[MAX_PATH];
+    auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    require(length && length < MAX_PATH, "local app data");
+    return fs::path(local) / "Packages" / name;
+}
+
 inline void cleanup(HANDLE session, const wstring& name) {
-    require(name.size() == 44 && name.substr(0, 12) == L"renkan.test." &&
-            name.find_first_not_of(L"0123456789abcdef", 12) == wstring::npos, "session name");
+    const bool profileless = name.size() == 48 && name.substr(44) == L".sid";
+    require((profileless || name.size() == 44) && name.substr(0, 12) == L"renkan.test." &&
+            name.substr(12, 32).find_first_not_of(L"0123456789abcdef") == wstring::npos, "session name");
     PSID sid;
     require(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(name.c_str(), &sid)), "derive SID");
     Sid owned(sid, FreeSid);
     auto mapping = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\"
                    L"AppContainer\\Mappings\\" + sidText(sid);
-    wchar_t local[MAX_PATH];
-    auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    require(length && length < MAX_PATH, "local app data");
-    auto package = fs::path(local) / "Packages" / name;
     require(!(attributes(session) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe session root");
     children(session, removeEntry);
-    HRESULT result = DeleteAppContainerProfile(name.c_str());
-    require(SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
-            result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "delete profile", result);
+    if (!profileless) {
+        HRESULT result = DeleteAppContainerProfile(name.c_str());
+        require(SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
+                result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "delete profile", result);
+    }
     HKEY key;
     auto status = RegOpenKeyExW(HKEY_CURRENT_USER, mapping.c_str(), 0, KEY_READ, &key);
     if (status == ERROR_SUCCESS) RegCloseKey(key);
     require(status == ERROR_FILE_NOT_FOUND, "profile remains", status);
-    require(!fs::exists(package), "profile data remains");
+    require(!fs::exists(packageDirectory(name)), "profile data remains");
     FILE_DISPOSITION_INFO remove{TRUE};
     check(SetFileInformationByHandle(session, FileDispositionInfo, &remove, sizeof(remove)), "remove session");
 }
@@ -239,19 +245,29 @@ inline void verifyRuntimeAcl(const fs::path& image, PSID sid) {
     require(found, "missing JVM access");
 }
 
+inline bool readOnlyStorage(const string& mode) {
+    return mode == "readonly" || mode == "readonly-profileless";
+}
+
 inline Sid prepare(const fs::path& root, const fs::path& directory, const string& mode) {
     inject(mode, "profile");
     PSID raw;
     auto name = directory.filename().wstring();
-    auto result = CreateAppContainerProfile(name.c_str(), name.c_str(), L"Renkan probe", nullptr, 0, &raw);
-    require(SUCCEEDED(result), "create profile", result);
+    if (mode == "readonly-profileless") {
+        auto result = DeriveAppContainerSidFromAppContainerName(name.c_str(), &raw);
+        require(SUCCEEDED(result), "derive profileless SID", result);
+        std::cout << "profile=derived\n";
+    } else {
+        auto result = CreateAppContainerProfile(name.c_str(), name.c_str(), L"Renkan probe", nullptr, 0, &raw);
+        require(SUCCEEDED(result), "create profile", result);
+    }
     Sid sid(raw, FreeSid);
     inject(mode, "acl");
     auto image = directory / "image";
     auto scratch = directory / L"読";
     require(fs::create_directory(image) && fs::create_directory(scratch), "session layout");
     grant(image, raw, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
-    grant(scratch, raw, FILE_GENERIC_READ | (mode == "readonly" ? FILE_GENERIC_EXECUTE : FILE_GENERIC_WRITE));
+    grant(scratch, raw, FILE_GENERIC_READ | (readOnlyStorage(mode) ? FILE_GENERIC_EXECUTE : FILE_GENERIC_WRITE));
     if (mode == "check" || mode == "lpac" || mode == "lpac-empty") {
         auto shared = directory / "shared";
         require(fs::create_directory(shared), "new shared fixture");

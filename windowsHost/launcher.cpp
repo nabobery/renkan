@@ -149,7 +149,7 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
               DWORD pid, HANDLE process, const fs::path& directory) {
     auto deadline = GetTickCount64() + 30000;
     require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
-    if (mode == "readonly") receive(data, mode, deadline);
+    if (readOnlyStorage(mode)) receive(data, mode, deadline);
     DWORD length = receive(data, mode, deadline);
     if (!length) return;
     if (mode == "stall" || mode == "readonly-file") barrier(pid);
@@ -209,6 +209,19 @@ void grantRegistryCanary(const string& request, PSID sid) {
     require(!status, "write registry fixture", status);
 }
 
+fs::path storageFixture(PSID sid, const wstring& name, bool profileless) {
+    PWSTR folder;
+    auto result = GetAppContainerFolderPath(sidText(sid).c_str(), &folder);
+    if (profileless && FAILED(result)) {
+        std::cout << "AC lookup HRESULT=" << result << "\n";
+        return packageDirectory(name) / "AC";
+    }
+    require(SUCCEEDED(result), "resolve profile storage", result);
+    std::unique_ptr<void, decltype(&CoTaskMemFree)> owned(folder, CoTaskMemFree);
+    if (!profileless) require(fs::is_directory(folder), "missing profile storage");
+    return folder;
+}
+
 void launch(const fs::path& directory, PSID sid, const string& mode, string request) {
     auto job = makeJob(mode);
     Channel control(job.get(), true), data(job.get(), false);
@@ -254,13 +267,10 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     auto length = GetWindowsDirectoryW(system, MAX_PATH);
     require(length && length < MAX_PATH, "Windows directory");
     wstring env = L"APPDATA=" + cwd.wstring() + L'\0' + L"LOCALAPPDATA=" + cwd.wstring() + L'\0';
-    if (mode == "readonly") {
-        PWSTR folder;
-        auto result = GetAppContainerFolderPath(sidText(sid).c_str(), &folder);
-        require(SUCCEEDED(result), "resolve profile storage", result);
-        std::unique_ptr<void, decltype(&CoTaskMemFree)> owned(folder, CoTaskMemFree);
-        require(fs::is_directory(folder), "missing profile storage");
-        env += L"RENKAN_PROBE_AC=" + wstring(folder) + L'\0';
+    fs::path storage;
+    if (readOnlyStorage(mode)) {
+        storage = storageFixture(sid, directory.filename().wstring(), mode == "readonly-profileless");
+        env += L"RENKAN_PROBE_AC=" + storage.wstring() + L'\0';
     }
     env += wstring(L"SystemRoot=") + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
            + L"TMP=" + cwd.wstring() + L'\0' + L"USERPROFILE=" + cwd.wstring() + L'\0';
@@ -290,6 +300,9 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         throw;
     }
     reap(owner, pi.hProcess);
+    if (mode == "readonly-profileless") {
+        std::cout << "AC folder=" << (fs::is_directory(storage) ? "present" : "absent") << "\n";
+    }
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -314,10 +327,11 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
-            mode == "after-reply" || mode == "readonly" || mode == "fail-profile" ||
+            mode == "after-reply" || readOnlyStorage(mode) || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
+    if (mode == "readonly-profileless") request = "readonly\n";
     if (fixture) {
         std::ifstream stream(fs::path(argv[2]), std::ios::binary);
         char bytes[8193];
@@ -325,7 +339,9 @@ int wmain(int argc, wchar_t** argv) try {
         require(stream.eof() && stream.gcount() && stream.gcount() < sizeof(bytes), "fixture length");
         request.assign(bytes, size_t(stream.gcount()));
     }
-    auto session = sessions / uniqueName();
+    auto name = uniqueName();
+    if (mode == "readonly-profileless") name += L".sid";
+    auto session = sessions / name;
     privateDirectory(session);
     try {
         auto sid = prepare(root, session, mode);
