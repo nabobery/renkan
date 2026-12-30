@@ -22,6 +22,15 @@ class EvidenceTest(unittest.TestCase):
             "HKLM code page": ("FAIL", "open -> open -> win5"),
         })
 
+    def test_job_readback_distinguishes_tokens_before_resume(self):
+        for mode, flags in (("check", "LPAC=0 allPackages=1"), ("lpac", "LPAC=1 allPackages=0")):
+            log = f"job flags=1 UI=255\n{flags}\nresumed\n"
+            suite.job_evidence(mode, log)
+            suite.job_evidence("check" if mode == "lpac" else "lpac", log)
+            suite.job_evidence(mode, "job flags=1 UI=6\nresumed\n" + flags)
+            self.assertEqual([status for _, status, _ in suite.results[-6:]],
+                             ["PASS", "PASS", "PASS", "FAIL", "FAIL", "FAIL"])
+
     def test_scratch_reports_first_poll_and_final_file_separately(self):
         log = ("write limit exceeded at 1200000 bytes\nwrite limit exceeded at 1600000 bytes\n"
                "reap 0.1 ms active=0 exit=77\nscratch file bytes=2097152\n")

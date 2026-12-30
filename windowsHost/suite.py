@@ -493,6 +493,16 @@ def token(log):
     return next(line.split()[1] for line in log.splitlines() if line.startswith("token "))
 
 
+def job_evidence(mode, log):
+    label = "LPAC" if mode == "lpac" else "AppContainer"
+    setup = log.partition("resumed")[0]
+    ui = re.search(r"^job .* UI=(\d+)$", setup, re.MULTILINE)
+    row(label + " UI limits", bool(ui and ui[1] == "255"), "UI=" + (ui[1] if ui else "missing"))
+    flags = re.search(r"^LPAC=([01]) allPackages=([01])$", setup, re.MULTILINE)
+    expected = ("1", "0") if mode == "lpac" else ("0", "1")
+    row(label + " token", bool(flags and flags.groups() == expected), flags[0] if flags else "missing")
+
+
 def confined(mode, fixture):
     data, startup, server, inherited, root, pipe, registry = fixture
     request = root / "request"
@@ -505,6 +515,7 @@ def confined(mode, fixture):
         except FileNotFoundError:
             pass
     print(mode, log.strip() if code else log.partition("resumed")[0].strip(), timing(log), sep="\n")
+    job_evidence(mode, log)
     report = parse(log.encode()) if not code else {}
     if K.WaitForSingleObject(inherited, 0) != 258:
         report["inherited"] = "open"
