@@ -16,9 +16,15 @@ Use a fresh AppContainer SID for each session. The target is a [less privileged 
 
 ### Registry access
 
-Keep `registryRead`. Without it the JVM failed to load. Restricting access to individual system keys would require an administrator to change their access lists. [Chromium's Windows sandbox](https://github.com/chromium/chromium/blob/main/sandbox/policy/win/sandbox_win.cc#L368) also grants this capability to LPAC processes.
+Keep `registryRead` in this prototype. Without it the JVM failed to load. Restricting access to individual system keys would require an administrator to change their access lists. The exposure described below is a measured limit of the prototype, not an accepted one. Windows sources stay off until extension code runs without this capability.
 
-Treat every Windows setting the capability allows the helper to read as visible to extension code. The four registry values below are examples. Renkan keeps no secrets in the registry. Windows DPAPI protects files containing [backup recovery secrets](./0028-desktop-recovery-secrets.md) and [the wrapping key for source secrets](./0042-desktop-source-secrets.md). The [physical machine survey](#physical-machine-evidence) found keys that can hold secrets: the user and system environment, the Winlogon key and Explorer's history. Treat anything a person or another program puts in those places as readable by extension code.
+Chromium grants `registryRead` to LPAC only for [its service processes](https://github.com/chromium/chromium/blob/398440c4d172e6d452e774b395a5fed8c97a1dad/sandbox/policy/win/sandbox_win.cc#L379-L395), such as the network service, the proxy resolver and the Media Foundation CDM. Its [default sandboxed process](https://github.com/chromium/chromium/blob/398440c4d172e6d452e774b395a5fed8c97a1dad/sandbox/policy/win/sandbox_win.cc#L218-L226) starts with a restricted token and lowers it to `USER_LOCKDOWN` at untrusted integrity before running its own code.
+
+The next prototype follows that pattern. It loads the JVM with the access startup needs, then lowers the helper's token before any extension code runs. It passes when the existing denial checks still hold and a synthetic registry canary in each readable location is denied. A check that refuses to start sources while a plaintext `Winlogon` `DefaultPassword` value exists may supplement it. That check reads only the value's metadata and does not replace the token change.
+
+Do not add per-session deny entries to the person's own registry keys. They cannot reach `HKLM`. Inherited entries do not reach protected child keys, and explicit entries on a child take precedence over inherited ones. Entries left after a crash stay in the person's profile, and roaming profiles or Group Policy can copy or replace them.
+
+Treat every Windows setting the capability allows the helper to read as visible to extension code. The four registry values below are examples. Renkan keeps no secrets in the registry. Windows DPAPI protects files containing [backup recovery secrets](./0028-desktop-recovery-secrets.md) and [the wrapping key for source secrets](./0042-desktop-source-secrets.md). The [physical machine survey](#physical-machine-evidence) found keys that can hold secrets: the user and system environment, the Winlogon key and Explorer's history. It also opened `HKCU\Software\Classes`, whose file associations and protocol handlers can reveal installed tools and their command lines. Treat anything a person or another program puts in those places as readable by extension code.
 
 ### Crash reports
 
@@ -199,7 +205,7 @@ Before the first run, the build directory, the launcher's `sessions` directory, 
 
 ## Consequences
 
-Keep Windows sources off until the storage bound holds. The registry survey also has to cover the rest of `HKLM\SOFTWARE`, run under a separate standard-user account, and settle how to handle readable environment variables and Winlogon. The prototype runs only trusted code. It provides no per-process guarantee against local dumps.
+Keep Windows sources off until the storage bound holds and extension code runs without `registryRead`. The registry survey also has to cover the rest of `HKLM\SOFTWARE` and run under a separate standard-user account. The prototype runs only trusted code. It provides no per-process guarantee against local dumps.
 
 ## Running the checks
 
