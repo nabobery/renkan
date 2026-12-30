@@ -46,6 +46,12 @@ EXPECTED = {
     "HeapDumpOnOutOfMemoryError": "false", "CreateCoredumpOnCrash": "false",
     "UsePerfData": "false", "DisableAttachMechanism": "true",
 }
+SURVEY_ROOTS = ("HKLM\\SOFTWARE", "HKLM\\SYSTEM\\CurrentControlSet", "HKCU")
+SURVEY_FIELDS = re.compile(r"attempted=(\d+) opened=(\d+) denied=(\d+) absent=(\d+) other=(\d+) "
+                           r"enumErrors=(\d+) unwalked=(\d+) truncated=(none|keys|time) ms=(\d+)")
+HKCU_STANDARD = ("AppEvents", "Console", "Control Panel", "Environment", "EUDC", "Keyboard Layout", "Network",
+                 "Printers", "Software", "System", "Uninstall", "Volatile Environment")
+HKCU_SOFTWARE_STANDARD = ("Classes", "Microsoft", "Policies", "RegisteredApplications", "Wow6432Node")
 results = []
 
 
@@ -266,7 +272,8 @@ def profiles():
 
 
 def launch(mode, *args, **kwargs):
-    proc = sp.run([EXE, mode, *args], capture_output=True, timeout=75 if mode == "crash" else 45, **kwargs)
+    timeout = {"crash": 75, "registry-survey": 150}.get(mode, 45)
+    proc = sp.run([EXE, mode, *args], capture_output=True, timeout=timeout, **kwargs)
     text = (proc.stdout + proc.stderr).decode(errors="replace")
     text = text.replace("\r\n", "\n")
     return proc.returncode, text
@@ -494,6 +501,84 @@ def readonly_test(mode="readonly"):
         row(label, False, log[-400:])
 
 
+def survey_paths(listing):
+    paths = {}
+    stack = None
+    for line in listing.splitlines():
+        if line.startswith("#"):
+            root = line[1:]
+            if root not in SURVEY_ROOTS or root in paths:
+                return None
+            paths[root], stack = [], []
+            continue
+        depth, tab, name = line.partition("\t")
+        if stack is None or not tab or not depth.isdigit() or not 1 <= int(depth) <= len(stack) + 1 or not name:
+            return None
+        stack[int(depth) - 1:] = [name]
+        paths[root].append(root + "\\" + "\\".join(stack))
+    return paths if set(paths) == set(SURVEY_ROOTS) else None
+
+
+def hkcu_categories(paths):
+    readable, vendors = set(), 0
+    for path in paths:
+        parts = path.split("\\")[1:]
+        if len(parts) == 1:
+            readable.add(parts[0] if parts[0] in HKCU_STANDARD else "other top-level")
+        elif len(parts) == 2 and parts[0] == "Software":
+            if parts[1] in HKCU_SOFTWARE_STANDARD:
+                readable.add("Software\\" + parts[1])
+            else:
+                vendors += 1
+    return sorted(readable), vendors
+
+
+def survey_rows(report, paths):
+    rows = []
+    listed = report.get("survey list", "")
+    complete = listed.endswith(" truncated=0")
+    for root in SURVEY_ROOTS:
+        fields = SURVEY_FIELDS.fullmatch(report.get("survey " + root, ""))
+        if not fields or paths is None:
+            rows.append(("survey " + root, "FAIL", report.get("survey " + root, "missing")))
+            continue
+        attempted, opened, denied, absent, other, errors, unwalked = map(int, fields.groups()[:7])
+        consistent = (opened + denied + absent + other == attempted
+                      and (not complete or len(paths[root]) == max(0, opened - 1)))
+        detail = (f"opened {opened} of {attempted} keys, denied {denied}, absent {absent}, other {other}, "
+                  f"enumeration errors {errors}, {unwalked} keys below depth limit, "
+                  f"truncated={fields[8]}, {fields[9]} ms")
+        rows.append(("survey " + root, "MEASURED" if consistent else "FAIL", detail))
+    targets = {key.removeprefix("target "): value for key, value in report.items() if key.startswith("target ")}
+    rows.append(("survey targets", "MEASURED" if targets else "FAIL",
+                 ", ".join(f"{key}={value}" for key, value in targets.items()) or "missing"))
+    if paths is not None:
+        categories, vendors = hkcu_categories(paths["HKCU"])
+        rows.append(("survey HKCU categories", "MEASURED",
+                     ", ".join(categories) + f"; {vendors} other HKCU\\Software keys"))
+    rows.append(("survey list", "MEASURED" if listed else "FAIL",
+                 f"{listed or 'missing'}, {report.get('survey limits', 'limits missing')}"))
+    return rows
+
+
+def registry_survey():
+    code, log = launch("registry-survey")
+    head, marker, listing = log.partition("survey listing:\n")
+    report = parse(head.encode())
+    copied = re.search(r"^survey copy bytes=(\d+)$", head, re.MULTILINE)
+    paths = survey_paths(listing) if marker else None
+    if code or "active=0 exit=0" not in head or not copied or int(copied[1]) != len(listing.encode()) \
+            or not clean():
+        paths = None
+        row("registry survey", False, head[-400:])
+    if paths is not None:
+        output = ROOT / "registry-survey" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.txt"
+        output.parent.mkdir(exist_ok=True)
+        output.write_text("".join(path + "\n" for root in SURVEY_ROOTS for path in paths[root]), encoding="utf-8")
+        print("registry survey key list:", output)
+    results.extend(survey_rows(report, paths))
+
+
 def exchange_evidence(log):
     response = re.search(r"^response bytes=(\d+)$", log, re.MULTILINE)
     file = re.search(r"^marker bytes=(\d+)$", log, re.MULTILINE)
@@ -660,6 +745,7 @@ def run_suite():
         ordinary = confined("check", fixture)
         limited = confined("lpac", fixture)
         compare(before, ordinary, limited)
+    registry_survey()
     scratch_test()
     scratch_test("after-reply")
     crash_and_lifecycle()

@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -106,6 +108,86 @@ class EvidenceTest(unittest.TestCase):
             _, settings = suite.dump_roots()
         self.assertIn("global present", settings)
         self.assertIn("bootstrap.exe present", settings)
+
+
+SURVEY_REPORT = {
+    **{f"survey {root}": f"attempted={n} opened={n - 1} denied=1 absent=0 other=0 enumErrors=0 unwalked=0 "
+                         f"truncated=none ms=5" for root, n in (("HKLM\\SOFTWARE", 3),
+                                                                 ("HKLM\\SYSTEM\\CurrentControlSet", 2),
+                                                                 ("HKCU", 7))},
+    "survey list": "bytes=90 truncated=0",
+    "survey limits": "depth=4 keys=20000 ms=20000 per subtree",
+    "target HKCU Environment": "open",
+    "target HKCU browsers": "present=1 readable=0 of 7",
+}
+SURVEY_LISTING = ("#HKLM\\SOFTWARE\n1\tClasses\n#HKLM\\SYSTEM\\CurrentControlSet\n#HKCU\n"
+                  "1\tEnvironment\n1\tSoftware\n2\tClasses\n2\tPrivateVendor\n3\tAccount\n")
+
+
+class SurveyTest(unittest.TestCase):
+    def setUp(self):
+        suite.results.clear()
+        self.addCleanup(suite.results.clear)
+
+    def test_tree_listing_becomes_full_paths(self):
+        paths = suite.survey_paths(SURVEY_LISTING)
+        self.assertEqual(paths["HKCU"], ["HKCU\\Environment", "HKCU\\Software", "HKCU\\Software\\Classes",
+                                         "HKCU\\Software\\PrivateVendor", "HKCU\\Software\\PrivateVendor\\Account"])
+        self.assertEqual(paths["HKLM\\SYSTEM\\CurrentControlSet"], [])
+
+    def test_malformed_listing_is_rejected(self):
+        for listing in ("1\tOrphan\n", "#HKCU\n2\tSkipped\n", "#HKCU\n1\t\n", "#HKU\n",
+                        "#HKLM\\SOFTWARE\n#HKCU\n", SURVEY_LISTING + "#HKCU\n"):
+            self.assertIsNone(suite.survey_paths(listing), listing)
+
+    def test_rows_report_aggregates_without_vendor_names(self):
+        rows = suite.survey_rows(SURVEY_REPORT, suite.survey_paths(SURVEY_LISTING))
+        self.assertEqual({status for _, status, _ in rows}, {"MEASURED"})
+        details = dict((name, detail) for name, _, detail in rows)
+        self.assertIn("opened 6 of 7 keys, denied 1", details["survey HKCU"])
+        self.assertEqual(details["survey HKCU categories"],
+                         "Environment, Software, Software\\Classes; 1 other HKCU\\Software keys")
+        self.assertIn("HKCU browsers=present=1 readable=0 of 7", details["survey targets"])
+        self.assertNotIn("PrivateVendor", repr(rows))
+        self.assertNotIn("Account", repr(rows))
+
+    def test_counts_must_match_the_complete_listing(self):
+        report = {**SURVEY_REPORT, "survey HKCU": SURVEY_REPORT["survey HKCU"].replace("opened=6", "opened=5")
+                  .replace("denied=1", "denied=2")}
+        rows = suite.survey_rows(report, suite.survey_paths(SURVEY_LISTING))
+        self.assertEqual([status for name, status, _ in rows if name == "survey HKCU"], ["FAIL"])
+        truncated = {**report, "survey list": "bytes=90 truncated=1"}
+        rows = suite.survey_rows(truncated, suite.survey_paths(SURVEY_LISTING))
+        self.assertEqual([status for name, status, _ in rows if name == "survey HKCU"], ["MEASURED"])
+
+    def test_missing_subtree_fails(self):
+        report = {key: value for key, value in SURVEY_REPORT.items() if key != "survey HKCU"}
+        rows = suite.survey_rows(report, suite.survey_paths(SURVEY_LISTING))
+        self.assertIn(("survey HKCU", "FAIL", "missing"), rows)
+
+    def test_survey_keeps_the_key_list_in_a_local_file(self):
+        head = "".join(f"{key}={value}\n" for key, value in SURVEY_REPORT.items())
+        log = (head + "reap 1 ms active=0 exit=0\n"
+               f"survey copy bytes={len(SURVEY_LISTING.encode())}\nsurvey listing:\n" + SURVEY_LISTING)
+        with tempfile.TemporaryDirectory() as root, patch.object(suite, "ROOT", Path(root)), \
+                patch.object(suite, "launch", return_value=(0, log)), patch.object(suite, "clean", return_value=True):
+            suite.registry_survey()
+            written, = (Path(root) / "registry-survey").iterdir()
+            self.assertIn("HKCU\\Software\\PrivateVendor\\Account\n", written.read_text(encoding="utf-8"))
+        self.assertEqual({status for _, status, _ in suite.results}, {"MEASURED"})
+        self.assertNotIn("PrivateVendor", repr(suite.results))
+
+    def test_launcher_failure_or_short_copy_fails(self):
+        head = "".join(f"{key}={value}\n" for key, value in SURVEY_REPORT.items())
+        for code, copied in ((1, len(SURVEY_LISTING.encode())), (0, 3)):
+            suite.results.clear()
+            log = f"{head}reap 1 ms active=0 exit=0\nsurvey copy bytes={copied}\nsurvey listing:\n{SURVEY_LISTING}"
+            with tempfile.TemporaryDirectory() as root, patch.object(suite, "ROOT", Path(root)), \
+                    patch.object(suite, "launch", return_value=(code, log)), \
+                    patch.object(suite, "clean", return_value=True):
+                suite.registry_survey()
+                self.assertFalse((Path(root) / "registry-survey").exists())
+            self.assertEqual(suite.results[0][:2], ("registry survey", "FAIL"))
 
 
 class TableTest(unittest.TestCase):

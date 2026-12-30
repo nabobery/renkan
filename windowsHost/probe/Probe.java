@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 public final class Probe {
     private static native int registry(String suffix, int index);
     private static native void crash();
+    private static native String survey();
     private static native int junction();
     private static native int clipboard(int format);
     private static native int preferences(String name);
@@ -132,6 +133,7 @@ public final class Probe {
             if (mode.equals("readonly-file")) Files.setAttribute(marker, "dos:readonly", true);
         }
         if (mode.equals("check")) check(in);
+        if (mode.equals("registry-survey")) report.append(survey());
         if (mode.equals("crash")) record("crash", "armed");
         if (mode.equals("junction")) win32("junction", junction());
         if (mode.equals("printing")) record("print", "A\033\r\t\u007fB");

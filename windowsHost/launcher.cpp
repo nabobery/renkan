@@ -126,6 +126,23 @@ void verifyCrash(const fs::path& directory, DWORD pid) {
     std::cout << "HotSpot fatal exception 0xE0524B4E in checks.dll\n";
 }
 
+void copySurvey(const fs::path& directory) {
+    auto session = openDirectory(directory);
+    auto scratch = openScratch(session.get());
+    auto file = openChild(scratch.get(), L"survey", FILE_READ_DATA);
+    require(!(attributes(file.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected survey list");
+    LARGE_INTEGER size;
+    check(GetFileSizeEx(file.get(), &size), "survey list size");
+    require(size.QuadPart >= 0 && size.QuadPart <= 1024 * 1024, "survey list length");
+    string list(size_t(size.QuadPart), '\0');
+    DWORD read = 0;
+    if (!list.empty()) check(ReadFile(file.get(), list.data(), DWORD(list.size()), &read, nullptr), "read survey list");
+    require(read == list.size(), "short survey list");
+    std::cout << "survey copy bytes=" << read << "\nsurvey listing:\n";
+    std::cout.write(list.data(), list.size());
+    std::cout.flush();
+}
+
 DWORD receive(Channel& data, const string& mode, ULONGLONG deadline) {
     DWORD header;
     require(data.transfer(false, &header, sizeof(header), deadline), "header timeout");
@@ -147,7 +164,7 @@ DWORD receive(Channel& data, const string& mode, ULONGLONG deadline) {
 
 void exchange(Channel& control, Channel& data, const string& mode, string& request,
               DWORD pid, HANDLE process, const fs::path& directory) {
-    auto deadline = GetTickCount64() + 30000;
+    auto deadline = GetTickCount64() + (mode == "registry-survey" ? 90000 : 30000);
     require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
     if (readOnlyStorage(mode)) receive(data, mode, deadline);
     DWORD length = receive(data, mode, deadline);
@@ -314,6 +331,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         throw;
     }
     reap(owner, pi.hProcess);
+    if (mode == "registry-survey") copySurvey(directory);
     if (mode == "readonly-profileless") {
         std::cout << "AC folder=" << (fs::is_directory(storage) ? "present" : "absent") << "\n";
     }
@@ -344,7 +362,7 @@ int wmain(int argc, wchar_t** argv) try {
             mode == "after-reply" || readOnlyStorage(mode) || mode == "sid-suspended" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "jvm-diagnostic" || mode == "unframed" || mode == "crash" || mode == "lpac-empty" ||
-            mode == "printing" || mode == "blocked", "unknown probe");
+            mode == "printing" || mode == "blocked" || mode == "registry-survey", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
     if (readOnlyStorage(mode)) request = "readonly\n";
     if (fixture) {
