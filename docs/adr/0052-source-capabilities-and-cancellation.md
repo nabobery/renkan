@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR 0054](./0054-refusals-need-the-brokers-evidence.md) for which refusals an extension may report.
 
 ## Context
 

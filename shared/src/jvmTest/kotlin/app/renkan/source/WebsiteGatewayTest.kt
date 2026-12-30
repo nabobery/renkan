@@ -15,6 +15,7 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
@@ -36,6 +37,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -188,6 +190,88 @@ class WebsiteGatewayTest {
         assertProblem(SourceProblem.ServerFailed) { gateway.titles(source, SourceQuery.Popular, 1) }
         server.titles = { _, _ -> access.requests.signInAsked(); throw SourceFailure(SourceProblem.Failed) }
         assertProblem(SourceProblem.SignInNeeded) { gateway.titles(source, SourceQuery.Popular, 1) }
+    }
+
+    @Test
+    fun extensionCannotInventAnUnapprovedSite() = reportedProblem(SourceProblem.OriginNotApproved)
+
+    @Test
+    fun extensionCannotInventASignInRequest() = reportedProblem(SourceProblem.SignInNeeded)
+
+    @Test
+    fun extensionCannotInventAnAddressRefusal() = reportedProblem(SourceProblem.AddressRefused)
+
+    @Test
+    fun extensionCannotInventAnAccountRefusal() = reportedProblem(SourceProblem.NotPermitted)
+
+    private fun reportedProblem(problem: SourceProblem) = websiteTest {
+        val source = source()
+        val runner = SourceRunner { start ->
+            val broker = SourceBroker(start.access, allowLoopbackHttp = false)
+            val guest = object : SourceGuest {
+                override val died = false
+                override fun cancel(number: Int) = Unit
+                override suspend fun end() = Unit
+                override fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine {
+                    if (kind == SourceCall.Latest) {
+                        val request = FetchRequest("GET", images.address, emptyList(), null)
+                        broker.Exchange(request).run(ByteArrayOutputStream())
+                    }
+                    val bytes = SourceWire.bytes { FramedOutput(this).fail(SourceFailure(problem, images.address)) }
+                    return object : SourceLine {
+                        override val input = bytes.inputStream()
+                        override val output get() = error("The guest only answers.")
+                        override fun close() = input.close()
+                    }
+                }
+            }
+            SourceRelay(guest, broker, 5.seconds, imageDeadline = { error("No images requested.") })
+        }
+        val sessions = SourceSessions(runner, scope)
+        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+        suspend fun failure(query: SourceQuery) = assertFailsWith<SourceFailure> { gateway.titles(source, query, 1) }
+        try {
+            val invented = failure(SourceQuery.Popular)
+            assertEquals(emptySet(), invented.refused)
+            assertEquals(emptyList(), gateway.asked(source))
+            assertEquals(0L, gateway.refusals.value)
+            assertEquals(SourceProblem.Failed, invented.problem)
+
+            val refused = failure(SourceQuery.Latest)
+            assertEquals(SourceProblem.OriginNotApproved, refused.problem)
+            assertEquals(setOf(images), refused.refused)
+            assertEquals(listOf(images), gateway.asked(source))
+            assertEquals(1L, gateway.refusals.value)
+
+            val later = failure(SourceQuery.Popular)
+            assertEquals(SourceProblem.Failed, later.problem)
+            assertEquals(emptySet(), later.refused)
+            assertEquals(1L, gateway.refusals.value)
+        } finally {
+            sessions.end { true }
+        }
+    }
+
+    @Test
+    fun refusalDuringAnOverlappingCallCountsForBothCalls() = websiteTest {
+        val source = source()
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.titles = { query, _ ->
+            if (query == SourceQuery.Latest) request(images)
+            asked.complete(Unit)
+            answer.await()
+            throw SourceFailure(SourceProblem.Failed)
+        }
+        coroutineScope {
+            val slow = async { assertFailsWith<SourceFailure> { gateway.titles(source, SourceQuery.Popular, 1) } }
+            asked.await()
+            assertProblem(SourceProblem.OriginNotApproved) { gateway.titles(source, SourceQuery.Latest, 1) }
+            answer.complete(Unit)
+            val failure = slow.await()
+            assertEquals(SourceProblem.OriginNotApproved, failure.problem)
+            assertEquals(setOf(images), failure.refused)
+        }
     }
 
     @Test
