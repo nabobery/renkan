@@ -274,9 +274,14 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
         Line(state.folder?.let { "Folder: $it" } ?: "No folder chosen.")
         if (state.manualCleanup != null) {
             Explanation(MANUAL_CLEANUP)
-            when (state.manualCleanup) {
-                ManualCleanup.Unknown -> Line("$UNCHECKED_FOLDER It checks again before each copy.")
-                else -> state.manualCleanup.warning()?.let { Line("$it Choose a folder with fewer files.") }
+            state.manualCleanup.warning()?.let { warning ->
+                val advice = if (state.manualCleanup == ManualCleanup.Unknown) "It checks again before each copy."
+                else "Choose a folder with fewer files."
+                Text(
+                    "$warning $advice",
+                    Modifier.repositoryContent().announceWhen(state.problem == null && state.recovery == RecoveryState.Idle),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
         }
         OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {

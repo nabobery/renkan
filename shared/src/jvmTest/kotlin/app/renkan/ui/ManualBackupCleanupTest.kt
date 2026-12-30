@@ -17,6 +17,7 @@ import app.renkan.backup.CopyOutcome
 import app.renkan.backup.DailySchedule
 import app.renkan.backup.ManualCleanup
 import app.renkan.backup.Moment
+import app.renkan.backup.ScheduleProblem
 import app.renkan.backup.ScheduleState
 import kotlin.test.Test
 
@@ -42,7 +43,12 @@ class ManualBackupCleanupTest {
         waitForIdle()
         onNodeWithText("Choose another folder").assertExists()
         onNodeWithText(limitation).assertExists()
-        onNodeWithText("$blocked Choose a folder with fewer files.").performScrollTo().assertIsDisplayed()
+        onNodeWithText("$blocked Choose a folder with fewer files.").performScrollTo().assertIsDisplayed().assert(polite)
+        backups.state.value = backups.state.value.copy(problem = ScheduleProblem.NoFolder)
+        waitForIdle()
+        onNode(polite).assert(hasText("Choose a folder first."))
+        backups.state.value = backups.state.value.copy(problem = null)
+        waitForIdle()
         onNodeWithText("Target number of copies", substring = true).assertExists()
         onNodeWithText("I understand").performScrollTo().performClick()
         onNodeWithText("Back up daily").performScrollTo().assertIsNotEnabled()

@@ -65,10 +65,9 @@ internal class TreeAccess(
     private val grants: TreePermissions,
     val journal: TreeJournal,
     private val serial: Mutex,
+    val operations: Mutex = Mutex(),
     private val bindings: suspend () -> Set<String>,
 ) {
-    val operations = Mutex()
-
     fun requireAccess(tree: String) {
         if (tree !in grants.held() || tree !in grants.heldWrites()) throw SecurityException()
     }

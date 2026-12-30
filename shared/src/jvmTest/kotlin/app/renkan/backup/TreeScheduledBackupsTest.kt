@@ -156,6 +156,7 @@ class TreeScheduledBackupsTest {
         path: String,
         removals: Path = Path.of("$path.removals"),
         journal: TreeJournal? = null,
+        operations: Mutex = Mutex(),
         beforeAwaitingForeground: suspend () -> Unit = {},
         afterRecovery: suspend () -> Unit = {},
     ): Opened {
@@ -167,7 +168,7 @@ class TreeScheduledBackupsTest {
         val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), picker, grants, scope)
         // A separate access doesn't share the library's lock, so the library's own reconciling of grants at start must end first.
         if (journal != null) withTimeout(10_000) { library.state.first { it.loaded } }
-        val access = journal?.let { TreeAccess(grants, it, Mutex()) { emptySet() } } ?: checkNotNull(library.backupTrees)
+        val access = journal?.let { TreeAccess(grants, it, Mutex(), operations) { emptySet() } } ?: checkNotNull(library.backupTrees)
         val backups = TreeScheduledBackups(
             library, access, { _, _ -> documents }, memory, capacity, keys,
             SecretRemovals(keys, removals), trees, visible, scope, recoverySpace = { capacity.recoveryBytes },
@@ -589,35 +590,67 @@ class TreeScheduledBackupsTest {
     }
 
     @Test
-    fun aCopyWaitingForTheFolderStartsNeitherOnceHiddenNorOnceTurnedOff() = libraryTest { path ->
+    fun aDatabaseOpenFailureIsReportedWithoutCreatingACopy() = libraryTest { path ->
+        Files.createDirectory(Path.of(path))
         val opened = open(path)
-        val backups = opened.backups
-        val operations = checkNotNull(opened.library.backupTrees).operations
         try {
             opened.setUp()
-            operations.lock()
+            assertEquals(CopyOutcome.None, opened.backups.state.value.schedule?.latest)
             visible.value = true
-            // Nothing tells when the timer reaches the lock, so this gives it time to.
-            quiet()
-            visible.value = false
-            operations.unlock()
-            quiet()
+            val failed = settled(opened.backups) { it.schedule?.latest == CopyOutcome.Failed }
+            assertEquals(BackupNotice.Failed, failed.notice)
+            assertNull(failed.schedule?.lastSuccess)
+            assertFalse(failed.schedule!!.unfinished)
             assertEquals(0, documents.created)
-
-            operations.lock()
-            visible.value = true
-            quiet()
-            backups.turnOff()
-            settled(backups) { it.working }
-            operations.unlock()
-            val off = settled(backups) { !it.working }
-            assertFalse(off.scheduled)
-            assertNull(off.problem)
-            quiet()
-            assertEquals(0, documents.created)
-            assertTrue(grants.writes.isEmpty())
         } finally {
-            if (operations.isLocked) operations.unlock()
+            opened.close()
+        }
+    }
+
+    @Test
+    fun aCopyWaitingForTheFolderDoesNotStartOnceHidden() = queuedCopy(turnOff = false)
+
+    @Test
+    fun aCopyWaitingForTheFolderDoesNotStartOnceTurnedOff() = queuedCopy(turnOff = true)
+
+    private fun queuedCopy(turnOff: Boolean) = libraryTest { path ->
+        val gate = Mutex()
+        val waiting = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        val operations = object : Mutex by gate {
+            override suspend fun lock(owner: Any?) {
+                if (gate.isLocked) waiting.complete(Unit)
+                gate.lock(owner)
+            }
+
+            override fun unlock(owner: Any?) {
+                gate.unlock(owner)
+                if (waiting.isCompleted) finished.complete(Unit)
+            }
+        }
+        val opened = open(path, journal = TreeJournal(Path.of("$path.backup-tree")), operations = operations)
+        val backups = opened.backups
+        try {
+            opened.setUp()
+            gate.withLock {
+                visible.value = true
+                withTimeout(10_000) { waiting.await() }
+                if (turnOff) {
+                    backups.turnOff()
+                    settled(backups) { it.working }
+                } else {
+                    visible.value = false
+                }
+            }
+            withTimeout(10_000) { finished.await() }
+            if (turnOff) {
+                val off = settled(backups) { !it.working }
+                assertFalse(off.scheduled)
+                assertNull(off.problem)
+                assertTrue(grants.writes.isEmpty())
+            }
+            assertEquals(0, documents.created)
+        } finally {
             opened.close()
         }
     }

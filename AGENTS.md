@@ -17,7 +17,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | `shared/src/jvmTest` | Desktop I/O, process-death, `LibraryController`, `ReaderSession`, Compose UI tests, and `HelperSupervisor` tests against `ScriptedHelper`, a child JVM that runs no extension code | Runs on desktop JVM. |
 | `shared/src/androidHostTest` | Tests of the extension client and its relay against a local server, and of how network capabilities map to a network's kind | Runs on the Android host. |
 | `shared/src/androidDeviceTest` | Tests of the isolated process, sign-in page, Keystore and WebP decoding | Needs a device or emulator; see [the build guide](docs/building.md). |
-| `shared/src/capacityTest` | The restore and merge capacity harness, which the desktop JVM and a device both compile through `srcDir` | Test-only and free of platform APIs; it measures only when it is asked to. |
+| `shared/src/capacityTest` | The restore and merge capacity harness and the folder and argument checks for scheduled backup trials. Both JVM and Android device tests compile these files through `srcDir`. | Keep platform APIs out. Run measurements only when asked. |
 | `tools/capacity` | Host scripts that measure the capacity harness on an emulator and on the desktop, and summarise what they kept | Measure only when asked; everything they write stays under `build/`. |
 | `tools/device`, `tools/gradle.sh` | Shell setup, Gradle runs, emulator and screen helpers for local work | Local helpers only; the build never calls them. Their tests run without a device. |
 | `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
