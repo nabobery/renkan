@@ -159,7 +159,9 @@ function Get-RenkanStartMenuShortcut { Join-Path (Get-RenkanMenuGroup) 'Renkan.l
 function Get-RenkanForbiddenPaths {
     @(
         (Join-Path $env:ProgramFiles 'Renkan')
+        (Join-Path $env:ProgramFiles 'RenkanApp')
         (Join-Path ${env:ProgramFiles(x86)} 'Renkan')
+        (Join-Path ${env:ProgramFiles(x86)} 'RenkanApp')
         (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Renkan')
         (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Renkan.lnk')
         (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Renkan.lnk')
