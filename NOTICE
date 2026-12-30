@@ -39,7 +39,7 @@ Renkan's Android and desktop apps include:
 
 Renkan's Android app includes this library, which extensions share:
 
-- jsoup 1.22.2 (https://jsoup.org). MIT License. Copyright (c) 2009-2026 Jonathan Hedley <https://jsoup.org/>.
+- jsoup 1.23.1 (https://jsoup.org). MIT License. Copyright (c) 2009-2026 Jonathan Hedley <https://jsoup.org/>.
 
 It also includes:
 
