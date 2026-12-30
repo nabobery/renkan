@@ -86,6 +86,21 @@ func transfer(_ fd: Int32, waitingFor events: Int16, operation: () -> Int) -> In
     }
 }
 
+// An early frame keeps the pipe readable. Check for hangup without draining it or spinning.
+func watchParentInput(_ fd: Int32, closed: @escaping () -> Void) -> DispatchSourceTimer {
+    let watch = DispatchSource.makeTimerSource(queue: .main)
+    watch.schedule(deadline: .now(), repeating: .milliseconds(25))
+    watch.setEventHandler {
+        var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let result = poll(&item, 1, 0)
+        if (result < 0 && errno != EINTR) || item.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
+            closed()
+        }
+    }
+    watch.resume()
+    return watch
+}
+
 final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate {
     let machine: VZVirtualMachine
 
@@ -94,6 +109,7 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
     }
 
     var connection: VZVirtioSocketConnection?
+    var inputWatch: DispatchSourceTimer?
     var refused = 0
     var finishing = false
 
@@ -101,6 +117,7 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
         dispatchPrecondition(condition: .onQueue(.main))
         if finishing { return }
         finishing = true
+        inputWatch?.cancel()
         emit("finish", ["reason": reason, "state": machine.state.rawValue])
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { emit("stop-timeout"); exit(3) }
         if machine.canStop {
@@ -132,6 +149,7 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
             return false
         }
         self.connection = connection
+        inputWatch?.cancel()
         emit("connected", ["sourcePort": connection.sourcePort, "destinationPort": connection.destinationPort])
         relay(from: FileHandle.standardInput.fileDescriptor, to: connection.fileDescriptor, end: "parent-closed")
         relay(from: connection.fileDescriptor, to: FileHandle.standardOutput.fileDescriptor, end: "guest-closed")
@@ -228,6 +246,9 @@ let watch = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exi
 watch.setEventHandler { owner.finish("parent-exited") }
 watch.resume()
 if getppid() != parent { owner.finish("parent-exited") }
+owner.inputWatch = watchParentInput(STDIN_FILENO) {
+    if owner.connection == nil { owner.finish("parent-closed") }
+}
 
 machine.start { result in
     switch result {

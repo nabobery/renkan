@@ -53,7 +53,7 @@
       "storage": 2,
       "usb": 0
     },
-    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
+    "fingerprint": "22acf8f1305a7dbac4b22acf905afc926972e14a6f49d6027ce4c0ebf97ee925",
     "guest": {
       "addressFamilies": 3,
       "block": "vda,vdb",
@@ -532,7 +532,7 @@
       "Parent observed owner SIGKILL": true,
       "SIGTERM reached owner": true
     },
-    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389"
+    "fingerprint": "22acf8f1305a7dbac4b22acf905afc926972e14a6f49d6027ce4c0ebf97ee925"
   },
   "gate3": {
     "checks": {
@@ -565,7 +565,7 @@
     "deviceTreeDiff": [
       "/chosen/kaslr-seed"
     ],
-    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
+    "fingerprint": "22acf8f1305a7dbac4b22acf905afc926972e14a6f49d6027ce4c0ebf97ee925",
     "machineIdentifiers": [
       "YnBsaXN0MDDRAQJUVVVJRE8QELrSq2S1YUoTtIT0v6hJd5wICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
       "YnBsaXN0MDDRAQJUVVVJRE8QEIYRPoO2vUL/jnqTRVkYF8MICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw=="
@@ -645,7 +645,7 @@
       "sent": false,
       "status": -1744
     },
-    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
+    "fingerprint": "22acf8f1305a7dbac4b22acf905afc926972e14a6f49d6027ce4c0ebf97ee925",
     "guestScan": {
       "addressFamilies": 3,
       "block": "vda,vdb",
@@ -685,7 +685,7 @@
       "Resealed: owner sealed as nested code under Helpers": true
     },
     "composeResourceModeBeforeFix": "rw-r--r--",
-    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
+    "fingerprint": "22acf8f1305a7dbac4b22acf905afc926972e14a6f49d6027ce4c0ebf97ee925",
     "growthMiB": 24.94,
     "observations": {
       "Compose copies the owner with its executable bit": false,
@@ -781,7 +781,7 @@
     "checks": {
       "Median first framed response within 1.5 s": true
     },
-    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
+    "fingerprint": "22acf8f1305a7dbac4b22acf905afc926972e14a6f49d6027ce4c0ebf97ee925",
     "idle": {
       "ownerFootprint": 12010072,
       "ownerResident": 12402688,
@@ -1011,7 +1011,7 @@
       "second": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9"
     }
   },
-  "host": "macOS 26.5.2 (25F84), arm64, Xcode 26.2",
+  "host": "macOS 26.5.2 (25F84), Mac16,1, arm64, Xcode 26.2",
   "owner": {
     "adhoc": true,
     "cdhash": "770a3f67069877dd97285dec1140a7acc8d2bd26",

@@ -96,6 +96,27 @@ def verify_apk(path, keys):
     return info, members[2]
 
 
+def apk_keys(rootfs):
+    keys = BUILD / "apk-keys"
+    with tarfile.open(rootfs) as archive:
+        expected = {Path(entry.name).name: archive.extractfile(entry).read() for entry in archive
+                    if entry.isfile() and entry.name.startswith("./etc/apk/keys/")}
+    if not expected:
+        raise ValueError("No APK keys in the pinned minirootfs")
+    if keys.is_dir() and {path.name for path in keys.iterdir()} == expected.keys() and all(
+            (keys / name).is_file() and (keys / name).read_bytes() == value for name, value in expected.items()):
+        return keys
+    with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+        staged = Path(directory) / "keys"
+        staged.mkdir()
+        for name, value in expected.items():
+            (staged / name).write_bytes(value)
+        if keys.exists():
+            keys.rename(Path(directory) / "incomplete")
+        staged.rename(keys)
+    return keys
+
+
 def fetch(offline=False):
     """Downloads every pin that is missing and checks it. Returns the verified paths by name."""
     paths = {}
@@ -111,13 +132,7 @@ def fetch(offline=False):
             raise ValueError(f"{name}: SHA-256 {actual} is not the pin {pin['sha256']}")
         paths[name] = target
         print(name, actual)
-    keys = BUILD / "apk-keys"
-    if not keys.is_dir():
-        keys.mkdir(parents=True)
-        with tarfile.open(paths["alpine-minirootfs"]) as archive:
-            for entry in archive:
-                if entry.isfile() and entry.name.startswith("./etc/apk/keys/"):
-                    (keys / Path(entry.name).name).write_bytes(archive.extractfile(entry).read())
+    keys = apk_keys(paths["alpine-minirootfs"])
     info, _ = verify_apk(paths["alpine-linux-virt"], keys)
     print("alpine-linux-virt signed", info["pkgname"], info["pkgver"])
     if pins()["alpine-linux-virt"]["sha256"] is None:

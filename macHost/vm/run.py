@@ -36,8 +36,10 @@ SHARE_INPUTS = {
     "alpine-minirootfs": "alpine-minirootfs.tar.gz",
     "temurin-jdk": "temurin-jdk.tar.gz",
 }
-GUEST_FILES = ["build.sh", "install.sh", "buildenv-packages", "buildenv.lock", "kernel.fragment",
-               "kernel.config", "init.c", "vscan.c", "Probe.java"]
+COMMON_SOURCES = ("build.sh", "install.sh", "buildenv-packages", "buildenv.lock")
+STEP_SOURCES = {"kernel": ("kernel.config", "kernel.fragment"), "rootfs": ("init.c", "vscan.c", "Probe.java")}
+GUEST_FILES = (*COMMON_SOURCES, *STEP_SOURCES["kernel"], *STEP_SOURCES["rootfs"])
+GUEST_OUTPUTS = {"kernel": "Image.{}", "rootfs": "root.{}.img"}
 
 
 def signed_entitlements(path):
@@ -99,12 +101,30 @@ def prepare_share(paths):
     OUT.mkdir(exist_ok=True)
 
 
+def guest_input_hash(step, source):
+    files = COMMON_SOURCES + STEP_SOURCES[step]
+    inputs = {name: fetch.sha256(source / name) for name in files}
+    for name in ("pins.json", "images.py", "builder/Builder.swift"):
+        inputs[name] = fetch.sha256(ROOT / name)
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def build_record(output):
+    return output.with_name(output.name + ".build.json")
+
+
 def build_job(step, run, cpus=8, memory_mib=6144, timeout=3600):
     """Boots the build guest once for one step of guest/build.sh and returns its console log."""
+    if step not in (*GUEST_OUTPUTS, "config") or not str(run).isdecimal():
+        raise ValueError("Expected config, kernel or rootfs and a numeric run")
     paths = fetch.fetch(offline=True)
     images.build_environment(paths, BUILD / "env")
     launcher = builder()
     prepare_share(paths)
+    if step in GUEST_OUTPUTS:
+        output_path = OUT / GUEST_OUTPUTS[step].format(run)
+        build_record(output_path).unlink(missing_ok=True)
+        inputs = guest_input_hash(step, SHARE / "in")
     job = SHARE / "job.sh"
     job.write_text(f"#!/bin/sh\nsh /share/in/build.sh {step} {run} 2>&1 | tee /share/out/{step}-{run}.console\n")
     job.chmod(0o755)
@@ -123,6 +143,9 @@ def build_job(step, run, cpus=8, memory_mib=6144, timeout=3600):
     if f"build: {step} {run} done" not in text:
         print(text[-6000:])
         raise RuntimeError(f"Build step {step} {run} failed")
+    if step in GUEST_OUTPUTS:
+        record = dict(inputs=inputs, output=fetch.sha256(output_path))
+        build_record(output_path).write_text(json.dumps(record) + "\n")
     print(f"{step} {run} took {time.monotonic() - started:.1f} s")
     return text
 
@@ -138,16 +161,21 @@ def build_owner():
 
 def stage_assets():
     """Copies the first of each pair of reproducible guest builds into the assets the owner boots."""
-    pairs = {"Image": ("Image.1", "Image.2"), "root.img": ("root.1.img", "root.2.img")}
+    steps = {"Image": "kernel", "root.img": "rootfs"}
+    pairs = {name: tuple(GUEST_OUTPUTS[step].format(i) for i in (1, 2)) for name, step in steps.items()}
     digests = {}
     for name, (first, second) in pairs.items():
         a, b = fetch.sha256(OUT / first), fetch.sha256(OUT / second)
         digests[name] = dict(first=a, second=b, identical=a == b, bytes=(OUT / first).stat().st_size)
         if a != b:
             raise ValueError(f"{name} builds differ")
-    for name in GUEST_FILES:
-        if fetch.sha256(SHARE / "in" / name) != fetch.sha256(ROOT / "guest" / name):
-            raise ValueError(f"{name} changed since the guest inputs were staged. Rebuild the guest.")
+    for name, pair in pairs.items():
+        inputs = guest_input_hash(steps[name], ROOT / "guest")
+        expected = dict(inputs=inputs, output=digests[name]["first"])
+        for output in pair:
+            record = build_record(OUT / output)
+            if not record.is_file() or json.loads(record.read_text()) != expected:
+                raise ValueError(f"{output} has missing or stale build evidence. Rebuild the {steps[name]} pair.")
     ASSETS.mkdir(parents=True, exist_ok=True)
     for name, (first, _) in pairs.items():
         (ASSETS / name).unlink(missing_ok=True)
@@ -444,7 +472,7 @@ def build_inputs():
 
 
 def fingerprint(data):
-    identity = dict(ownerCDHash=data["owner"]["cdhash"], guestBuilds=data["guestBuilds"],
+    identity = dict(host=data["host"], ownerCDHash=data["owner"]["cdhash"], guestBuilds=data["guestBuilds"],
                     buildInputs=data["buildInputs"])
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -475,8 +503,9 @@ def save(data, section, value):
 def host():
     product = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
     build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
+    model = subprocess.check_output(["sysctl", "-n", "hw.model"], text=True).strip()
     xcode = subprocess.check_output(["xcodebuild", "-version"], text=True).splitlines()[0]
-    return f"macOS {product} ({build}), {os.uname().machine}, {xcode}"
+    return f"macOS {product} ({build}), {model}, {os.uname().machine}, {xcode}"
 
 
 def scans_reset(guest):
@@ -691,13 +720,14 @@ def build_receiver(work):
         CFBundleDocumentTypes=[dict(CFBundleTypeName="Probe", CFBundleTypeRole="Viewer",
                                     LSItemContentTypes=["public.data"])])))
     log = work / "received.log"
+    ready = work / "ready"
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "Cocoa", f'-DLOG_PATH="{log}"',
-                    ROOT / "events/receiver.m", "-o", app / "Contents/MacOS/receiver"], check=True)
+                    f'-DREADY_PATH="{ready}"', ROOT / "events/receiver.m", "-o", app / "Contents/MacOS/receiver"], check=True)
     subprocess.run(["xcrun", "clang", "-Wall", "-Werror", "-framework", "CoreServices", ROOT / "events/sender.c",
                     "-o", work / "sender"], check=True)
     sign(app, {})
     sign(work / "sender", {})
-    return app, log
+    return app, log, ready
 
 
 def gate_events():
@@ -709,14 +739,14 @@ def gate_events():
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    app, log = build_receiver(work)
+    app, log, ready = build_receiver(work)
     receiver_binary = str(app / "Contents/MacOS/receiver")
     document = work / "document.probe"
     document.write_text("probe\n")
     receiver = subprocess.Popen([receiver_binary])
     try:
         deadline = time.monotonic() + 10
-        while not log.exists():
+        while not ready.exists():
             if receiver.poll() is not None or time.monotonic() >= deadline:
                 raise Inconclusive("Apple Events receiver did not start")
             time.sleep(0.05)
@@ -757,7 +787,6 @@ def gate_events():
 
 PACKAGE = BUILD / "package"
 REPOSITORY = ROOT.parent.parent
-DMG = REPOSITORY / "desktopApp/build/compose/binaries/main/dmg/Renkan-1.0.0.dmg"
 BUNDLED = "Renkan.app/Contents/app/resources/vm"
 HELPER = "Renkan.app/Contents/Helpers/renkan-vm-owner"
 JVM_ENTITLEMENTS = {f"com.apple.security.cs.{key}": True for key in
@@ -769,12 +798,13 @@ def gradle_dmg(name, *extra):
 
     Compose marks the jpackage task's app resources @Internal, so without --rerun a changed resource set
     would reuse the previous app image."""
-    command = [REPOSITORY / "tools/gradle.sh", "--offline", "-Pkotlin.compiler.execution.strategy=in-process", *extra,
+    output = PACKAGE / "gradle" / name
+    command = [REPOSITORY / "tools/gradle.sh", "--offline", "-Pkotlin.compiler.execution.strategy=in-process",
+               "--init-script", ROOT / "package/probe-resources.gradle", f"-Prenkan.vmBuildRoot={output}",
+               "--project-cache-dir", output / ".gradle", *extra,
                ":desktopApp:createDistributableImpl", "--rerun", ":desktopApp:packageDmg", "--rerun"]
     subprocess.run(command, check=True, cwd=REPOSITORY)
-    target = PACKAGE / f"{name}.dmg"
-    shutil.copy2(DMG, target)
-    return target
+    return output / "desktopApp/compose/binaries/main/dmg/Renkan-1.0.0.dmg"
 
 
 def attach(image, mountpoint):
@@ -903,13 +933,10 @@ def gate_package():
     shutil.copy2(BIN / "owner", bundled / "renkan-vm-owner")
     for name in ["Image", "root.img"]:
         shutil.copy2(ASSETS / name, bundled / name)
-    try:
-        probe = gradle_dmg("probe", "--init-script", ROOT / "package/probe-resources.gradle",
-                           f"-Prenkan.vmProbeResources={resources}")
-        mode_before_fix = (resources / "owner-mode-before-fix.txt").read_text()
-    finally:
-        baseline = gradle_dmg("baseline")
-    release = DMG.parent.parent / "app/Renkan.app"
+    probe = gradle_dmg("probe", f"-Prenkan.vmProbeResources={resources}")
+    mode_before_fix = (resources / "owner-mode-before-fix.txt").read_text()
+    baseline = gradle_dmg("baseline")
+    release = baseline.parent.parent / "app/Renkan.app"
     release_signature = check_app(release)
     if (release / "Contents/app/resources/vm").exists():
         raise RuntimeError("probe resources left in release")

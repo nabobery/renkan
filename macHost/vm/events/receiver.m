@@ -6,13 +6,14 @@
 
 @implementation Receiver
 - (void)applicationWillFinishLaunching:(NSNotification *)notification {
+    if (![[NSFileManager defaultManager] createFileAtPath:@LOG_PATH contents:nil attributes:nil]) exit(1);
     NSAppleEventManager *manager = [NSAppleEventManager sharedAppleEventManager];
     [manager setEventHandler:self andSelector:@selector(record:reply:) forEventClass:'RnkP' andEventID:'ping'];
     [manager setEventHandler:self andSelector:@selector(record:reply:) forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    [[NSFileManager defaultManager] createFileAtPath:@LOG_PATH contents:nil attributes:nil];
+    if (![[NSFileManager defaultManager] createFileAtPath:@READY_PATH contents:nil attributes:nil]) exit(1);
 }
 
 - (void)record:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
@@ -22,10 +23,7 @@
         NSFileTypeForHFSTypeCode(event.eventClass), NSFileTypeForHFSTypeCode(event.eventID),
         sender ? sender.int32Value : -1, direct.stringValue ?: [direct coerceToDescriptorType:typeFileURL].stringValue ?: @"-"];
     NSFileHandle *log = [NSFileHandle fileHandleForWritingAtPath:@LOG_PATH];
-    if (!log) {
-        [[NSFileManager defaultManager] createFileAtPath:@LOG_PATH contents:nil attributes:nil];
-        log = [NSFileHandle fileHandleForWritingAtPath:@LOG_PATH];
-    }
+    if (!log) exit(1);
     [log seekToEndOfFile];
     [log writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
     [log closeFile];

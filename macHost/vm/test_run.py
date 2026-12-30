@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tarfile
@@ -154,6 +155,26 @@ class Packages(unittest.TestCase):
         info = fetch.package_info("# comment\npkgname = x\ndatahash = 1\npkgname = y\n")
         self.assertEqual(info, {"pkgname": "x", "datahash": "1"})
 
+    def test_interrupted_key_extraction_is_not_published_and_partial_cache_is_rebuilt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            rootfs = work / "alpine-minirootfs"
+            rootfs.write_bytes(self.tar({"./etc/apk/keys/one": b"first", "./etc/apk/keys/two": b"second"}))
+            keys = work / "apk-keys"
+            with mock.patch("fetch.BUILD", work):
+                with mock.patch.object(Path, "write_bytes", side_effect=[5, OSError("interrupted")]):
+                    with self.assertRaisesRegex(OSError, "interrupted"):
+                        fetch.apk_keys(rootfs)
+                self.assertFalse(keys.exists())
+                keys.mkdir()
+                (keys / "one").write_bytes(b"partial")
+                self.assertEqual(fetch.apk_keys(rootfs), keys)
+                self.assertEqual((keys / "one").read_bytes(), b"first")
+                self.assertEqual((keys / "two").read_bytes(), b"second")
+                (keys / "two").write_bytes(b"truncated")
+                fetch.apk_keys(rootfs)
+                self.assertEqual((keys / "two").read_bytes(), b"second")
+
     def test_verify_apk_needs_the_signature_and_the_data_hash(self):
         fetch.BUILD.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=fetch.BUILD) as work:
@@ -221,22 +242,108 @@ class Recipes(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     run.stage_assets()
                 (out / "root.2.img").write_bytes(b"two")
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "builds differ"):
+                    run.stage_assets()
+                (out / "root.2.img").write_bytes(b"one")
+                with self.assertRaisesRegex(ValueError, "missing or stale"):
                     run.stage_assets()
                 self.assertFalse(run.ASSETS.exists())
 
-    def test_staging_rejects_a_guest_source_changed_since_build(self):
+    def test_kernel_rebuild_cannot_refresh_the_root_images_input_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
-            (work / "in").mkdir()
-            (work / "in/Probe.java").write_text("earlier probe")
-            for name in ["Image.1", "Image.2", "root.1.img", "root.2.img"]:
-                (work / name).write_bytes(b"same")
-            with mock.patch("run.OUT", work), mock.patch("run.ASSETS", work / "assets"), \
-                    mock.patch("run.SHARE", work), mock.patch("run.GUEST_FILES", ["Probe.java"]):
-                with self.assertRaisesRegex(ValueError, "Probe.java"):
+            for name in run.build_inputs():
+                (work / name).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(run.ROOT / name, work / name)
+            share = work / "share"
+            out = share / "out"
+            (work / "work.img").touch()
+
+            def build(step, number):
+                output = out / (f"Image.{number}" if step == "kernel" else f"root.{number}.img")
+
+                def launch(command, stdout, **kwargs):
+                    output.write_bytes(step.encode())
+                    stdout.write(f"build: {step} {number} done\n".encode())
+
+                with mock.patch("run.subprocess.run", side_effect=launch):
+                    run.build_job(step, str(number))
+
+            with mock.patch.multiple(run, ROOT=work, BUILD=work, SHARE=share, OUT=out,
+                                     ASSETS=work / "assets", SHARE_INPUTS={}), \
+                    mock.patch("run.fetch.fetch"), mock.patch("run.images.build_environment"), \
+                    mock.patch("run.builder"), mock.patch("builtins.print"):
+                for step in ("kernel", "rootfs"):
+                    for number in (1, 2):
+                        build(step, number)
+                run.stage_assets()
+                (work / "guest/Probe.java").write_text("new probe")
+                build("kernel", 1)
+                with self.assertRaisesRegex(ValueError, "root"):
                     run.stage_assets()
-                self.assertFalse(run.ASSETS.exists())
+                build("rootfs", 1)
+                with self.assertRaisesRegex(ValueError, "root"):
+                    run.stage_assets()
+                build("rootfs", 2)
+                run.stage_assets()
+                for number in (1, 2):
+                    (out / f"Image.{number}").write_bytes(b"other kernel")
+                with self.assertRaisesRegex(ValueError, "Image"):
+                    run.stage_assets()
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "requires Darwin pipe semantics")
+    def test_owner_watches_input_before_boot_without_reading_early_frames(self):
+        owner = (run.ROOT / "owner/Owner.swift").read_text()
+        self.assertIn("watchParentInput(", owner)
+        self.assertLess(owner.index("owner.inputWatch = watchParentInput("), owner.index("machine.start {"))
+        helper = owner[owner.index("func watchParentInput("):owner.index("final class Owner:")]
+        script = """import Darwin
+import Foundation
+""" + helper + """
+let pipe = Pipe()
+let input = pipe.fileHandleForReading
+let output = pipe.fileHandleForWriting
+output.write(FileHandle.standardInput.readDataToEndOfFile())
+var closed = false
+let watcher = watchParentInput(input.fileDescriptor) {
+    guard closed else { exit(1) }
+    FileHandle.standardOutput.write(input.readDataToEndOfFile())
+    exit(0)
+}
+DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+    closed = true
+    output.closeFile()
+}
+dispatchMain()
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "check.swift"
+            source.write_text(script)
+            for early in (b"", parent.frame(parent.OPEN, 0, b"early")):
+                result = subprocess.run(["xcrun", "swift", source], input=early, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, early)
+
+    def test_receiver_initialises_log_before_handlers_and_signals_readiness_after(self):
+        source = (run.ROOT / "events/receiver.m").read_text()
+        create = source.index("createFileAtPath:@LOG_PATH")
+        self.assertLess(source.index("applicationWillFinishLaunching:"), create)
+        self.assertLess(create, source.index("setEventHandler:"))
+        self.assertEqual(source.count("createFileAtPath:@LOG_PATH"), 1)
+        self.assertLess(source.rindex("setEventHandler:"), source.index("createFileAtPath:@READY_PATH"))
+
+    def test_both_gradle_variants_use_isolated_build_directories(self):
+        with mock.patch("run.subprocess.run") as invoke:
+            for variant in ("probe", "baseline"):
+                image = run.gradle_dmg(variant)
+                command = invoke.call_args.args[0]
+                self.assertIn("--init-script", command)
+                script = command[command.index("--init-script") + 1]
+                self.assertIn("layout.buildDirectory.set", script.read_text())
+                output = run.PACKAGE / "gradle" / variant
+                self.assertIn(f"-Prenkan.vmBuildRoot={output}", command)
+                self.assertTrue(image.is_relative_to(output / "desktopApp"))
+                self.assertTrue(output.is_relative_to(run.BUILD))
 
     def test_pins_are_https_and_sha256(self):
         for name, pin in fetch.pins().items():
@@ -389,11 +496,29 @@ class Results(unittest.TestCase):
             run.main()
             self.assertNotIn("gate1", json.loads(run.MEASUREMENT.read_text()))
 
+    def test_host_change_alone_drops_prior_passes(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("run.MEASUREMENT", Path(directory) / "measurement.json"), \
+                mock.patch("run.host", return_value="macOS 26.5 (A), Mac1,1") as host, \
+                mock.patch("run.build_owner", return_value={"cdhash": "owner"}), \
+                mock.patch("run.stage_assets", return_value={}):
+            run.save(run.record_build(), "gate1", {"checks": {"old": True}})
+            host.return_value = "macOS 26.5 (A), Mac2,1"
+            self.assertNotIn("gate1", run.record_build())
+
+    def test_host_identifies_model_as_well_as_os_and_build(self):
+        values = {"sw_vers": {"-productVersion": "26.5", "-buildVersion": "25F84"},
+                  "sysctl": {"hw.model": "Mac16,1"}, "xcodebuild": {"-version": "Xcode 26"}}
+        with mock.patch("run.subprocess.check_output", side_effect=lambda cmd, **kw: values[cmd[0]][cmd[-1]]):
+            label = run.host()
+        for value in ("26.5", "25F84", "Mac16,1"):
+            self.assertIn(value, label)
+
     def test_report_rejects_stale_and_unfingerprinted_passes(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("run.os.chdir"), \
                 mock.patch("run.MEASUREMENT", Path(directory) / "measurement.json"), \
                 mock.patch("run.sys.argv", ["run.py"]), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-            data = dict(owner={"cdhash": "new"}, guestBuilds={"Image": {"first": "k"}, "root.img": {"first": "r"}},
+            data = dict(host="mac", owner={"cdhash": "new"}, guestBuilds={"Image": {"first": "k"}, "root.img": {"first": "r"}},
                         buildInputs={"guest/Probe.java": "source"}, gate1=dict(checks={"old": True}, fingerprint="old"),
                         gate2=dict(checks={"legacy": True}))
             run.MEASUREMENT.write_text(json.dumps(data))
@@ -402,7 +527,7 @@ class Results(unittest.TestCase):
             self.assertEqual(output.getvalue().count("STALE"), 2)
 
     def test_fingerprint_covers_each_build_component(self):
-        build = dict(owner={"cdhash": "owner"}, guestBuilds={"Image": {"first": "k"}, "root.img": {"first": "r"}},
+        build = dict(host="mac", owner={"cdhash": "owner"}, guestBuilds={"Image": {"first": "k"}, "root.img": {"first": "r"}},
                      buildInputs={"guest/Probe.java": "source", "guest/buildenv.lock": "packages"})
         original = run.fingerprint(build)
         for section, key in [(build["owner"], "cdhash"), (build["guestBuilds"]["Image"], "first"),

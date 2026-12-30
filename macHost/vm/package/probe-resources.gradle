@@ -5,7 +5,11 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 
 def resources = gradle.startParameter.projectProperties["renkan.vmProbeResources"]
+def buildRoot = gradle.startParameter.projectProperties["renkan.vmBuildRoot"]
+if (!buildRoot) throw new GradleException("Missing renkan.vmBuildRoot for the VM packaging probe")
 allprojects { project ->
+    def relative = project.path == ":" ? "root" : project.path.substring(1).replace(':', '/')
+    project.layout.buildDirectory.set(new File(buildRoot, relative))
     if (project.path == ":desktopApp" && resources) {
         // Before Compose's own afterEvaluate reads the property to wire the jpackage task.
         project.pluginManager.withPlugin("org.jetbrains.compose") {

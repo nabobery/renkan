@@ -10,7 +10,7 @@ One source run gets one VM. The parent (here `parent.py`, later `HelperSuperviso
 
 | Part | What it is |
 | --- | --- |
-| `owner/Owner.swift` | The owner. Ad-hoc signed with hardened runtime and only `com.apple.security.virtualization`. Boots one VM: 2 vCPUs, 256 MiB, a read-only squashfs root, a fresh 64 MiB scratch disk it creates with `O_EXCL`, and one vsock device. It configures no network, shared folder, console or clipboard device, no serial port, entropy, balloon, graphics, input, audio or USB. It listens on vsock port 5000, accepts the first connection and refuses every later one. It stops the VM when its input closes, its parent exits (kqueue), it gets SIGTERM, SIGINT or SIGHUP, or the guest closes the stream. If the stop does not complete within 1 s, it exits anyway. |
+| `owner/Owner.swift` | The owner. Ad-hoc signed with hardened runtime and only `com.apple.security.virtualization`. Boots one VM: 2 vCPUs, 256 MiB, a read-only squashfs root, a fresh 64 MiB scratch disk it creates with `O_EXCL`, and one vsock device. It configures no network, shared folder, console or clipboard device, no serial port, entropy, balloon, graphics, input, audio or USB. It listens on vsock port 5000, accepts the first connection and refuses every later one. Before the guest connects, the owner watches the input pipe for hangup without consuming frames. It stops the VM when its input closes, its parent exits (kqueue), it gets SIGTERM, SIGINT or SIGHUP, or the guest closes the stream. If the stop does not complete within 1 s, it exits anyway. |
 | `launch.c` | Probe-only launcher. Uses Darwin’s private `responsibility_spawnattrs_setdisclaim` with `POSIX_SPAWN_SETEXEC` so the owner has its own responsible PID. It replaces itself with the owner at the same PID. It is not in the DMG. |
 | `guest/init.c` | PID 1. Mounts `/dev`, `/proc`, `/sys` and a 32 MiB `/tmp`, connects to the host's vsock port 5000, hands the stream to the JVM as fds 0 and 1, and powers off when the JVM exits. |
 | `guest/Probe.java` | The trusted JVM probe. Sends hello, answers the open with what its mode measured, and acknowledges the `block` call with one data frame after its thread enters `TIMED_WAITING`. It never ends that answer. |
@@ -20,11 +20,11 @@ One source run gets one VM. The parent (here `parent.py`, later `HelperSuperviso
 | `builder/Builder.swift` | Boots the trusted build environment from Alpine's signed `linux-virt` kernel, with NAT, one shared folder and a work disk. It is never packaged and runs no extension code. |
 | `parent.py` | The Renkan-side parent of one run. It validates each frame header before reading the payload. |
 | `events/` | The Apple Events test receiver and an ordinary host sender. |
-| `package/probe-resources.gradle` | A probe-only Gradle init script. It adds the owner and guest assets as app resources and restores the owner's executable bit. Release packaging never passes it. |
+| `package/probe-resources.gradle` | A Gradle init script that gives the probe and baseline separate build directories. Only the probe adds the owner and guest assets as app resources and restores the owner's executable bit. Release packaging never passes it. |
 
 ## Gate results
 
-Recorded on macOS 26.5.2 (25F84), arm64, Xcode 26.2. The owner's CDHash was `770a3f67069877dd97285dec1140a7acc8d2bd26`.
+Recorded on macOS 26.5.2 (25F84), Mac16,1, arm64, Xcode 26.2. The owner's CDHash was `770a3f67069877dd97285dec1140a7acc8d2bd26`.
 
 | Gate | Result | Evidence on this Mac | What would falsify it |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ Recorded on macOS 26.5.2 (25F84), arm64, Xcode 26.2. The owner's CDHash was `770
 
 The earlier probe’s two root builds matched at `32ec424fc594f4b9bf4afbb94eae99cee6b9280df4fe3926b6f74aed367bbf8c`. The blocked-call acknowledgement and scanner changes produced the new root hash above. The kernel hash stayed the same.
 
-Each recorded gate carries a SHA-256 fingerprint of the owner’s CDHash, the two guest build pairs and the build input hashes. The report checks it against the build recorded in the same file. A new build drops results with a different fingerprint. Keep `build/share/in/` with the build outputs so staging can compare its guest inputs with the checkout.
+Each gate’s SHA-256 fingerprint covers the host (macOS version and build, hardware model, architecture and Xcode), owner CDHash, guest build pairs and build input hashes. The report checks it against the record in the same file. A new build drops results with a different fingerprint. The hardware model was added from the same Mac after the recorded run. The fingerprints use the original build hashes. The run predates the startup pipe watcher, receiver readiness file and separate packaging directories.
 
 The recorded gate 3 run predates the `dmesg` exit check. It counted log lines but did not record the command’s exit status. New runs require exit 0 and nonblank output for both the marker control and the absence check.
 
@@ -77,7 +77,7 @@ NAT is an accepted input only for the trusted build guest to obtain Alpine’s s
 
 ## Reproduce
 
-Use an Apple silicon Mac with Xcode. All downloads and outputs stay under `macHost/vm/build/`. Run the long steps through `agent-heavy run --label <name> --`.
+Use an Apple silicon Mac with Xcode. Probe downloads and build products stay under `macHost/vm/build/`. The Gradle wrapper keeps its usual logs in the repository’s `build/gradle-logs/`. Run the long steps through `agent-heavy run --label <name> --`.
 
 | Command after `python3 macHost/vm/run.py` | Scope |
 | --- | --- |
@@ -87,7 +87,9 @@ Use an Apple silicon Mac with Xcode. All downloads and outputs stay under `macHo
 | `--toolchain rootfs 1`, then `rootfs 2` | Two root image builds |
 | `--build-only` | Build the launch wrapper, sign the owner and stage only two complete, matching pairs. No VM launches |
 | `--live owner termination state events startup` | Boot guests and record gates 1, 2, 3, 4 and 6 |
-| `--live package` | Gate 5: the probe `packageDmg`, then a baseline `packageDmg` so the app image in `desktopApp/build` is the release one again, the re-seal, a temporary-library app launch, a boot from the copied helper and the quarantine assessment |
+| `--live package` | Gate 5 builds the probe and baseline DMGs in separate directories under `build/package/gradle/`, re-seals the probe, launches the app with a temporary library, boots the copied helper and assesses quarantine |
+
+Keep each output’s `.build.json` file beside it in `build/share/out/`. A successful build records the image SHA-256 and a hash of that step’s staged sources, toolchain lock, pins and build scripts. Staging checks all four records against the checkout and the image bytes before copying either pair. Rebuild any pair whose records are missing or stale, including builds made before these files were introduced.
 
 Run `python3 -B -m unittest discover -s macHost/vm -v` for the runner tests. They launch no VMs or apps.
 
