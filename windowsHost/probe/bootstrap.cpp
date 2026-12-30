@@ -1,9 +1,19 @@
 #include <windows.h>
 #include <werapi.h>
 #include <jni.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
 #include <filesystem>
 #include <cstring>
 #include <string>
+
+static std::atomic<jint> diagnostics{0};
+
+static jint JNICALL discardDiagnostic(FILE*, const char*, va_list) {
+    ++diagnostics;
+    return 0;
+}
 
 static bool frame(const std::string& report) {
     DWORD length = _byteswap_ulong(static_cast<DWORD>(report.size()));
@@ -110,18 +120,29 @@ int main() {
         "-XX:-CreateCoredumpOnCrash", "-XX:-UsePerfData", "-XX:+DisableAttachMechanism",
         badOption ? "-XX:RenkanInvalidOption=1" : readonly ? "-XX:+ErrorFileToStderr" : "-XX:ErrorFile=./hs_err_pid%p.log"
     };
-    JavaVMOption options[std::size(settings)]{};
-    for (size_t i = 0; i < std::size(settings); ++i) options[i].optionString = const_cast<char*>(settings[i]);
+    JavaVMOption options[std::size(settings) + 1]{};
+    auto hook = &discardDiagnostic;
+    options[0].optionString = const_cast<char*>("vfprintf");
+    memcpy(&options[0].extraInfo, &hook, sizeof(hook));
+    for (size_t i = 0; i < std::size(settings); ++i) options[i + 1].optionString = const_cast<char*>(settings[i]);
     JavaVMInitArgs args{JNI_VERSION_1_8, static_cast<jint>(std::size(options)), options, JNI_FALSE};
     JavaVM* vm;
     JNIEnv* env;
     jint status = create(&vm, reinterpret_cast<void**>(&env), &args);
     if (status != JNI_OK) {
-        if (readonly || badOption) return frame("jvm=create failed " + std::to_string(status) + "\n") ? 0 : 19;
+        if (readonly || badOption) {
+            return frame("jvm=create failed " + std::to_string(status) + "\nJVM diagnostics dropped=" +
+                         std::to_string(diagnostics.load()) + "\n") ? 0 : 19;
+        }
         return 14;
     }
     jclass probe = env->FindClass("Probe");
     if (!probe) return 15;
+    if (jint dropped = diagnostics.load()) {
+        auto field = env->GetStaticFieldID(probe, "startupDiagnostics", "I");
+        if (!field) return 15;
+        env->SetStaticIntField(probe, field, dropped);
+    }
     jmethodID mainMethod = env->GetStaticMethodID(probe, "main", "([Ljava/lang/String;)V");
     if (!mainMethod) return 16;
     env->CallStaticVoidMethod(probe, mainMethod, nullptr);

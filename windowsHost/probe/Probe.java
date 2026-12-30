@@ -17,6 +17,7 @@ public final class Probe {
     private static native int named(String name, boolean pipe);
 
     private static final StringBuilder report = new StringBuilder();
+    private static int startupDiagnostics;
 
     private static void record(String name, String value) {
         report.append(name).append('=').append(value).append('\n');
@@ -102,6 +103,7 @@ public final class Probe {
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         var out = new DataOutputStream(new FileOutputStream(FileDescriptor.out));
         String mode = in.readLine();
+        if (startupDiagnostics > 0) record("JVM diagnostics dropped", Integer.toString(startupDiagnostics));
         if (mode.equals("unframed")) {
             System.err.print("oops");
             System.err.flush();
