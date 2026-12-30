@@ -166,6 +166,16 @@ function Get-RenkanForbiddenPaths {
     )
 }
 
+# Every Renkan shortcut in the current user's or all users' Start menu other than $Except, wherever in Programs it is.
+function Get-RenkanOtherShortcuts([string] $Except) {
+    foreach ($root in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms')) {
+        if (Test-Path $root) {
+            Get-ChildItem $root -Recurse -File -Filter 'Renkan*.lnk' -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -ne $Except } | ForEach-Object FullName
+        }
+    }
+}
+
 function Get-RenkanLibrary { Join-Path (Get-RenkanDataDirectory) 'library.db' }
 
 function Get-RenkanWork {
@@ -230,6 +240,8 @@ function Assert-InstalledForUser {
     if ($entries.Count -ne 1) { throw "The Renkan Start menu group holds $($entries -join ', '), not only $shortcut" }
     $link = Get-ShortcutTarget $shortcut
     if ($link.Target -ne $exe) { throw "The Start menu shortcut leads to $($link.Target), not $exe" }
+    $others = @(Get-RenkanOtherShortcuts $shortcut)
+    if ($others.Count -gt 0) { throw "Installing added other Start menu shortcuts: $($others -join ', ')" }
     Write-Host "The Start menu shortcut $shortcut leads to $($link.Target), started in $($link.WorkingDirectory)"
     Write-Host "Nothing is in $((Get-RenkanForbiddenPaths) -join ', ')"
 }
@@ -241,6 +253,8 @@ function Assert-UninstalledForUser {
     if (Test-Path $directory) { throw "Uninstalling left $directory behind: $((Get-ChildItem $directory -Recurse -Name) -join ', ')" }
     if (Test-Path (Get-RenkanStartMenuShortcut)) { throw "Uninstalling left the Start menu shortcut $(Get-RenkanStartMenuShortcut)" }
     if (Test-Path (Get-RenkanMenuGroup)) { throw "Uninstalling left the Start menu group $(Get-RenkanMenuGroup)" }
+    $others = @(Get-RenkanOtherShortcuts '')
+    if ($others.Count -gt 0) { throw "Uninstalling left Start menu shortcuts: $($others -join ', ')" }
     foreach ($path in Get-RenkanForbiddenPaths) {
         if (Test-Path $path) { throw "Renkan is at $path after uninstalling" }
     }
