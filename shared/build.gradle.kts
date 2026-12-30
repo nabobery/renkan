@@ -131,6 +131,14 @@ kotlin {
     }
 }
 
+// Test classes run in up to this many JVMs at once, one per processor unless -Prenkan.testForks says otherwise.
+// Gradle's --max-workers caps it too. Each fork keeps Gradle's default test heap.
+val testForks = providers.gradleProperty("renkan.testForks").map(String::toInt)
+    .orElse(Runtime.getRuntime().availableProcessors())
+tasks.withType<Test>().configureEach {
+    maxParallelForks = testForks.get().also { require(it >= 1) { "renkan.testForks must be at least 1, not $it" } }
+}
+
 // A local copy of a published catalog index and its independently extracted source IDs, replayed
 // by PinnedCatalogTest on the JVM and the Android host. The files are inputs, so changing them reruns the tests.
 listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
@@ -208,9 +216,10 @@ if (backupReplay.isNotEmpty()) {
 }
 
 // Capacity runs measure a restore or a merge on a generated library, so they happen only when asked for and
-// never stand in for an earlier measurement.
+// never stand in for an earlier measurement. One JVM at a time keeps other test classes off the measured run.
 providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
     tasks.withType<Test>().configureEach {
+        maxParallelForks = 1
         systemProperty("renkan.capacity", capacity)
         listOf("renkan.capacityRuns", "renkan.capacityHeaps", "renkan.capacityOut", "renkan.capacityMergeAllowanceMiB", "renkan.capacityEncrypted")
             .forEach { property ->
