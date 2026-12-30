@@ -18,7 +18,7 @@ Use a fresh AppContainer SID for each session. The target is a [less privileged 
 
 Keep `registryRead`. Without it the JVM failed to load. Restricting access to individual system keys would require an administrator to change their access lists. [Chromium's Windows sandbox](https://github.com/chromium/chromium/blob/main/sandbox/policy/win/sandbox_win.cc#L368) also grants this capability to LPAC processes.
 
-Treat every Windows setting the capability allows the helper to read as visible to extension code. The four registry values below are examples. Renkan keeps no secrets in the registry. Windows DPAPI protects files containing [backup recovery secrets](./0028-desktop-recovery-secrets.md) and [the wrapping key for source secrets](./0042-desktop-source-secrets.md). Before accepting this decision, enumerate the registry access of a standard user's LPAC helper on a physical machine.
+Treat every Windows setting the capability allows the helper to read as visible to extension code. The four registry values below are examples. Renkan keeps no secrets in the registry. Windows DPAPI protects files containing [backup recovery secrets](./0028-desktop-recovery-secrets.md) and [the wrapping key for source secrets](./0042-desktop-source-secrets.md). The [physical machine survey](#physical-machine-evidence) found keys that can hold secrets: the user and system environment, the Winlogon key and Explorer's history. Treat anything a person or another program puts in those places as readable by extension code.
 
 ### Crash reports
 
@@ -131,13 +131,71 @@ The hosted CI job summary and `windows-host-results` artifact contain the same t
 | Scratch cutoff | Compare the first job write count above 1 MiB with the final length of the scratch file after termination. The probe attempts 2 MiB. Neither observation establishes a worst case. |
 | After-reply cutoff | Check for a poll above 1 MiB after acknowledgement, the final file length and `active=0 exit=77`. An exit timeout alone fails. |
 | Crash and dumps | Check the global and `bootstrap.exe` LocalDumps keys. Session cleanup and the scan of readable locations both count `.dmp`, `.mdmp`, `.hdmp`, `.dump`, `.hprof` and `.cab` files. Recovery tests each suffix with a synthetic marker. The workflow leaves WER settings unchanged. A clean scan covers only this crash and the locations observed. |
+| Registry survey | Compare the opened, denied and unwalked counts for each subtree and the truncation reason. Check the targeted locations and the HKCU categories. The full key list stays in `build/windowsHost/registry-survey/` and is not uploaded. |
 | Cleanup | Require both `.sid profile recovery` and `protected AC recovery` to remove the session, profile and folder. Check read-only file recovery, the exact-name and junction tests, the parent marker and the final profile count. The walk uses the held directory handles. |
 
-[GitHub's hosted Windows runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) run as administrators. Non-admin use, Defender behaviour and clean installation remain unverified.
+[GitHub's hosted Windows runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) run as administrators. The physical machine evidence below covers a filtered and a Basic User token, Defender and a clean start. A separately created standard-user account and a clean installation remain unverified.
+
+## Physical machine evidence
+
+The suite ran three times on a Windows 11 Home build 26300 machine with Temurin 21.0.13 and the Visual Studio 2022 Build Tools. The account is a local administrator. Every run used a non-elevated token. No elevated run was made, and no separate standard-user account was created.
+
+- Runs 1 and 3 used the signed-in account's UAC-filtered token. `whoami /groups` showed Administrators and the local administrator group as deny-only, at medium integrity.
+- Run 2 started through `runas /trustlevel:0x20000` (Basic User). `whoami /groups` again showed Administrators as deny-only. `whoami /priv` listed only `SeChangeNotifyPrivilege`. The filtered token also held five disabled privileges.
+
+Every check passed in all three runs. The only exception was the clipboard, which stayed unverified because the fixture is opt-in and the machine is shared. The two tokens gave the same result in every row, including `readonly`, `readonly-ac-denied`, the four `AC` subfolders, the recovery tests and both token rows. Each run took between 189 and 210 seconds including the build.
+
+These results match hosted CI. The job read back `UI=255`, the ordinary AppContainer reported `noAllAppPkg=0` and LPAC `noAllAppPkg=1`. In `readonly` mode the helper wrote to `AC`. With the protected list, writes to the working directory, `TEMP`, `AC` and all four subfolders (`INetCache`, `INetCookies`, `INetHistory`, `Temp`) were denied. The profileless launch was refused with error 2. The normal exchange counted 146 bytes. The first over-limit poll recorded 2,097,282 bytes in runs 1 and 2 and 2,097,188 bytes in run 3, and the scratch file again reached 2 MiB. The global LocalDumps key exists on this machine. The `bootstrap.exe` key is absent. The dump scan found nothing new and skipped 324 folders it could not read.
+
+### Registry survey
+
+The `registry-survey` mode runs the probe in the production configuration: LPAC with only `registryRead`. Native code walks `HKLM\SOFTWARE`, `HKLM\SYSTEM\CurrentControlSet` and `HKCU`, opening each key with `KEY_READ` relative to its parent. It reads no values. Each subtree is bounded to depth 4, 20,000 attempted keys and 20 seconds. The probe writes the opened names to scratch, and the launcher copies them out after the job ends. The suite reports only counts and generic categories. It keeps the full list in an untracked file under `build/`.
+
+| Subtree | Opened | Denied | Below depth 4 | Stopped by |
+| --- | --- | --- | --- | --- |
+| `HKLM\SOFTWARE` | 19,900 | 100 | 1,522 | key limit |
+| `HKLM\SYSTEM\CurrentControlSet` | 6,552 | 417 | 13,465 | complete |
+| `HKCU` | 3,272 | 186 | 1,161 | complete |
+
+Both tokens opened the same 29,721 keys. The `HKLM\SOFTWARE` walk reached its key limit in under a second, so it does not cover the whole subtree. Under `HKCU` the helper opened 5 of 16 top-level keys: `Control Panel`, `EUDC`, `Environment`, `Keyboard Layout` and `Software`. Under `HKCU\Software` it opened `Classes`, `Microsoft` and `Policies`, which is 3 of 60 subkeys, and 7 of 116 keys under `Microsoft`. No other vendor's key was readable.
+
+| Targeted key | LPAC with `registryRead` |
+| --- | --- |
+| `HKCU\Environment` | Open |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` | Open |
+| Explorer's `RunMRU`, `TypedPaths`, `RecentDocs` and `ComDlg32` | All four open |
+| `HKCU\Volatile Environment` | Denied |
+| `HKCU\Software\Microsoft\Protected Storage System Provider` | Absent |
+| Seven browser keys | Five present, one readable |
+| Six remote-session and VPN client keys | None present |
+| Four Microsoft account and Office identity keys | Four present, none readable |
+| `HKLM\...\Winlogon` | Open |
+| `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` | Open |
+| `HKLM\...\Session Manager\Environment` | Open |
+| `HKLM\SAM` and `HKLM\SECURITY` | Denied |
+
+Credential Manager keeps its credentials in DPAPI-protected files, not in the registry, so the survey does not cover it. LSA secrets live under `HKLM\SECURITY`, which was denied.
+
+The survey read no values, so it cannot say whether any key holds a secret now. Several readable keys can hold one:
+
+- User and system environment variables often carry API tokens.
+- `Winlogon` holds `DefaultPassword` in plain text when automatic sign-in is configured.
+- Explorer's history records typed commands and paths, and a typed command can include a token.
+- Internet Settings can hold a proxy address with embedded credentials.
+
+The browser key that was readable sits under `HKCU\Software\Microsoft`. The survey does not show what it holds.
+
+### Defender
+
+Before and after the runs, real-time protection was on with engine 1.1.26110.12 and signatures 1.469.20.0. `Get-MpThreatDetection` and `Get-MpThreat` returned nothing, and the Defender operational log recorded no events during the runs. No build or suite step failed or slowed in a way that suggests scanning. Exclusions were left unchanged.
+
+### Clean start and cleanup
+
+Before the first run, the build directory, the launcher's `sessions` directory, `renkan.test.*` profile folders, AppContainer mappings and probe registry keys were all absent, so recovery had nothing to remove. After the last run, the `sessions` directory was empty. No profile folder, mapping, `Renkan-probe-*` key or Java preferences value remained.
 
 ## Consequences
 
-Keep Windows sources off until the storage bound holds and the standard-user registry assessment is complete. The prototype runs only trusted code. It provides no per-process guarantee against local dumps.
+Keep Windows sources off until the storage bound holds. The registry survey also has to cover the rest of `HKLM\SOFTWARE`, run under a separate standard-user account, and settle how to handle readable environment variables and Winlogon. The prototype runs only trusted code. It provides no per-process guarantee against local dumps.
 
 ## Running the checks
 
