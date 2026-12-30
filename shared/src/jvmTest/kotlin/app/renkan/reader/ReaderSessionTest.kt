@@ -43,6 +43,7 @@ import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -53,8 +54,11 @@ import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ImageInfo
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
@@ -77,6 +81,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.math.floor
+import kotlin.random.Random
 import kotlinx.coroutines.channels.SendChannel
 
 /** A reading session lays pages out from the saved place, decodes what is visible within limits, and saves only settled movement. */
@@ -803,8 +808,8 @@ class ReaderSessionTest {
             }
             second.setViewport(400, 400)
             if (!shrinkFirst) {
-                // Nothing signals that the band waits, so poll until it does.
-                withTimeout(5_000) { while (!resources.tileBytes.isContended) delay(5) }
+                // Nothing signals that the band waits in the queue or beside it, so poll until it does either.
+                withTimeout(5_000) { while (!resources.tileBytes.isContended && !second.waitsForOtherWindows()) delay(5) }
                 first.setViewport(400, 600)
                 first.rendered(600)
             }
@@ -819,6 +824,457 @@ class ReaderSessionTest {
             second.close()
         }
         assertReleased(resources)
+    }
+
+    private val waitingForOtherWindows = "Waiting for image memory that other reader windows use. Close, minimize or shrink one of them."
+
+    private fun ReaderSession.waitsForOtherWindows(): Boolean = (view.value as? ReaderView.Showing)?.notice == waitingForOtherWindows
+
+    private suspend fun ReaderSession.drawnWithoutNotice(viewHeight: Int): ReaderView.Showing =
+        showing { shown -> shown.notice == null && shown.pages.all { it.covers(viewHeight.toFloat()) } }
+
+    /** Polls until no decoder slot is held, since decoding around a view ends without a signal. */
+    private suspend fun ReaderResources.awaitNoDecoderHeld() = withTimeout(5_000) { while (decoders.inUse > 0) delay(5) }
+
+    @Test
+    fun aThirdWindowWaitingForPixelsTheOthersShowSaysSoBlocksNoOneAndDrawsOnceOneIsMinimized() = threeWindows(minimizeSecond = true)
+
+    @Test
+    fun aThirdWindowWaitingForPixelsTheOthersShowDrawsOnceOneCloses() = threeWindows(minimizeSecond = false)
+
+    /**
+     * Three views of 400 × 500 over 560 × 1200 pages each need about 1.7 MB of bands on show, and two fit in 4 MiB
+     * beside each other. Every decode checks that its pixels are reserved while it runs.
+     */
+    private fun threeWindows(minimizeSecond: Boolean) = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val unreserved = AtomicInteger()
+        val imaging = FakeImaging(during = { decode -> if (resources.tileBytes.inUse < decode.pixels * 4) unreserved.incrementAndGet() })
+        val saves = Saves()
+        val marks = Marks()
+        val first = session(listOf(page(0, 560, 1200), page(1, 560, 1200)), imaging = imaging, resources = resources, saves = saves, marks = marks)
+        val second = session(listOf(page(0, 560, 1200)), imaging = imaging, resources = resources, saves = saves, marks = marks)
+        val third = session(listOf(page(0, 560, 1200)), imaging = imaging, resources = resources, saves = saves, marks = marks)
+        try {
+            first.setViewport(400, 500)
+            first.rendered(500)
+            second.setViewport(400, 500)
+            second.rendered(500)
+            third.setViewport(400, 500)
+
+            third.showing { shown -> shown.notice == waitingForOtherWindows && shown.pages.all { it.tiles.isEmpty() } }
+            resources.awaitNoDecoderHeld()
+            // The others still decode, and a request of another kind is served at once.
+            assertTrue(first.scrollBy(900f) > 0f)
+            assertEquals(2, first.rendered(500).pages.last().number)
+            withTimeout(3_000) { resources.tileBytes.reserve(4_096) }.release()
+            assertTrue(third.waitsForOtherWindows())
+
+            if (minimizeSecond) second.setHidden(true) else second.close()
+            third.drawnWithoutNotice(500)
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+            assertEquals(0, unreserved.get(), "A band was decoded without its pixels reserved.")
+            assertEquals(0, saves.attempts.get(), "Something was saved.")
+            assertEquals(0, marks.attempts.get(), "A chapter was marked read.")
+        } finally {
+            first.close()
+            second.close()
+            third.close()
+        }
+        assertReleased(resources)
+    }
+
+    /**
+     * A shows about 1.7 MB of a 4 MiB budget, and B and C each need 1.5 MB of whole-image decoding beside their own
+     * 1.7 MB, so neither fits while A shows and only one of them at a time once A is minimized.
+     */
+    @Test
+    fun twoWindowsWaitingForPixelsTakeTheTurnOneAtATimeOnceTheWindowTheyWaitedOnIsMinimized() = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val blocker = session(listOf(page(0, 560, 1200)), resources = resources)
+        val waiting = List(2) { session(listOf(page(0, 560, 1200)), chapterPages = FakePages(wholeImageBytes = 1_500_000), resources = resources) }
+        fun ReaderSession.drawnNow() = view.value.let { it is ReaderView.Showing && it.notice == null && it.pages.all { page -> page.covers(500f) } }
+        try {
+            blocker.setViewport(400, 500)
+            blocker.rendered(500)
+            for (reader in waiting) {
+                reader.setViewport(400, 500)
+                reader.showing { it.notice == waitingForOtherWindows }
+            }
+
+            blocker.setHidden(true)
+            // Neither view signals the other, so poll until one of them is drawn.
+            val drawn = withTimeout(10_000) {
+                while (waiting.none { it.drawnNow() }) delay(5)
+                waiting.first { it.drawnNow() }
+            }
+            val other = waiting.single { it !== drawn }
+            other.showing { shown -> shown.notice == waitingForOtherWindows && shown.pages.all { it.tiles.isEmpty() } }
+
+            drawn.close()
+            other.drawnWithoutNotice(500)
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            blocker.close()
+            waiting.forEach { it.close() }
+        }
+        assertReleased(resources)
+    }
+
+    /**
+     * B shows 0.64 MB and decodes with 2.7 MB of whole-image decoding, which fits in 4 MiB beside A's view of 0.8 MB,
+     * but not while A also decodes the band below its view with 1 MB of its own, held by a gate. Once A's view grows
+     * to 1.76 MB, B no longer fits beside it.
+     */
+    @Test
+    fun aBandQueuedBesideAnotherWindowLeavesTheQueueWhenThatWindowsViewGrowsAndDrawsOnceItShrinks() = runBlocking {
+        val resources = resources(decoders = 3, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val gate = CountDownLatch(1)
+        val firstImaging = FakeImaging(pageGates = mapOf("1.png" to gate))
+        val firstPages = FakePages(wholeImageBytesOf = mapOf("1.png" to 1_000_000))
+        val first = session(listOf(page(0, 400, 500), page(1, 400, 2400)), chapterPages = firstPages, imaging = firstImaging, resources = resources)
+        val second = session(listOf(page(0, 400, 400)), chapterPages = FakePages(wholeImageBytes = 2_700_000), resources = resources)
+        try {
+            first.setViewport(400, 500)
+            first.rendered(500)
+            withTimeout(5_000) { firstImaging.decodingPage.getValue("1.png").await() }
+            second.setViewport(400, 400)
+            // Nothing signals that the band queued, so poll until it does.
+            withTimeout(5_000) { while (!resources.tileBytes.isContended) delay(5) }
+
+            first.setViewport(400, 1100)
+            second.showing { shown -> shown.notice == waitingForOtherWindows && shown.pages.all { it.tiles.isEmpty() } }
+            gate.countDown()
+            first.rendered(1100)
+            resources.awaitNoDecoderHeld()
+            assertTrue(second.waitsForOtherWindows())
+
+            first.setViewport(400, 500)
+            second.drawnWithoutNotice(400)
+            first.rendered(500)
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            gate.countDown()
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun aWindowWaitingForPixelsWhoseViewGrowsPastTheBudgetSaysItsPageIsTooLarge() = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val first = session(listOf(page(0, 560, 1200)), resources = resources)
+        val second = session(listOf(page(0, 400, 4000)), chapterPages = FakePages(wholeImageBytes = 2_600_000), resources = resources)
+        try {
+            first.setViewport(400, 500)
+            first.rendered(500)
+            // 0.5 MB of bands and 2.6 MB of decoding fit alone, but not beside the first view's 1.6 MB.
+            second.setViewport(400, 300)
+            second.showing { it.notice == waitingForOtherWindows }
+            // 1.8 MB of bands, still decoded at full width, and the decoding no longer fit at all.
+            second.setViewport(400, 1100)
+            val shown = second.showing { shown -> shown.pages.single().failure != null }
+            assertEquals("This page is too large to show on this device.", shown.pages.single().failure)
+            second.showing { it.notice == null }
+        } finally {
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun aWindowClosedOrMinimizedWhileItWaitsForPixelsIsListedNowhereAndLetsTheOthersDecodeAhead() = runBlocking {
+        for (close in listOf(true, false)) {
+            val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+            val first = session(listOf(page(0, 560, 1200)), resources = resources)
+            val second = session(listOf(page(0, 560, 1200)), chapterPages = FakePages(wholeImageBytes = 1_500_000), resources = resources)
+            val third = session((0 until 3).map { page(it, 400, 400) }, resources = resources)
+            try {
+                first.setViewport(400, 500)
+                first.rendered(500)
+                second.setViewport(400, 500)
+                second.showing { it.notice == waitingForOtherWindows }
+                if (close) second.close() else second.setHidden(true)
+                assertTrue(!resources.lists(second), "A window that stopped waiting is still listed.")
+                assertTrue(resources.roomState().line.isEmpty())
+
+                // A view of one 400 × 400 page keeps the page below it decoded too.
+                third.setViewport(400, 400)
+                third.rendered(400)
+                // Nothing signals that the page below the view is decoded, so poll until more than the views need is kept.
+                val ahead = withTimeoutOrNull(5_000) {
+                    while (resources.tileBytes.inUse <= resources.roomState().claims.values.sumOf { it.visible }) delay(5)
+                }
+                assertNotNull(ahead, "No band was kept ahead of a view.")
+            } finally {
+                first.close()
+                second.close()
+                third.close()
+            }
+            assertReleased(resources)
+        }
+    }
+
+    /**
+     * A shows about 1.7 MB of a 4 MiB budget. B opens at the end of eight 400 × 400 pages and shows about 640 KB, and the
+     * check of its skipped fourth page needs 1.9 MB of whole-image decoding beside that, which fits only once A is minimized
+     * or B shows fewer pixels.
+     */
+    private fun checkBesideAnotherWindow(block: suspend (other: ReaderSession, reader: ReaderSession, saves: Saves, resources: ReaderResources) -> Unit) = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val saves = Saves()
+        val other = session(listOf(page(0, 560, 1200)), resources = resources)
+        val chapter = (0 until 8).map { page(it, 400, 400) }
+        val reader = session(chapter, chapterPages = FakePages(wholeImageBytesOf = mapOf("3.png" to 1_900_000)), resources = resources, saves = saves, atEnd = true)
+        try {
+            other.setViewport(400, 500)
+            other.rendered(500)
+            reader.setViewport(400, 400)
+            reader.rendered(400)
+            reader.scrollBy(1f)
+            reader.settle()
+            assertTrue(reader.drawFramesUntil { reader.waitsForOtherWindows() }, "The check never waited for the other window.")
+            block(other, reader, saves, resources)
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            other.close()
+            reader.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun aCheckWaitingForAnotherWindowHoldsNothingKeepsTheViewDrawnAndGoesOnOnceThatWindowIsMinimized() = checkBesideAnotherWindow { other, reader, saves, resources ->
+        reader.showing { shown -> shown.notice == waitingForOtherWindows && shown.pages.all { it.covers(400f) } }
+        resources.awaitNoDecoderHeld()
+        assertEquals(0, saves.completions)
+
+        other.setHidden(true)
+        assertTrue(reader.drawFramesUntil(10_000) { saves.completions > 0 }, "The check did not complete the chapter once the other window was minimized.")
+        reader.showing { it.notice == null }
+    }
+
+    @Test
+    fun aCheckWaitingForAnotherWindowGoesOnOnceItsOwnViewShowsFewerPixels() = checkBesideAnotherWindow { _, reader, saves, _ ->
+        // Still at the end, and the pages on show are read, so the check goes on rather than starting over.
+        reader.setViewport(400, 100)
+        assertTrue(reader.drawFramesUntil(10_000) { saves.completions > 0 }, "The check still waited after its own view shrank.")
+        reader.showing { it.notice == null }
+    }
+
+    @Test
+    fun aWindowWaitingForPixelsAtTheEndCompletesNothingUntilItsViewIsDrawnAgain() = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val saves = Saves()
+        val first = session(listOf(page(0, 560, 1200)), resources = resources)
+        val second = session(listOf(page(0, 560, 1200)), chapterPages = FakePages(wholeImageBytes = 1_500_000), resources = resources, saves = saves, atEnd = true)
+        try {
+            first.setViewport(400, 500)
+            first.rendered(500)
+            second.setViewport(400, 500)
+            second.showing { it.notice == waitingForOtherWindows }
+            second.scrollBy(1f)
+            second.settle()
+            assertTrue(!second.drawFramesUntil(500) { saves.completions > 0 }, "A view waiting for pixels completed its chapter.")
+
+            first.setHidden(true)
+            assertTrue(second.drawFramesUntil(10_000) { saves.completions > 0 }, "The end drawn once the view stopped waiting did not complete the chapter.")
+        } finally {
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    /**
+     * Runs seeded sequences of operations on two or three windows sharing a small pixel budget. After each step the
+     * budget was never exceeded. Once nothing changes any more, every window that fits beside the others is drawn,
+     * every other one waits and says so, no closed or minimized window is listed anywhere, and no window saved or
+     * completed more than the person's input while it showed could earn. RENKAN_READER_MEMORY_SEEDS sets how many
+     * seeds run, and RENKAN_READER_MEMORY_SEED runs only that one.
+     */
+    @Test
+    fun windowsSharingASmallPixelBudgetStayWithinItAndEveryWindowThatFitsIsDrawn() {
+        val only = System.getenv("RENKAN_READER_MEMORY_SEED")?.toLong()
+        val count = System.getenv("RENKAN_READER_MEMORY_SEEDS")?.toLong() ?: 300L
+        for (seed in only?.let { listOf(it) } ?: (1L..count).toList()) {
+            try {
+                runBlocking { windowsWithSeed(seed) }
+            } catch (failure: Throwable) {
+                throw AssertionError("Seed $seed failed: ${failure.message}", failure)
+            }
+        }
+    }
+
+    /** A window of [windowsWithSeed], and what the person's input while it showed could earn. */
+    private class Window(val session: ReaderSession, val saves: Saves, var height: Int) {
+        var hidden = false
+        var closing: Job? = null
+
+        /** Settles after movement and frames after input, while the window showed, each of which may save once. */
+        var earned = 0
+        var movedSinceSettle = false
+        var inputSinceShown = false
+    }
+
+    private suspend fun windowsWithSeed(seed: Long) {
+        val random = Random(seed)
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val holding = AtomicBoolean()
+        val held = Semaphore(0)
+        val imaging = FakeImaging(during = { if (holding.get()) held.tryAcquire(10, TimeUnit.SECONDS) })
+        val sizes = listOf(400 to 400, 560 to 1200, 400 to 2400)
+        // A page of 5 MB decoding is too large anywhere, and 2 MB fits only beside little else.
+        val wholeImages = listOf(0L, 0L, 1_000_000L, 2_000_000L, 5_000_000L)
+        val heights = listOf(300, 500, 900, 1300)
+        val windows = ArrayList<Window>()
+        val steps = ArrayList<String>()
+        fun open() {
+            val pages = (0 until random.nextInt(2, 5)).map { index -> sizes.random(random).let { (width, height) -> page(index, width, height) } }
+            val saves = Saves()
+            val session = session(
+                pages, chapterPages = FakePages(wholeImageBytesOf = pages.associate { it.entryName to wholeImages.random(random) }),
+                imaging = imaging, resources = resources, saves = saves, atEnd = random.nextInt(4) == 0,
+            )
+            val window = Window(session, saves, heights.random(random))
+            session.setViewport(400, window.height)
+            windows += window
+            steps += "open ${windows.size - 1}: ${pages.map { "${it.size!!.width}x${it.size.height}" }} at ${window.height}"
+        }
+        open()
+        open()
+        try {
+            repeat(30) {
+                val open = windows.filter { it.closing == null }
+                val window = open.random(random)
+                val number = windows.indexOf(window)
+                when (random.nextInt(11)) {
+                    0 -> if (open.size < 3) open()
+                    1 -> {
+                        window.height = heights.random(random)
+                        window.session.setViewport(400, window.height)
+                        steps += "resize $number to ${window.height}"
+                    }
+                    2 -> {
+                        val by = listOf(-600f, -200f, 200f, 600f).random(random)
+                        window.session.scrollBy(by)
+                        if (!window.hidden) {
+                            window.movedSinceSettle = true
+                            window.inputSinceShown = true
+                        }
+                        steps += "scroll $number by $by"
+                    }
+                    3 -> {
+                        window.session.settle()
+                        if (!window.hidden && window.movedSinceSettle) window.earned++
+                        if (!window.hidden) window.movedSinceSettle = false
+                        steps += "settle $number"
+                    }
+                    4 -> {
+                        window.session.setHidden(true)
+                        window.hidden = true
+                        window.movedSinceSettle = false
+                        window.inputSinceShown = false
+                        steps += "minimize $number"
+                    }
+                    5 -> {
+                        window.session.setHidden(false)
+                        window.hidden = false
+                        steps += "restore $number"
+                    }
+                    6 -> if (open.size > 1) {
+                        // Closing waits for decodes, which may be held, so it runs beside the steps.
+                        window.closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { window.session.close() }
+                        steps += "close $number"
+                        assertTrue(!resources.lists(window.session), "A window that began closing is still listed.")
+                    }
+                    7 -> {
+                        holding.set(true)
+                        steps += "hold decodes"
+                    }
+                    8 -> {
+                        held.release()
+                        steps += "release a decode"
+                    }
+                    9 -> (window.session.view.value as? ReaderView.Showing)?.let { shown ->
+                        window.session.drawn(shown.frame)
+                        if (!window.hidden && window.inputSinceShown) window.earned++
+                        steps += "draw $number"
+                    }
+                    else -> {
+                        // Lets the work started so far go on before the next step.
+                        yield()
+                    }
+                }
+                assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity, "${resources.tileBytes.peak} bytes were reserved at once after $steps.")
+            }
+            holding.set(false)
+            held.release(10_000)
+            awaitSettled(resources, windows, steps)
+        } finally {
+            holding.set(false)
+            held.release(10_000)
+            for (window in windows) if (window.closing == null) window.session.close()
+            windows.mapNotNull { it.closing }.joinAll()
+        }
+        assertReleased(resources)
+        windows.forEachIndexed { number, window ->
+            assertTrue(window.saves.attempts.get() <= window.earned, "Window $number saved ${window.saves.attempts.get()} times, but input earned ${window.earned}, after $steps.")
+        }
+    }
+
+    /** Nothing signals that every window stopped changing, so polls until each is as it must be then, or says how one is not. */
+    private suspend fun awaitSettled(resources: ReaderResources, windows: List<Window>, steps: List<String>) {
+        var problems = ""
+        val settled = withTimeoutOrNull(15_000) {
+            while (true) {
+                problems = unsettled(resources, windows)
+                if (problems.isEmpty()) break
+                delay(10)
+            }
+        }
+        assertNotNull(settled, "$problems after $steps")
+    }
+
+    private fun unsettled(resources: ReaderResources, windows: List<Window>): String {
+        val room = resources.roomState()
+        val problems = ArrayList<String>()
+        if (room.turn != null) problems += "window ${windows.indexOfFirst { it.session === room.turn }} holds the turn"
+        windows.forEachIndexed { number, window ->
+            val session = window.session
+            if (window.closing != null) {
+                if (resources.lists(session)) problems += "closed window $number is listed"
+                return@forEachIndexed
+            }
+            val shown = session.view.value as? ReaderView.Showing
+            if (shown == null) {
+                problems += "window $number shows ${session.view.value}"
+                return@forEachIndexed
+            }
+            val waits = shown.notice == waitingForOtherWindows
+            if (window.hidden) {
+                if (resources.lists(session) || waits || shown.pages.any { it.tiles.isNotEmpty() }) problems += "minimized window $number holds or waits"
+                return@forEachIndexed
+            }
+            val claim = room.claims[session]
+            val drawn = shown.pages.all { it.failure != null || it.covers(window.height.toFloat()) }
+            when {
+                claim?.waiting == true -> {
+                    val others = room.claims.filterKeys { it !== session }.values.sumOf { it.counted }
+                    if (claim.needs + others <= resources.tileBytes.capacity) problems += "window $number waits though ${claim.needs} fits beside $others"
+                    if (!waits) problems += "window $number waits without saying so"
+                }
+                !drawn -> problems += "window $number is not drawn: ${shown.pages.map { "${it.number}: ${it.tiles.size} bands, ${it.failure}" }}, notice ${shown.notice}"
+                waits && !session.checkWaitsForRoom -> problems += "window $number says it waits without a reason"
+            }
+        }
+        if (problems.isNotEmpty()) {
+            problems += "claims ${room.claims.map { (session, claim) -> "${windows.indexOfFirst { it.session === session }}: ${claim.visible}/${claim.needs}${if (claim.waiting) " waiting" else ""}" }}"
+            problems += "${resources.tileBytes.inUse} pixel bytes and ${resources.decoders.inUse} decoders in use"
+        }
+        return problems.joinToString("; ")
     }
 
     @Test

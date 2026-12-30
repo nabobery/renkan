@@ -11,12 +11,13 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption.WRITE
-import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -58,6 +59,12 @@ data class ReaderLimits(
  * for pages kept in files, and the threads that decode. Create one per process. Files an earlier
  * process left in [pageStaging] are deleted before the first page is kept. While a visible band of
  * any session waits for pixel room, no other session keeps bands outside its view.
+ *
+ * Each session showing a view claims the pixels its view needs. A session whose view cannot fit
+ * beside what the others claim waits in a line, claiming and holding nothing, so it never holds up
+ * the others. Whenever a claim, the line or the turn changes, the first in line whose needs fit
+ * beside what the others claim takes the one turn, and counts its view again until it gives the
+ * turn back. Smaller needs later in the line may take the turn before a larger one earlier in it.
  */
 class ReaderResources(val limits: ReaderLimits, internal val pageStaging: ArchiveStaging) {
     private val leftovers = Mutex()
@@ -68,37 +75,153 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     val inputBytes = ResourceBudget(limits.inputBytes)
     val tileBytes = ResourceBudget(limits.tileBytes)
 
-    /** The sessions that hold bands, which give up those outside their views for a visible band waiting for room. */
-    private val holding = CopyOnWriteArraySet<ReaderSession>()
-
-    /** Counts changes to the bands any session's view needs, which a visible band waiting for room watches. */
-    private val viewChanges = MutableStateFlow(0L)
-
-    /** [session] keeps a band. Called with its lock held, never once it closed or while it is hidden. */
-    internal fun holdsBands(session: ReaderSession) {
-        holding += session
+    /**
+     * What one session showing a view asks of [tileBytes], as it last said under its own lock: the
+     * [visible] bytes of the bands its view needs, and what it [needs] to decode them, those and what
+     * decoding the most costly of them works with beside them. [place] is its place in the line while
+     * it waits for pixels other views need, or holds the turn.
+     */
+    private class Claim(var visible: Long, var needs: Long) {
+        var place: Place? = null
     }
 
-    /** [session] closed or hid, and keeps no band. Called with its lock held. */
-    internal fun withdraw(session: ReaderSession) {
-        holding -= session
+    /** One wait of [session] in the line, which only that wait can end. */
+    internal class Place(val session: ReaderSession)
+
+    // Guarded by room. Each session changes its own entries with its own lock held, which it takes before this one.
+    private val room = Any()
+    private val claims = LinkedHashMap<ReaderSession, Claim>()
+    private val line = ArrayList<Place>()
+    private var turn: Place? = null
+    private val changes = MutableStateFlow(0L)
+
+    /** Counts changes to what any session claims, to the line and to the turn, and to the bands any view needs. */
+    internal val roomChanges: StateFlow<Long> = changes.asStateFlow()
+
+    /** Called with [room] held, after the change. */
+    private fun changed() {
+        assignTurn()
+        changes.value += 1
     }
 
-    /** Whether any set here lists [session]. */
-    internal fun lists(session: ReaderSession): Boolean = session in holding
+    /** What [claim] counts against the others: nothing while it waits in line without the turn. Called with [room] held. */
+    private fun counted(claim: Claim): Long = if (claim.place != null && claim.place !== turn) 0 else claim.visible
 
-    /** The bands a session's view needs changed, so bands may now lie outside its view. */
-    internal fun viewChanged() {
-        viewChanges.update { it + 1 }
+    /** What every session but [session] counts. Called with [room] held. */
+    private fun claimedBesides(session: ReaderSession): Long = claims.entries.sumOf { (other, claim) -> if (other === session) 0 else counted(claim) }
+
+    /** Gives the free turn to the first in line whose needs fit beside what the others count. Called with [room] held. */
+    private fun assignTurn() {
+        if (turn != null) return
+        turn = line.firstOrNull { place -> claims.getValue(place.session).needs + claimedBesides(place.session) <= tileBytes.capacity }
     }
 
     /**
-     * Until cancelled, while a visible band of [waiting] waits for room: now and whenever the bands any view needs
-     * change, every other session drops the bands it holds outside its view.
+     * [session], open and shown, now needs [visible] bytes for its view and [needs] to decode it. With
+     * [viewChanged], the bands it needs changed even if their bytes did not. Called with the
+     * session's lock held, never once it closed or while it is hidden.
+     */
+    internal fun claim(session: ReaderSession, visible: Long, needs: Long, viewChanged: Boolean) {
+        synchronized(room) {
+            val claim = claims[session]
+            if (claim == null) {
+                claims[session] = Claim(visible, needs)
+            } else {
+                if (claim.visible == visible && claim.needs == needs && !viewChanged) return
+                claim.visible = visible
+                claim.needs = needs
+            }
+            changed()
+        }
+    }
+
+    /** [session] closed or hid: it claims nothing and leaves the line. Called with the session's lock held. */
+    internal fun withdraw(session: ReaderSession) {
+        synchronized(room) {
+            val claim = claims.remove(session) ?: return
+            claim.place?.let { line.remove(it) }
+            if (turn === claim.place) turn = null
+            changed()
+        }
+    }
+
+    /**
+     * Whether [session], which claims what it told, may wait for [needed] bytes of its own beside what
+     * the others count: null when it may, and otherwise its place in line. A place without the turn
+     * stays as it is. Otherwise, when they do not fit, [session] gives up any turn and waits at the end
+     * of the line with a new place. Called with the session's lock held.
+     */
+    internal fun admit(session: ReaderSession, needed: Long): Place? {
+        synchronized(room) {
+            val claim = claims.getValue(session)
+            claim.place?.let { if (it !== turn) return it }
+            if (needed + claimedBesides(session) <= tileBytes.capacity) return null
+            claim.place?.let { line.remove(it) }
+            if (turn === claim.place) turn = null
+            return Place(session).also {
+                line += it
+                claim.place = it
+                changed()
+            }
+        }
+    }
+
+    /** [place] no longer waits, as once its view is drawn. An older place of the same session changes nothing. Called with the session's lock held. */
+    internal fun leave(place: Place) {
+        synchronized(room) {
+            val claim = claims[place.session]
+            if (claim?.place !== place) return
+            claim.place = null
+            line.remove(place)
+            if (turn === place) turn = null
+            changed()
+        }
+    }
+
+    /** Whether [place] waits in line without the turn. */
+    internal fun waitsForTurn(place: Place): Boolean = synchronized(room) { claims[place.session]?.place === place && turn !== place }
+
+    /** Whether [needed] bytes of [session]'s own fit beside what every other session counts. */
+    internal fun fitsBesideOthers(session: ReaderSession, needed: Long): Boolean = synchronized(room) { needed + claimedBesides(session) <= tileBytes.capacity }
+
+    /**
+     * Suspends until [check] returns a result, calling it now and again after every change of
+     * [roomChanges]. The count is read before each call, so a change during one is never missed.
+     */
+    internal suspend fun <T : Any> awaitRoom(check: () -> T?): T {
+        while (true) {
+            val seen = synchronized(room) { changes.value }
+            check()?.let { return it }
+            changes.first { it != seen }
+        }
+    }
+
+    /** Whether any set here lists [session]: the sessions that claim pixels, the line or the turn. */
+    internal fun lists(session: ReaderSession): Boolean = synchronized(room) {
+        session in claims || line.any { it.session === session } || turn?.session === session
+    }
+
+    /** What one session claims, as [roomState] reports it, with what it [counted] against the others. */
+    internal class ClaimState(val visible: Long, val needs: Long, val waiting: Boolean, val counted: Long)
+
+    /** What every session claims, the sessions in line in order, and the session that holds the turn. */
+    internal class RoomState(val claims: Map<ReaderSession, ClaimState>, val line: List<ReaderSession>, val turn: ReaderSession?)
+
+    internal fun roomState(): RoomState = synchronized(room) {
+        RoomState(
+            claims.mapValues { (_, claim) -> ClaimState(claim.visible, claim.needs, claim.place != null && claim.place !== turn, counted(claim)) },
+            line.map { it.session },
+            turn?.session,
+        )
+    }
+
+    /**
+     * Until cancelled, while a visible band of [waiting] waits for room: now and at every change of
+     * [roomChanges], every other session drops the bands it holds outside its view.
      */
     internal suspend fun makeRoomForVisible(waiting: ReaderSession) {
-        viewChanges.collect {
-            for (session in holding) if (session !== waiting) session.dropBandsOutsideView()
+        roomChanges.collect {
+            for (session in synchronized(room) { claims.keys.toList() }) if (session !== waiting) session.dropBandsOutsideView()
         }
     }
 
