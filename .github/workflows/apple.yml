@@ -1,49 +1,15 @@
 name: Apple
 
+# CI calls this workflow when a change needs it, and it can be started by hand from the Actions tab.
 on:
-  pull_request:
-    paths:
-      - .github/workflows/apple.yml
-      - gradle/**
-      - gradle.properties
-      - gradlew
-      - '*.gradle.kts'
-      - iosApp/**
-      - shared/**
-      - '!shared/src/androidDeviceTest/**'
-      - '!shared/src/androidHostTest/**'
-      - '!shared/src/androidMain/**'
-      - '!shared/src/capacityTest/**'
-      - '!shared/src/jvmAndAndroidMain/**'
-      - '!shared/src/jvmAndAndroidTest/**'
-      - '!shared/src/jvmMain/**'
-      - '!shared/src/jvmTest/**'
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/apple.yml
-      - gradle/**
-      - gradle.properties
-      - gradlew
-      - '*.gradle.kts'
-      - iosApp/**
-      - shared/**
-      - '!shared/src/androidDeviceTest/**'
-      - '!shared/src/androidHostTest/**'
-      - '!shared/src/androidMain/**'
-      - '!shared/src/capacityTest/**'
-      - '!shared/src/jvmAndAndroidMain/**'
-      - '!shared/src/jvmAndAndroidTest/**'
-      - '!shared/src/jvmMain/**'
-      - '!shared/src/jvmTest/**'
+  workflow_call:
+    secrets:
+      GRADLE_ENCRYPTION_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ios:

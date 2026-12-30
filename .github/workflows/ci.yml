@@ -8,11 +8,42 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces a pull request's run. Each push to main gets its own group, so a waiting main run is
+# never replaced by a newer one and every commit on main is checked.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Select jobs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      windows: ${{ steps.select.outputs.windows }}
+      apple: ${{ steps.select.outputs.apple }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # A pull request runs the Windows and Apple jobs only when its changes can affect them. A push to main
+      # runs every job.
+      - name: Select the jobs this change needs
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            # The checkout is the merge of the pull request into its base, so its first parent is the base.
+            git rev-parse --verify --quiet 'HEAD^2' >/dev/null || { echo "::error::HEAD is not a merge commit"; exit 1; }
+            python3 .github/scripts/select_jobs.py 'HEAD^1' HEAD >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/scripts/select_jobs.py --all >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build and test
     runs-on: ubuntu-24.04
@@ -49,6 +80,15 @@ jobs:
       - name: Run Android lint
         run: ./gradlew --console=plain :shared:lintAndroidMain :androidApp:lintDebug
 
+      - name: Upload the JVM test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jvm-test-results-linux
+          path: shared/build/test-results/jvmTest/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -56,3 +96,97 @@ jobs:
           name: test-reports
           path: shared/build/test-results/**/*.xml
           retention-days: 7
+
+  windows:
+    name: Windows
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    uses: ./.github/workflows/windows.yml
+    secrets:
+      GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
+  apple:
+    name: Apple
+    needs: changes
+    if: needs.changes.outputs.apple == 'true'
+    uses: ./.github/workflows/apple.yml
+    secrets:
+      GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
+  # The one check a pull request needs. It always reports, and passes only when every job passed or was
+  # skipped because the change does not need it.
+  required:
+    name: Required checks
+    if: always()
+    needs: [changes, build, windows, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check that every needed job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=0
+          expect() {
+            local actual
+            actual=$(jq -r --arg job "$1" '.[$job].result' <<<"$NEEDS")
+            if [ "$actual" = "$2" ]; then
+              echo "$1: $actual"
+            else
+              echo "::error::$1 is $actual, not $2"
+              failed=1
+            fi
+          }
+          expect changes success
+          expect build success
+          for job in windows apple; do
+            case $(jq -r --arg job "$job" '.changes.outputs[$job] // ""' <<<"$NEEDS") in
+              true) expect "$job" success ;;
+              false) expect "$job" skipped ;;
+              *) echo "::error::Select jobs did not say whether $job runs"; failed=1 ;;
+            esac
+          done
+          exit "$failed"
+
+      - name: Check out the scripts
+        if: needs.build.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Download the Linux JVM test results
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jvm-test-results-linux
+          path: jvm-test-results/linux
+
+      - name: Download the results of the first Windows shard
+        if: needs.build.result == 'success' && needs.windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jvm-test-results-windows-1
+          path: jvm-test-results/windows-1
+
+      - name: Download the results of the second Windows shard
+        if: needs.build.result == 'success' && needs.windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jvm-test-results-windows-2
+          path: jvm-test-results/windows-2
+
+      # Every test that skips itself must be in .github/jvm-test-skips.txt, and every class the shard list
+      # names must exist. When Windows ran, its two shards must also have run every Linux test exactly once.
+      - name: Check the JVM test skips and the Windows shards
+        if: needs.build.result == 'success'
+        env:
+          WINDOWS: ${{ needs.windows.result }}
+        run: |
+          windows=()
+          if [ "$WINDOWS" = success ]; then
+            windows=(--shard-os windows --shards jvm-test-results/windows-1 jvm-test-results/windows-2)
+          fi
+          python3 .github/scripts/check_test_shards.py --skips .github/jvm-test-skips.txt \
+            --shard-list .github/windows-jvm-test-shard.txt \
+            --os linux --inventory jvm-test-results/linux "${windows[@]}"
