@@ -301,7 +301,7 @@ def lowered_reach(report, prefix):
 
 def lowered_rows(mode, code, log):
     report = parse(log.encode())
-    setup = log.partition("resumed\n")[0]
+    setup, resumed, _ = log.partition("resumed\n")
     readback = parse(setup.encode())
     rows = []
 
@@ -312,10 +312,11 @@ def lowered_rows(mode, code, log):
           not code and "active=0 exit=0" in log and clean(), timing(log) if not code else log[-300:])
     primary = re.search(r"^token \S+ integrity=\S+ capabilities=(\d+) ", setup, re.MULTILINE)
     impersonation = readback.get("impersonation level")
-    applied = (primary and primary[1] == "0" and impersonation == "2 capabilities=1"
+    applied = (resumed and primary and primary[1] == "0" and impersonation == "2 capabilities=1"
                and readback.get("impersonation noAllAppPkg") == "1")
     check("lowered token readback", bool(applied),
-          f"primary capabilities={primary[1] if primary else 'missing'}, impersonation level={impersonation}")
+          f"primary capabilities={primary[1] if primary else 'missing'}, impersonation level={impersonation}"
+          + ("" if resumed else ", no resume marker"))
     held = re.fullmatch(r"\d+ readable=([1-9]\d*)", report.get("lowered held key handles", ""))
     closed_before = [name for name in LOWERED_KEYS if report.get(f"lowered before {name}") != "open"]
     before = (report.get("lowered before thread") == "impersonating level=2 capabilities=1"
@@ -343,9 +344,9 @@ def lowered_rows(mode, code, log):
     check("lowered revert", report.get("lowered revert") == "ok", report.get("lowered revert", "missing"))
     for prefix in ("after", "java", "java thread") if mode == "lowered" else ("after",):
         problems = lowered_reach(report, prefix)
-        threads = report.get(f"lowered {prefix} threads", "missing").split()[0]
         check("lowered " + prefix, not problems,
-              f"{len(LOWERED_KEYS)} keys denied, 0 registry handles, {threads} threads without impersonation"
+              f"{len(LOWERED_KEYS)} keys denied, 0 registry handles, "
+              f"{report[f'lowered {prefix} threads'].split()[0]} threads without impersonation"
               if not problems else "reachable: " + ", ".join(problems))
     rows.append(("lowered strict handles", "MEASURED", report.get("lowered strict handles", "missing")))
     return rows

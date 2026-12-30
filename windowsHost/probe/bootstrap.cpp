@@ -150,11 +150,18 @@ static bool lowerToken(const std::filesystem::path& jvmPath, bool loadJvm, HMODU
     }
     auto report = "lowered strict handles=" + std::to_string(strict.RaiseExceptionOnInvalidHandleReference) + "\n";
     report += lower::evidence("lowered before", id);
-    Worker started{id};
-    HANDLE thread = CreateThread(nullptr, 0, worker, &started, 0, nullptr);
-    if (!thread || WaitForSingleObject(thread, 10000) != WAIT_OBJECT_0) return false;
+    // A worker that has not ended may still write its report, so its state is freed only once it has ended.
+    auto started = new Worker{id, {}};
+    HANDLE thread = CreateThread(nullptr, 0, worker, started, 0, nullptr);
+    if (!thread) {
+        delete started;
+        return false;
+    }
+    bool ended = WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0;
     CloseHandle(thread);
-    report += started.report;
+    if (!ended) return false;
+    report += started->report;
+    delete started;
     HANDLE held;
     report += "lowered held open=" + lower::win(lower::openKey(lower::paths(id).readable, KEY_QUERY_VALUE, held)) + "\n";
     report += "lowered held key handles=" + lower::heldKeys() + "\n";

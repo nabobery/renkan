@@ -447,6 +447,24 @@ class LoweredTest(unittest.TestCase):
                 rows = suite.lowered_rows("lowered", code, log)
             self.assertEqual([name for name, status, _ in rows if status == "FAIL"], ["lowered token readback"], moved)
 
+    def test_token_readback_needs_the_resume_marker(self):
+        for mode in ("lowered", "lowered-native"):
+            code, log = lowered_log(mode)
+            self.assertIn("resumed\n", log, mode)
+            with patch.object(suite, "clean", return_value=True):
+                rows = suite.lowered_rows(mode, code, log.replace("resumed\n", ""))
+            self.assertIn("lowered token readback", [name for name, status, _ in rows if status == "FAIL"], mode)
+
+    def test_empty_thread_evidence_fails_without_raising(self):
+        for mode, prefixes in (("lowered", ("after", "java", "java thread")), ("lowered-native", ("after",))):
+            for prefix in prefixes:
+                old = f"lowered {prefix} threads="
+                code, log = lowered_log(mode)
+                line = next(line for line in log.splitlines() if line.startswith(old))
+                for empty in ("", "   "):
+                    failed = self.failed(mode, replace=((line, old + empty),))
+                    self.assertIn("lowered " + prefix, failed, (mode, prefix, empty))
+
     def test_capable_tokens_or_impersonating_threads_fail(self):
         for old, new in (("lowered after token handles=0 capable=0", "lowered after token handles=1 capable=1"),
                          ("lowered after threads=4 impersonating=0", "lowered after threads=4 impersonating=1"),
