@@ -144,6 +144,36 @@ class HostedTest(unittest.TestCase):
         report = self.storage_report(log, 0, mode="readonly-profileless")
         self.assertIn("AC folder=absent, AC write=win3, expected path (lookup HRESULT -2147024894)", report)
 
+    def test_protected_ac_reports_either_write_result_after_dacl_readback(self):
+        for outcome in ("denied", "wrote"):
+            with self.subTest(outcome=outcome):
+                suite.results.clear()
+                log = "AC DACL=protected\nresumed\n" + WRITES.replace("wrote", outcome) + ANSWER + EXIT
+                report = self.storage_report(log, 0, mode="readonly-ac-denied")
+                self.assertIn("| protected AC storage | MEASURED | JVM answered, working=denied, temp=denied, "
+                              f"AC={outcome} |", report)
+
+    def test_protected_ac_reports_jvm_creation_failure(self):
+        log = "AC DACL=protected\nresumed\n" + WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT
+        report = self.storage_report(log, 0, mode="readonly-ac-denied")
+        self.assertIn("| protected AC storage | MEASURED | JVM create failed -1,", report)
+
+    def test_protected_ac_requires_dacl_evidence_before_resume(self):
+        for setup in ("", "resumed\nAC DACL=protected\n", "AC DACL error=set AC DACL 5\nresumed\n"):
+            with self.subTest(setup=setup):
+                suite.results.clear()
+                report = self.storage_report(setup + WRITES + ANSWER + EXIT, 1, mode="readonly-ac-denied")
+                self.assertIn("| protected AC storage | FAIL |", report)
+
+    def test_protected_ac_reports_setup_error_as_unverified(self):
+        report = self.storage_report("AC DACL error=set AC DACL 5\n", 0, mode="readonly-ac-denied")
+        self.assertIn("| protected AC storage | UNVERIFIED | set AC DACL 5 |", report)
+
+    def test_protected_ac_setup_error_cannot_mask_failed_cleanup(self):
+        with patch.object(suite, "clean", side_effect=[False, True]):
+            report = self.storage_report("AC DACL error=set AC DACL 5\n", 1, mode="readonly-ac-denied")
+        self.assertIn("| protected AC storage | FAIL |", report)
+
     def test_interrupt_keeps_partial_results_and_fails_despite_cleanup(self):
         suite.row("registry default", True, "open -> win5 -> win5")
         self.run_suite.side_effect = KeyboardInterrupt()

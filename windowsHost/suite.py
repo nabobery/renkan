@@ -422,6 +422,15 @@ def readonly_test(mode="readonly"):
         detail = f"AC folder={folder}, AC write={ac}"
         if "AC lookup HRESULT" in report:
             detail += f", expected path (lookup HRESULT {report['AC lookup HRESULT']})"
+    elif mode == "readonly-ac-denied":
+        label = "protected AC storage"
+        error = report.get("AC DACL error")
+        setup, resumed, _ = log.partition("resumed\n")
+        if error and not code and not resumed and clean():
+            results.append((label, "UNVERIFIED", error))
+            return
+        observed = not error and resumed and "AC DACL=protected" in setup.splitlines() and ac in outcomes
+        detail = f"AC={ac}"
     else:
         label = "read-only storage"
         observed = ac in outcomes
@@ -586,6 +595,7 @@ def run_suite():
         raise RuntimeError("startup cleanup failed " + log)
     readonly_test()
     readonly_test("readonly-profileless")
+    readonly_test("readonly-ac-denied")
     with fixtures() as fixture:
         before = control(fixture)
         ordinary = confined("check", fixture)
