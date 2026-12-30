@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -144,6 +145,9 @@ def stage_assets():
         digests[name] = dict(first=a, second=b, identical=a == b, bytes=(OUT / first).stat().st_size)
         if a != b:
             raise ValueError(f"{name} builds differ")
+    for name in GUEST_FILES:
+        if fetch.sha256(SHARE / "in" / name) != fetch.sha256(ROOT / "guest" / name):
+            raise ValueError(f"{name} changed since the guest inputs were staged. Rebuild the guest.")
     ASSETS.mkdir(parents=True, exist_ok=True)
     for name, (first, _) in pairs.items():
         (ASSETS / name).unlink(missing_ok=True)
@@ -231,7 +235,8 @@ def xpc_processes():
         if path and path.endswith("/" + XPC):
             info = bsd_info(pid)
             if info:
-                found[pid] = info[0]
+                ppid, started = info
+                found[pid, started] = ppid
     return found
 
 
@@ -316,22 +321,27 @@ class Run:
                 continue
             if len(new) != 1:
                 raise Inconclusive("multiple new VM processes")
-            pid, = new
-            ppid = inventory[pid]
-            if ppid != self.owner and responsible_pid(pid) != self.owner:
-                raise Inconclusive("new VM has no verified link to the owner")
-            self.owner_identity, self.xpc_identity = identity(self.owner), identity(pid)
-            if not self.owner_identity or not self.xpc_identity:
+            (pid, started), = new
+            ppid = inventory[pid, started]
+            owner, vm = identity(self.owner), identity(pid)
+            if not owner or not vm:
                 raise Inconclusive("lost owner or VM during attribution")
-            if self.owner_identity[0] != self.owner_path or not self.xpc_identity[0].endswith("/" + XPC):
+            if owner[0] != self.owner_path or not vm[0].endswith("/" + XPC) or vm[1] != started:
+                raise Inconclusive("process replaced before attribution")
+            linked = ppid == self.owner or responsible_pid(pid) == self.owner
+            if (owner, vm) != (identity(self.owner), identity(pid)):
                 raise Inconclusive("process replaced during attribution")
+            if not linked:
+                raise Inconclusive("new VM has no verified link to the owner")
+            self.owner_identity, self.xpc_identity = owner, vm
             self.xpc = pid
             self.link = "parent" if ppid == self.owner else "responsible"
             return ppid
         raise Inconclusive("no VM observed")
 
     def check_inventory(self):
-        if xpc_processes().keys() - self.before - {self.xpc}:
+        attributed = {(self.xpc, self.xpc_identity[1])} if self.xpc is not None else set()
+        if xpc_processes().keys() - self.before - attributed:
             raise Inconclusive("unattributed VM survived the run")
 
     def sample(self):
@@ -427,10 +437,39 @@ def event(run, name):
     return [record for record in run.events() if record["event"] == name]
 
 
-def save(section, value):
-    data = json.loads(MEASUREMENT.read_text()) if MEASUREMENT.exists() else {}
-    data[section] = value
+def build_inputs():
+    files = ["pins.json", "images.py", "builder/Builder.swift", "owner/Owner.swift", "launch.c",
+             "package/probe-resources.gradle", *(f"guest/{name}" for name in GUEST_FILES)]
+    return {name: fetch.sha256(ROOT / name) for name in files}
+
+
+def fingerprint(data):
+    identity = dict(ownerCDHash=data["owner"]["cdhash"], guestBuilds=data["guestBuilds"],
+                    buildInputs=data["buildInputs"])
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def measurements():
+    return json.loads(MEASUREMENT.read_text()) if MEASUREMENT.exists() else {}
+
+
+def write_measurements(data):
     MEASUREMENT.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def record_build():
+    data = dict(host=host(), owner=build_owner(), guestBuilds=stage_assets(), buildInputs=build_inputs())
+    current = fingerprint(data)
+    for section, value in measurements().items():
+        if section.startswith("gate") and value.get("fingerprint") == current:
+            data[section] = value
+    write_measurements(data)
+    return data
+
+
+def save(data, section, value):
+    data[section] = dict(value, fingerprint=fingerprint(data))
+    write_measurements(data)
 
 
 def host():
@@ -482,7 +521,6 @@ def gate_owner():
     result = dict(checks=checks, ownerCDHash=detail["cdhash"], configured=configured, guest=answer,
                   ownerEvents=hello.events(), memory=memory(hello), hashes=hashes,
                   attribution=[hello.link, scan.link])
-    save("gate1", result)
     return result
 
 
@@ -551,7 +589,6 @@ def gate_termination(repeats=5):
             for t in trials)
         checks[f"No owner or VM left after {case}"] = all(not t["leftoverOwners"] and not t["newVMs"] for t in trials)
     result = dict(checks=checks, cases=cases)
-    save("gate2", result)
     return result
 
 
@@ -559,6 +596,11 @@ def differing_properties(first, second):
     """Device tree paths whose size or digest differ between two "path size digest" listings."""
     a, b = ({line.rsplit(" ", 2)[0]: line for line in tree.splitlines()} for tree in (first, second))
     return sorted(key for key in a.keys() | b.keys() if a.get(key) != b.get(key))
+
+
+def kernel_log_matches(report, *, marker_present):
+    return (report.get("kernelLogExit") == 0 and report.get("kernelLogLines", 0) > 0
+            and report.get("kernelLogHasMarker") is marker_present)
 
 
 def gate_state():
@@ -577,7 +619,7 @@ def gate_state():
         "A wrote tmp, scratch, hostname, domain name and kernel log": all(
             written[k] == "ok" for k in ["tmp", "scratch", "hostname", "domainname", "kmsg"]),
         "A saw its own marker (control)": control["domainname"] == marker
-            and control["scratchHasMarker"] and control["kernelLogHasMarker"]
+            and control["scratchHasMarker"] and kernel_log_matches(control, marker_present=True)
             and control["hostname"] == marker and "/tmp/marker" in control["tmpEntries"],
         "A could not write the root file system or device": "Read-only" in written["rootFile"]
             and written["rootDevice"] != "ok",
@@ -585,7 +627,7 @@ def gate_state():
         "B scratch is all zeros": found["scratchNonZeroBytes"] == 0 and not found["scratchHasMarker"],
         "B root has no marker": not found["rootHasMarker"],
         "B hostname and domain name are the defaults": found["hostname"] == "guest" and found["domainname"] == "(none)",
-        "B kernel log has no marker": not found["kernelLogHasMarker"],
+        "B kernel log has no marker": kernel_log_matches(found, marker_present=False),
         "Boot IDs differ": written["bootId"] != found["bootId"],
         "Machine identifiers differ": machines[0] != machines[1],
         "Only the KASLR seed differs in the device tree": differing == ["/chosen/kaslr-seed"],
@@ -597,7 +639,6 @@ def gate_state():
                   sourceC=c_answer["answer"], deviceTreeDiff=differing, machineIdentifiers=machines,
                   scratch={label: dict(parentRemoved=r.parent_removed, runnerRecovered=r.recovered)
                            for label, r in zip("ABC", (a, b, c))})
-    save("gate3", result)
     return result
 
 
@@ -634,7 +675,6 @@ def gate_startup(runs=12):
                   observedMaxResidentBytes=max(t["residentBytes"] for t in trials),
                   observedMaxFootprintBytes=max(t["footprintBytes"] for t in trials), idle=idle_memory,
                   checks={"Median first framed response within 1.5 s": median("answerMs") <= 1500})
-    save("gate6startup", result)
     return result
 
 
@@ -712,7 +752,6 @@ def gate_events():
                   senderOutput=sender.stdout, guestScan=guest_scan, hashes=hashes,
                   customEventPreflight=dict(status=permission, sent=permission == 0,
                                             meaning="-1744 is errAEEventWouldRequireUserConsent; not sent"))
-    save("gate4", result)
     return result
 
 
@@ -930,7 +969,6 @@ def gate_package():
             shutil.rmtree(path)
         elif path.exists():
             path.unlink()
-    save("gate5", result)
     return result
 
 
@@ -949,27 +987,30 @@ def main():
     elif args.toolchain:
         build_job(args.toolchain[0], args.toolchain[1] if len(args.toolchain) > 1 else "1")
     elif args.build_only or args.live:
-        save("host", host())
-        save("owner", build_owner())
-        save("guestBuilds", stage_assets())
+        data = record_build()
         sections = dict(owner="gate1", termination="gate2", state="gate3", events="gate4",
                         startup="gate6startup", package="gate5")
         for gate in args.live or []:
-            save(sections[gate], dict(status="INCONCLUSIVE", reason="gate did not finish", checks={}))
+            save(data, sections[gate], dict(status="INCONCLUSIVE", reason="gate did not finish", checks={}))
             try:
                 result = dict(owner=gate_owner, termination=gate_termination, state=gate_state,
                               events=gate_events, package=gate_package,
                               startup=gate_startup)[gate]()
             except Inconclusive as error:
-                save(sections[gate], dict(status="INCONCLUSIVE", reason=str(error), checks={}))
+                save(data, sections[gate], dict(status="INCONCLUSIVE", reason=str(error), checks={}))
                 raise SystemExit(f"{gate}: INCONCLUSIVE: {error}")
+            save(data, sections[gate], result)
             print(gate, json.dumps(result["checks"], indent=2))
             if not result["checks"] or not all(result["checks"].values()):
                 raise SystemExit(f"{gate} failed")
     else:
-        data = json.loads(MEASUREMENT.read_text()) if MEASUREMENT.exists() else {}
+        data = measurements()
+        current = fingerprint(data) if "buildInputs" in data else None
         for section, value in sorted(data.items()):
             if isinstance(value, dict) and "checks" in value:
+                if not current or value.get("fingerprint") != current:
+                    print(section, "STALE")
+                    continue
                 if value.get("status") == "INCONCLUSIVE":
                     print(section, "INCONCLUSIVE", value["reason"])
                 for name, passed in value["checks"].items():

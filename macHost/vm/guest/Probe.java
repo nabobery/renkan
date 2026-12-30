@@ -195,9 +195,9 @@ public final class Probe {
         report.put("domainname", read("/proc/sys/kernel/domainname").trim());
         Process dmesg = new ProcessBuilder("/bin/dmesg").start();
         String log = new String(dmesg.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        dmesg.waitFor();
+        report.put("kernelLogExit", dmesg.waitFor());
         report.put("kernelLogHasMarker", log.contains(marker));
-        report.put("kernelLogLines", log.lines().count());
+        report.put("kernelLogLines", log.lines().filter(line -> !line.isBlank()).count());
         report.put("deviceTreeSha256", digest("/sys/firmware/fdt"));
     }
 

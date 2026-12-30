@@ -38,6 +38,10 @@ Recorded on macOS 26.5.2 (25F84), arm64, Xcode 26.2. The owner's CDHash was `770
 
 The earlier probe’s two root builds matched at `32ec424fc594f4b9bf4afbb94eae99cee6b9280df4fe3926b6f74aed367bbf8c`. The blocked-call acknowledgement and scanner changes produced the new root hash above. The kernel hash stayed the same.
 
+Each recorded gate carries a SHA-256 fingerprint of the owner’s CDHash, the two guest build pairs and the build input hashes. The report checks it against the build recorded in the same file. A new build drops results with a different fingerprint. Keep `build/share/in/` with the build outputs so staging can compare its guest inputs with the checkout.
+
+The recorded gate 3 run predates the `dmesg` exit check. It counted log lines but did not record the command’s exit status. New runs require exit 0 and nonblank output for both the marker control and the absence check.
+
 ### Exit and memory observations
 
 Each trial started a `setsid sleep` grandchild through `sh`. The guest reported state `S`, parent 1 and a session equal to the grandchild’s PID. The observer used a monotonic clock from the trigger and polled libproc at nominal 0.5 ms intervals. These are times of observation, with the owner checked first on each poll.

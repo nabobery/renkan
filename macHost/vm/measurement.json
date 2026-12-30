@@ -1,4 +1,21 @@
 {
+  "buildInputs": {
+    "builder/Builder.swift": "0cf43ae41ce929a5030bdc691897cf41ea9cbed6b2dfe441251f26bfed20ec45",
+    "guest/Probe.java": "c440056a21c623f07bbb5bd0dca8e892e0da022d0b847066c4d6942fcb8c5753",
+    "guest/build.sh": "719875a99f0ca9ea112073aa42e8194939a6fd893de35b5f5590be8f85465887",
+    "guest/buildenv-packages": "72afaf32e01e1f4c86fef62d3905b5f4b44783d6ca1180277a770b4984a3021b",
+    "guest/buildenv.lock": "c905401ab754e2242ad14e7f31a6cf54753e7f791d95e6771e0347de43301c83",
+    "guest/init.c": "ef7d72a756a4018e3d0fbc6688ce01cb5def46ff94358fde25cf85dfa3c65537",
+    "guest/install.sh": "45bae809238a81f30ac086c43dc66771293290be6de175e3943d3d5f43170956",
+    "guest/kernel.config": "2f4cc5b2b80d7d11c7a05e45a2a4e8bde0c62116c4a7e3903bc66c03dd00f251",
+    "guest/kernel.fragment": "0f01b0ebc061da44e3e5217c8a448669b664a19401ae5e3f70b197ba4e784529",
+    "guest/vscan.c": "6ff0328f87b89f2d196c01dccda46a45e2083c0219fca9fb13cb8d07a8e58c98",
+    "images.py": "e04fa7444dc5f49f44d70a503544e64c11786a8c51a2687ea70bb2f22df82c43",
+    "launch.c": "2ef85f69df677352e42a36a425755c97a9182653d3490cb34572ea6de44d4ac4",
+    "owner/Owner.swift": "09b543553c87a5254a8f0ef4135ab2e75b2bdd39e90719c8bba8e993315e16bd",
+    "package/probe-resources.gradle": "5d5fe08c81e32905b30652c602d4e68ea688a44f521e512a6e140c35d0650040",
+    "pins.json": "e0833a2d273ebfa9228a3bae2d1e7ebe2e949ac2438856113844521ed6cef379"
+  },
   "gate1": {
     "attribution": [
       "responsible",
@@ -36,6 +53,7 @@
       "storage": 2,
       "usb": 0
     },
+    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
     "guest": {
       "addressFamilies": 3,
       "block": "vda,vdb",
@@ -513,7 +531,8 @@
       "Parent exit without stdin EOF reached kqueue": true,
       "Parent observed owner SIGKILL": true,
       "SIGTERM reached owner": true
-    }
+    },
+    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389"
   },
   "gate3": {
     "checks": {
@@ -546,6 +565,7 @@
     "deviceTreeDiff": [
       "/chosen/kaslr-seed"
     ],
+    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
     "machineIdentifiers": [
       "YnBsaXN0MDDRAQJUVVVJRE8QELrSq2S1YUoTtIT0v6hJd5wICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
       "YnBsaXN0MDDRAQJUVVVJRE8QEIYRPoO2vUL/jnqTRVkYF8MICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw=="
@@ -625,6 +645,7 @@
       "sent": false,
       "status": -1744
     },
+    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
     "guestScan": {
       "addressFamilies": 3,
       "block": "vda,vdb",
@@ -664,6 +685,7 @@
       "Resealed: owner sealed as nested code under Helpers": true
     },
     "composeResourceModeBeforeFix": "rw-r--r--",
+    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
     "growthMiB": 24.94,
     "observations": {
       "Compose copies the owner with its executable bit": false,
@@ -759,6 +781,7 @@
     "checks": {
       "Median first framed response within 1.5 s": true
     },
+    "fingerprint": "e9f8ddfa782be6b6247ffa02402fe844f3e6ff661e65b0a532bce208148b1389",
     "idle": {
       "ownerFootprint": 12010072,
       "ownerResident": 12402688,
