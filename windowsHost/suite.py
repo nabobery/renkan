@@ -48,7 +48,17 @@ EXPECTED = {
 }
 SURVEY_ROOTS = ("HKLM\\SOFTWARE", "HKLM\\SYSTEM\\CurrentControlSet", "HKCU")
 SURVEY_FIELDS = re.compile(r"attempted=(\d+) opened=(\d+) denied=(\d+) absent=(\d+) other=(\d+) "
-                           r"enumErrors=(\d+) unwalked=(\d+) truncated=(none|keys|time) ms=(\d+)")
+                           r"enumErrors=(\d+) queryErrors=(\d+) unwalked=(\d+) truncated=(none|keys|time) ms=(\d+)")
+SURVEY_LIST = re.compile(r"bytes=(\d+) truncated=(0|1) writeErrors=(\d+)")
+SURVEY_LIMITS = "depth=4 keys=20000 ms=20000 per subtree"
+SURVEY_DEPTH = 4
+SURVEY_LIST_BYTES = 900000
+SURVEY_GROUP = re.compile(r"present=(\d+) readable=(\d+) errors=(\d+) of (\d+)")
+SURVEY_TARGETS = {
+    "HKCU Internet Settings": 1, "HKCU Environment": 1, "HKCU Volatile Environment": 1, "HKCU Protected Storage": 1,
+    "HKCU Explorer history": 4, "HKCU browsers": 7, "HKCU saved sessions": 6, "HKCU identity": 4,
+    "HKLM Winlogon": 1, "HKLM SAM": 1, "HKLM SECURITY": 1, "HKLM LSA": 1, "HKLM Environment": 1,
+}
 HKCU_STANDARD = ("AppEvents", "Console", "Control Panel", "Environment", "EUDC", "Keyboard Layout", "Network",
                  "Printers", "Software", "System", "Uninstall", "Volatile Environment")
 HKCU_SOFTWARE_STANDARD = ("Classes", "Microsoft", "Policies", "RegisteredApplications", "Wow6432Node")
@@ -512,7 +522,8 @@ def survey_paths(listing):
             paths[root], stack = [], []
             continue
         depth, tab, name = line.partition("\t")
-        if stack is None or not tab or not depth.isdigit() or not 1 <= int(depth) <= len(stack) + 1 or not name:
+        if stack is None or not tab or not depth.isdigit() or not name \
+                or not 1 <= int(depth) <= min(len(stack) + 1, SURVEY_DEPTH):
             return None
         stack[int(depth) - 1:] = [name]
         paths[root].append(root + "\\" + "\\".join(stack))
@@ -533,32 +544,89 @@ def hkcu_categories(paths):
     return sorted(readable), vendors
 
 
-def survey_rows(report, paths):
+def survey_list(report, listing_bytes):
+    fields = SURVEY_LIST.fullmatch(report.get("survey list", ""))
+    if not fields:
+        return None, "list summary missing or malformed"
+    listed, truncated, errors = int(fields[1]), fields[2] == "1", int(fields[3])
+    if errors:
+        return None, f"{errors} list write errors"
+    if listing_bytes is None:
+        return None, "listing not copied"
+    if listed != listing_bytes:
+        return None, f"probe listed {listed} bytes but {listing_bytes} were copied"
+    if listed > SURVEY_LIST_BYTES:
+        return None, f"probe listed {listed} bytes, over the {SURVEY_LIST_BYTES} byte budget"
+    if report.get("survey limits") != SURVEY_LIMITS:
+        return None, "walk limits missing or unexpected"
+    return truncated, f"bytes={listed} truncated={int(truncated)}, {SURVEY_LIMITS}"
+
+
+def survey_target(outcome, size):
+    if size == 1:
+        return outcome if outcome in ("open", "denied", "absent") else None
+    fields = SURVEY_GROUP.fullmatch(outcome)
+    if not fields:
+        return None
+    present, readable, errors, total = map(int, fields.groups())
+    if errors or total != size or not readable <= present <= total:
+        return None
+    return f"present={present} readable={readable} of {total}"
+
+
+def survey_targets(report):
+    targets = {key.removeprefix("target "): value for key, value in report.items() if key.startswith("target ")}
+    if set(targets) != set(SURVEY_TARGETS):
+        return "FAIL", f"{len(set(SURVEY_TARGETS) - set(targets))} targets missing, " \
+                       f"{len(set(targets) - set(SURVEY_TARGETS))} unexpected"
+    outcomes = {name: survey_target(targets[name], size) for name, size in SURVEY_TARGETS.items()}
+    invalid = [name for name, outcome in outcomes.items() if outcome is None]
+    if invalid:
+        return "FAIL", "unexpected outcome for " + ", ".join(invalid)
+    return "MEASURED", ", ".join(f"{name}={outcome}" for name, outcome in outcomes.items())
+
+
+def survey_rows(report, paths, listing_bytes):
     rows = []
-    listed = report.get("survey list", "")
-    complete = listed.endswith(" truncated=0")
+    truncated, list_detail = survey_list(report, listing_bytes)
+    complete = truncated is False
     for root in SURVEY_ROOTS:
         fields = SURVEY_FIELDS.fullmatch(report.get("survey " + root, ""))
         if not fields or paths is None:
-            rows.append(("survey " + root, "FAIL", report.get("survey " + root, "missing")))
+            rows.append(("survey " + root, "FAIL", "counts missing or malformed" if not fields else "listing rejected"))
             continue
-        attempted, opened, denied, absent, other, errors, unwalked = map(int, fields.groups()[:7])
-        consistent = (opened + denied + absent + other == attempted
-                      and (not complete or len(paths[root]) == max(0, opened - 1)))
+        attempted, opened, denied, absent, other, enum_errors, query_errors, unwalked = map(int, fields.groups()[:8])
+        listed = len(paths[root])
+        consistent = (opened + denied + absent + other == attempted and not enum_errors and not query_errors
+                      and listed <= max(0, opened - 1) and (not complete or listed == max(0, opened - 1)))
         detail = (f"opened {opened} of {attempted} keys, denied {denied}, absent {absent}, other {other}, "
-                  f"enumeration errors {errors}, {unwalked} keys below depth limit, "
-                  f"truncated={fields[8]}, {fields[9]} ms")
+                  f"enumeration errors {enum_errors}, query errors {query_errors}, "
+                  f"{unwalked} keys below depth limit, truncated={fields[9]}, {fields[10]} ms")
         rows.append(("survey " + root, "MEASURED" if consistent else "FAIL", detail))
-    targets = {key.removeprefix("target "): value for key, value in report.items() if key.startswith("target ")}
-    rows.append(("survey targets", "MEASURED" if targets else "FAIL",
-                 ", ".join(f"{key}={value}" for key, value in targets.items()) or "missing"))
+    rows.append(("survey targets", *survey_targets(report)))
     if paths is not None:
         categories, vendors = hkcu_categories(paths["HKCU"])
-        rows.append(("survey HKCU categories", "MEASURED",
-                     ", ".join(categories) + f"; {vendors} other HKCU\\Software keys"))
-    rows.append(("survey list", "MEASURED" if listed else "FAIL",
-                 f"{listed or 'missing'}, {report.get('survey limits', 'limits missing')}"))
+        detail = ", ".join(categories) + f"; {vendors} other HKCU\\Software keys"
+        rows.append(("survey HKCU categories", "MEASURED", detail if complete else "at least " + detail))
+    rows.append(("survey list", "FAIL" if truncated is None else "MEASURED", list_detail))
     return rows
+
+
+def survey_failures(code, head, marker, copied, listing_bytes):
+    reasons = [f"launcher exit {code}"] if code else []
+    if "active=0 exit=0" not in head:
+        reasons.append("probe did not exit cleanly")
+    if not marker:
+        reasons.append("listing delimiter missing")
+    if not copied:
+        reasons.append("copied byte count missing")
+    elif int(copied[1]) != listing_bytes:
+        reasons.append(f"copied {int(copied[1])} bytes")
+        if marker:
+            reasons.append(f"listing holds {listing_bytes} bytes")
+    if not clean():
+        reasons.append("session not cleaned")
+    return reasons
 
 
 def registry_survey():
@@ -566,17 +634,18 @@ def registry_survey():
     head, marker, listing = log.partition("survey listing:\n")
     report = parse(head.encode())
     copied = re.search(r"^survey copy bytes=(\d+)$", head, re.MULTILINE)
+    listing_bytes = len(listing.encode()) if marker else None
     paths = survey_paths(listing) if marker else None
-    if code or "active=0 exit=0" not in head or not copied or int(copied[1]) != len(listing.encode()) \
-            or not clean():
-        paths = None
-        row("registry survey", False, head[-400:])
+    failures = survey_failures(code, head, marker, copied, listing_bytes)
+    if failures:
+        paths = listing_bytes = None
+        row("registry survey", False, "; ".join(failures))
     if paths is not None:
         output = ROOT / "registry-survey" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.txt"
         output.parent.mkdir(exist_ok=True)
         output.write_text("".join(path + "\n" for root in SURVEY_ROOTS for path in paths[root]), encoding="utf-8")
         print("registry survey key list:", output)
-    results.extend(survey_rows(report, paths))
+    results.extend(survey_rows(report, paths, listing_bytes))
 
 
 def exchange_evidence(log):

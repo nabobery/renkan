@@ -43,7 +43,8 @@ struct Survey {
     HANDLE list;
     size_t listBytes = 0;
     bool listTruncated = false;
-    unsigned attempted = 0, opened = 0, denied = 0, absent = 0, other = 0, enumErrors = 0;
+    unsigned attempted = 0, opened = 0, denied = 0, absent = 0, other = 0, enumErrors = 0, queryErrors = 0;
+    unsigned writeErrors = 0;
     unsigned long long unwalked = 0;
     ULONGLONG deadline;
     const char* stop = "none";
@@ -54,17 +55,20 @@ struct Survey {
         std::string utf8(size_t(size > 0 ? size : 0), '\0');
         if (size > 0) WideCharToMultiByte(CP_UTF8, 0, name.c_str(), int(name.size()), utf8.data(), size, nullptr, nullptr);
         for (char& ch : utf8) if (static_cast<unsigned char>(ch) < 0x20) ch = '?';
-        text += utf8 + "\n";
-        if (listTruncated || listBytes + text.size() > surveyListBytes) {
+        write(text + utf8 + "\n");
+    }
+
+    void write(const std::string& text) {
+        if (listTruncated || writeErrors) return;
+        if (listBytes + text.size() > surveyListBytes) {
             listTruncated = true;
             return;
         }
-        DWORD written;
+        DWORD written = 0;
         if (!WriteFile(list, text.data(), DWORD(text.size()), &written, nullptr) || written != text.size()) {
-            listTruncated = true;
-            return;
+            ++writeErrors;
         }
-        listBytes += text.size();
+        listBytes += written;
     }
 
     bool budget() {
@@ -76,8 +80,9 @@ struct Survey {
     void walk(HKEY key, unsigned depth) {
         if (depth == surveyDepth) {
             DWORD subkeys = 0;
-            if (!RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &subkeys, nullptr, nullptr, nullptr, nullptr,
-                                  nullptr, nullptr, nullptr)) unwalked += subkeys;
+            if (RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &subkeys, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr, nullptr)) ++queryErrors;
+            else unwalked += subkeys;
             return;
         }
         for (DWORD index = 0;; ++index) {
@@ -118,14 +123,15 @@ std::string target(HKEY root, const wchar_t* path) {
 }
 
 std::string targetGroup(HKEY root, std::initializer_list<const wchar_t*> paths) {
-    unsigned present = 0, readable = 0;
+    unsigned present = 0, readable = 0, errors = 0;
     for (auto path : paths) {
         auto outcome = target(root, path);
-        if (outcome != "absent") ++present;
         if (outcome == "open") ++readable;
+        if (outcome == "open" || outcome == "denied") ++present;
+        else if (outcome != "absent") ++errors;
     }
     return "present=" + std::to_string(present) + " readable=" + std::to_string(readable) +
-           " of " + std::to_string(paths.size());
+           " errors=" + std::to_string(errors) + " of " + std::to_string(paths.size());
 }
 }
 
@@ -145,17 +151,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_Probe_survey(JNIEnv* env, jclass) {
     std::string report;
     size_t listBytes = 0;
     bool listTruncated = false;
+    unsigned writeErrors = 0;
     for (const auto& root : roots) {
         Survey survey{list};
         survey.listBytes = listBytes;
+        survey.writeErrors = writeErrors;
         survey.deadline = GetTickCount64() + surveyMillis;
         auto started = GetTickCount64();
-        std::string header = std::string("#") + root.label + "\n";
-        DWORD written;
-        bool headed = listBytes + header.size() <= surveyListBytes &&
-                      WriteFile(list, header.data(), DWORD(header.size()), &written, nullptr) && written == header.size();
-        if (headed) survey.listBytes += header.size();
-        else survey.listTruncated = true;
+        survey.write(std::string("#") + root.label + "\n");
         HKEY key;
         survey.attempted = 1;
         LSTATUS status = RegOpenKeyExW(root.key, root.path, 0, KEY_READ, &key);
@@ -170,14 +173,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_Probe_survey(JNIEnv* env, jclass) {
         }
         listBytes = survey.listBytes;
         listTruncated = listTruncated || survey.listTruncated;
+        writeErrors = survey.writeErrors;
         report += std::string("survey ") + root.label + "=attempted=" + std::to_string(survey.attempted) +
                   " opened=" + std::to_string(survey.opened) + " denied=" + std::to_string(survey.denied) +
                   " absent=" + std::to_string(survey.absent) + " other=" + std::to_string(survey.other) +
-                  " enumErrors=" + std::to_string(survey.enumErrors) + " unwalked=" + std::to_string(survey.unwalked) +
+                  " enumErrors=" + std::to_string(survey.enumErrors) +
+                  " queryErrors=" + std::to_string(survey.queryErrors) +
+                  " unwalked=" + std::to_string(survey.unwalked) +
                   " truncated=" + survey.stop + " ms=" + std::to_string(GetTickCount64() - started) + "\n";
     }
     CloseHandle(list);
-    report += "survey list=bytes=" + std::to_string(listBytes) + " truncated=" + (listTruncated ? "1" : "0") + "\n";
+    report += "survey list=bytes=" + std::to_string(listBytes) + " truncated=" + (listTruncated ? "1" : "0") +
+              " writeErrors=" + std::to_string(writeErrors) + "\n";
     report += "survey limits=depth=" + std::to_string(surveyDepth) + " keys=" + std::to_string(surveyKeys) +
               " ms=" + std::to_string(surveyMillis) + " per subtree\n";
     const std::pair<const char*, std::string> targets[] = {
