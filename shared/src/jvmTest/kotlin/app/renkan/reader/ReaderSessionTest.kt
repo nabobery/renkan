@@ -3296,6 +3296,33 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun declinedReadMarkStaysDeclinedAfterARetryUntilTheEndIsReachedAgain() = runBlocking {
+        val opened = CopyOnWriteArrayList<FakePages>()
+        val session = session(online, load = {
+            val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("11.png") else emptySet()).also { opened += it }
+            LoadedChapter(chapterId, 3, revision(online), null, chapterPages, origin = ChapterOrigin.Source)
+        })
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark && ReaderAction.Retry in it.problem?.actions.orEmpty() }
+        session.declineReadMark()
+        assertTrue(!session.showing().offersReadMark)
+
+        session.retry()
+        withTimeout(10_000) { while (opened.size < 2 || "11.png" !in opened[1].reads) delay(5) }
+        session.showing { it.problem == null && it.pages.all { page -> page.tiles.isNotEmpty() } }
+        assertTrue(!session.drawFramesUntil(300) { (session.view.value as? ReaderView.Showing)?.offersReadMark == true }, "The declined offer came back.")
+
+        session.scrollBy(-2_000f)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+        session.close()
+        assertEquals(2, opened.size)
+    }
+
+    @Test
     fun declinedReadMarkIsOfferedAgainOnlyOnceTheEndIsReachedAgain() = runBlocking {
         val session = session(online, origin = ChapterOrigin.Source)
         session.setViewport(400, 600)
