@@ -239,7 +239,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 modifier = Modifier.align(if (failed == null) Alignment.BottomCenter else Alignment.Center)
                     .padding(16.dp).widthIn(max = 560.dp)
                     .verticalScroll(overlayScroll, enabled = overflows)
-                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) Modifier.columnInput(reader, scrolling) else Modifier),
+                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) Modifier.columnInput(reader, scrolling, shown.hides) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -273,6 +273,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                     )
                 }
                 shown?.notice?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
+                shown?.waiting?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
                 library?.activity?.let { activity ->
                     Bar {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -516,6 +517,8 @@ private fun Pages(
     LaunchedEffect(focus, modalOpen) { if (!modalOpen) focus.requestFocus() }
     val paged = shown != null && shown.mode != ReadingMode.Continuous
     val direction = shown?.direction ?: ReadingDirection.TopToBottom
+    // Wheel movement and gestures under way when the reader was hidden start over.
+    val hides = shown?.hides ?: 0
     val swipeDistance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
     val latestTurn by rememberUpdatedState(turn)
     Box(
@@ -529,9 +532,9 @@ private fun Pages(
             }
             .then(
                 if (paged) {
-                    Modifier.pageTurns(direction, swipeDistance) { latestTurn(it) }
+                    Modifier.pageTurns(direction, swipeDistance, hides) { latestTurn(it) }
                 } else {
-                    Modifier.columnInput(reader, scrolling)
+                    Modifier.columnInput(reader, scrolling, hides)
                 },
             )
             .focusRequester(focus)
@@ -579,14 +582,15 @@ private fun Pages(
     }
 }
 
-private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableState): Modifier =
-    scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
+private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableState, hides: Int): Modifier =
+    scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader, hides)
 
 /**
  * Moves the column of [reader] with the mouse while its primary button drags it, which scrolling
- * leaves to touch, and settles once the button is released, not when the reader closes first.
+ * leaves to touch, and settles once the button is released, not when the reader closes first or
+ * is hidden, as [hides] counts.
  */
-private fun Modifier.mouseDrags(reader: ChapterReader): Modifier = pointerInput(reader) {
+private fun Modifier.mouseDrags(reader: ChapterReader, hides: Int): Modifier = pointerInput(reader, hides) {
     awaitEachGesture {
         val down = awaitFirstDown()
         if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
@@ -626,10 +630,11 @@ private fun ReadingDirection.turnsForward(key: Key): Boolean? = when (key) {
  * Turns pages read in [direction] with [turn]: a tap on the third of the view that the next page
  * comes from turns forward and one on the opposite third turns back, a swipe of at least
  * [swipeDistance] pixels brings the next or previous page in, and the mouse wheel turns once a
- * whole notch has gathered, then rests for [WHEEL_REST_MILLIS] so one flick turns one page.
+ * whole notch has gathered, then rests for [WHEEL_REST_MILLIS] so one flick turns one page. A
+ * swipe or part of a notch under way when the reader is hidden, as [hides] counts, is dropped.
  */
-private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float, turn: (forward: Boolean) -> Unit): Modifier = this
-    .pointerInput(direction) {
+private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float, hides: Int, turn: (forward: Boolean) -> Unit): Modifier = this
+    .pointerInput(direction, hides) {
         detectTapGestures { position ->
             val (along, length) = if (direction == ReadingDirection.TopToBottom) position.y to size.height else position.x to size.width
             val third = when {
@@ -641,7 +646,7 @@ private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float
             turn(if (direction == ReadingDirection.RightToLeft) third < 0 else third > 0)
         }
     }
-    .pointerInput(direction) {
+    .pointerInput(direction, hides) {
         var dragged = Offset.Zero
         detectDragGestures(
             onDragStart = { dragged = Offset.Zero },
@@ -659,7 +664,7 @@ private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float
             },
         )
     }
-    .pointerInput(direction) {
+    .pointerInput(direction, hides) {
         awaitPointerEventScope {
             var gathered = 0f
             var restUntil = Long.MIN_VALUE

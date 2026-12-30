@@ -1171,8 +1171,8 @@ class ReaderSession internal constructor(
                 !chapter.canRead(chapter.revision.pages[index]) || index in failures || pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
             }
             if (endSettled) lookUpBeforeTheReadMark(chapter)
-            val shownNotice = notice ?: WAITING_FOR_OTHER_WINDOWS.takeIf { place != null || checksWaiting > 0 }
-            state.value = ReaderView.Showing(shown, shownNotice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered())
+            val waiting = WAITING_FOR_OTHER_WINDOWS.takeIf { place != null || checksWaiting > 0 }
+            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered(), waiting, hides)
         }
     }
 
@@ -1291,8 +1291,9 @@ class ReaderSession internal constructor(
                     for (index in synchronized(lock) { pagesToCheck(chapter, completion, withKept) }) {
                         val attempt = synchronized(lock) { completion.attempt(index).takeUnless { completion.isConfirmed(index) } } ?: continue
                         val readable = checkPage(chapter, index, attempt, hidesAtStart)
-                        synchronized(lock) { retried -= index }
-                        if (!readable) break
+                        // A check the view hid during counted nothing, so the page waits to be checked again.
+                        val counted = synchronized(lock) { (hides == hidesAtStart).also { if (it) retried -= index } }
+                        if (!counted || !readable) break
                     }
                 }
             } finally {
@@ -1378,7 +1379,8 @@ class ReaderSession internal constructor(
                                 decoded?.dispose?.invoke()
                                 reservation.release()
                             }
-                            synchronized(lock) { if (hides == hidesAtStart) completion!!.onDecoded(index, attempt, rows) }
+                            // A check that ends once the view hid or waits in line is no evidence.
+                            synchronized(lock) { if (hides == hidesAtStart && !waitsInLine()) completion!!.onDecoded(index, attempt, rows) }
                             next++
                         }
                     }
@@ -1840,7 +1842,8 @@ class ReaderSession internal constructor(
         /**
          * Drops the bands no longer [wanted], then decodes the missing ones with a decoder slot held
          * throughout. While the view waits in line without the turn, it waits first, holding
-         * nothing, and a band that puts the view in line gives the slot back to wait there.
+         * nothing, and once the view is in line before any band, visible or not, it gives the slot
+         * back to wait there.
          */
         private suspend fun decode(page: VerifiedPage, wanted: List<Wanted>) {
             val (unwanted, missing) = synchronized(lock) {
@@ -1898,9 +1901,15 @@ class ReaderSession internal constructor(
          * [BudgetExceededException]. A band near the view is skipped when there is no room now. A
          * band decoded after the view moved on is kept only if it is still wanted, and a hidden one
          * only while no visible band waits for room; otherwise it is disposed.
+         *
+         * @throws WaitingForOthers when the view waits in line without the turn, before any band.
          */
         private suspend fun decodeBand(decoder: PageDecoder, page: VerifiedPage, band: Wanted) {
-            val bands = synchronized(lock) { bands?.takeIf { it.sample == band.key.sample } } ?: return
+            val bands = synchronized(lock) {
+                // A view waiting in line decodes nothing until its turn, also ahead of what it shows.
+                if (waitsInLine()) throw WaitingForOthers()
+                bands?.takeIf { it.sample == band.key.sample }
+            } ?: return
             val bytes = bands.bytes(band.key.band)
             val working = decoder.workingBytes(page.image, bands.pixels(band.key.band))
             val total = bytes + working
@@ -1924,13 +1933,13 @@ class ReaderSession internal constructor(
                 } else {
                     val shownBand = ShownBand(band.key, bands, result, reservation.keep(bytes))
                     val stored = synchronized(lock) {
-                        // A decode that ends after the view hid is no evidence, and nothing is kept for a view no one sees.
+                        // A decode that ends after the view hid, or while it waits in line, is no evidence, and nothing is kept
+                        // for a view no one sees. A view waiting in line holds nothing.
                         val unhidden = hides == hidesAtStart && !hidden
-                        if (unhidden) completion!!.onDecoded(index, attempt, rows)
+                        val inLine = waitsInLine()
+                        if (unhidden && !inLine) completion!!.onDecoded(index, attempt, rows)
                         val current = wanted.value.needs.firstOrNull { it.key == band.key }
                         val roomToKeep = current?.visible == true || (visibleWaiting == 0 && !resources.tileBytes.isContended)
-                        // A view waiting in line holds nothing.
-                        val inLine = waitsInLine()
                         val wantedNow = unhidden && !closed && this.bands?.sample == bands.sample && current != null
                         val keep = wantedNow && !inLine && roomToKeep
                         if (keep) shown.put(band.key, shownBand)?.dispose()

@@ -156,7 +156,9 @@ sealed interface ReaderView {
      * [offersReadMark] says that the person reached the end of a chapter from a source, and that it
      * does not count as read by itself because some of its pages were not read in this visit.
      * [claimedPage] is the page, counted from 1, where the other app stopped, while the reader
-     * offers to go there.
+     * offers to go there. [waiting] says, beside any [notice], that the view waits for image memory
+     * other reader windows use. [hides] counts the times the reader was hidden, and input gathered
+     * before it last changed no longer counts.
      */
     data class Showing(
         val pages: List<VisiblePage>,
@@ -167,6 +169,8 @@ sealed interface ReaderView {
         val direction: ReadingDirection = ReadingDirection.TopToBottom,
         val offersReadMark: Boolean = false,
         val claimedPage: Int? = null,
+        val waiting: String? = null,
+        val hides: Int = 0,
     ) : ReaderView
 }
 

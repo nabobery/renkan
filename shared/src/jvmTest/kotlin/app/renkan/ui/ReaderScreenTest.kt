@@ -523,6 +523,35 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun partOfANotchOrASwipeBeforeAMinimizeDoesNotCountAfterTheRestore() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.TopToBottom))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            val pages = onNodeWithContentDescription("Page 4").onParent()
+
+            pages.performMouseInput { moveTo(center); scroll(0.4f) }
+            waitForIdle()
+            reader.view.value = paged(ReadingDirection.TopToBottom).copy(hides = 1)
+            waitForIdle()
+            pages.performMouseInput { scroll(0.7f) }
+            waitForIdle()
+            assertEquals(emptyList(), reader.turns, "Part of a notch from before the minimize turned the page.")
+            pages.performMouseInput { scroll(0.4f) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns, "A whole notch after the restore did not turn.")
+
+            pages.performTouchInput { down(center); moveBy(Offset(0f, -height * 0.2f)) }
+            waitForIdle()
+            reader.view.value = paged(ReadingDirection.TopToBottom).copy(hides = 2)
+            waitForIdle()
+            pages.performTouchInput { moveBy(Offset(0f, -height * 0.2f)); up() }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns, "A swipe begun before the minimize turned the page.")
+        }
+        assertEquals(emptyList(), reader.scrolls)
+    }
+
+    @Test
     fun turningPastEitherEndOpensTheNeighbouringChapter() {
         val reader = FakeReader("Ch. 7", paged(ReadingDirection.LeftToRight)).apply {
             turnResults += listOf(PageTurn.PastEnd, PageTurn.PastStart, PageTurn.Arrived)

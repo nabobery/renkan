@@ -201,15 +201,17 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
         session in claims || line.any { it.session === session } || turn?.session === session
     }
 
-    /** What one session claims, as [roomState] reports it, with what it [counted] against the others. */
-    internal class ClaimState(val visible: Long, val needs: Long, val waiting: Boolean, val counted: Long)
+    /** What one session claims, as [roomState] reports it, with what it [counted] against the others, and the wait it is [waitingAt] in line without the turn. */
+    internal class ClaimState(val visible: Long, val needs: Long, val counted: Long, val waitingAt: Any?) {
+        val waiting: Boolean get() = waitingAt != null
+    }
 
     /** What every session claims, the sessions in line in order, and the session that holds the turn. */
     internal class RoomState(val claims: Map<ReaderSession, ClaimState>, val line: List<ReaderSession>, val turn: ReaderSession?)
 
     internal fun roomState(): RoomState = synchronized(room) {
         RoomState(
-            claims.mapValues { (_, claim) -> ClaimState(claim.visible, claim.needs, claim.place != null && claim.place !== turn, counted(claim)) },
+            claims.mapValues { (_, claim) -> ClaimState(claim.visible, claim.needs, counted(claim), claim.place?.takeIf { it !== turn }) },
             line.map { it.session },
             turn?.session,
         )
