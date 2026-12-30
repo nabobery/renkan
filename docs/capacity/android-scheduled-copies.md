@@ -98,7 +98,7 @@ Accept a trial only with `OK (1 test)` and the final status of both stages. Each
 
 ### Still to verify in the app
 
-The Android schedule controller is still in development, so these trials exercise the adapters and `TreeSchedule` but no screen. Once the controller exists, check these on a device:
+These trials exercise the adapters and `TreeSchedule` directly. The app skips the schedule controller while `AndroidScheduleCapacity.measured` is null. Use a lab build with [measured capacity limits](../backups/android-schedule.md#gates-before-offering-it) to check the following behavior on a device.
 
 - Choosing a folder explains that old copies need manual cleanup.
 - The last successful backup stays visible apart from the cleanup warning, and after a refused or failed run.
