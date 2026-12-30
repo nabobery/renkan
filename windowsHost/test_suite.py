@@ -23,7 +23,7 @@ class EvidenceTest(unittest.TestCase):
         })
 
     def test_job_readback_distinguishes_tokens_before_resume(self):
-        for mode, flags in (("check", "allPackages=1"), ("lpac", "allPackages=0")):
+        for mode, flags in (("check", "noAllAppPkg=0"), ("lpac", "noAllAppPkg=1")):
             log = f"job flags=1 UI=255\n{flags}\nresumed\n"
             suite.job_evidence(mode, log)
             self.assertEqual(suite.results[-1][1:], ("PASS", flags))
@@ -32,9 +32,19 @@ class EvidenceTest(unittest.TestCase):
             self.assertEqual([status for _, status, _ in suite.results[-6:]],
                              ["PASS", "PASS", "PASS", "FAIL", "FAIL", "FAIL"])
 
-    def test_missing_group_readback_fails_even_with_the_full_ui_mask(self):
-        suite.job_evidence("lpac", "job flags=9736 UI=255\ngroups S-1-1-0\nrefused: query LPAC 87\n")
+    def test_groups_cannot_replace_attribute_evidence(self):
+        suite.job_evidence("lpac", "job flags=9736 UI=255\ngroups S-1-1-0\nallPackages=0\nresumed\n")
         self.assertEqual(suite.results, [("LPAC UI limits", "PASS", "UI=255"), ("LPAC token", "FAIL", "missing")])
+
+    def test_unavailable_attribute_still_requires_the_shared_file_comparison(self):
+        suite.job_evidence("lpac", "job flags=9736 UI=255\nnoAllAppPkg=unavailable\nresumed\n")
+        self.assertEqual(suite.results[-1], ("LPAC token", "UNVERIFIED", "noAllAppPkg=unavailable"))
+        self.assertEqual(suite.table(), 0)
+        for ordinary, lpac, expected in (("open", "denied", "PASS"), ("denied", "denied", "FAIL"),
+                                         ("open", "open", "FAIL")):
+            suite.results.clear()
+            suite.compare({"packages": "open"}, {"packages": ordinary}, {"packages": lpac})
+            self.assertEqual([status for key, status, _ in suite.results if key == "packages"], [expected])
 
     def test_scratch_reports_first_poll_and_final_file_separately(self):
         log = ("write limit exceeded at 1200000 bytes\nwrite limit exceeded at 1600000 bytes\n"
