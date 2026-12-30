@@ -26,6 +26,7 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import app.renkan.library.storage.SiteOrigin
+import app.renkan.shared.R
 
 /**
  * Shows the pages of the sites one source may use, so the person can sign in there themselves. Only
@@ -96,7 +97,7 @@ class SignInActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         done = Button(this).apply {
-            text = "Done"
+            setText(R.string.sign_in_done)
             isEnabled = false
             setOnClickListener { end(SiteCookies.signedIn(sites.associateWith { CookieManager.getInstance().getCookie("${it.address}/") })) }
         }
@@ -104,9 +105,9 @@ class SignInActivity : Activity() {
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(space, 0, space, 0)
-            addView(Button(context).apply { text = "Cancel"; setOnClickListener { finish() } })
+            addView(Button(context).apply { setText(R.string.sign_in_cancel); setOnClickListener { finish() } })
             addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-            if (sites.size > 1) addView(Button(context).apply { text = "Other site"; setOnClickListener { choose(it, sites) } })
+            if (sites.size > 1) addView(Button(context).apply { setText(R.string.sign_in_other_site); setOnClickListener { choose(it, sites) } })
             addView(done)
         }
         // All of the address is shown, on lines of its own, since it tells the person whom they give a password to.
