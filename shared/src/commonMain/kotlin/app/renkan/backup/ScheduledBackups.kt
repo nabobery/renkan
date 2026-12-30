@@ -25,11 +25,14 @@ interface ScheduledBackups {
     /** The most chapters and pages together that one copy holds. A larger library is refused before anything is written. */
     val rowLimit: Int
 
+    /** The controls this device offers beyond setup, retention, turning off and recovery. A call to one left out changes nothing. */
+    val offered: Set<ScheduleControl> get() = ScheduleControl.entries.toSet()
+
     /** Asks for the folder a new schedule writes to. Ignored while a schedule is on. */
     fun chooseFolder()
 
     /**
-     * Sets up a daily schedule to the chosen folder that keeps [kept] copies, with notes and saved searches only when
+     * Sets up a daily schedule with a target of [kept] copies in the chosen folder, with notes and saved searches only when
      * chosen. Refused unless [kept] is from [FEWEST_KEPT_COPIES] to [MOST_KEPT_COPIES] and, for unencrypted copies,
      * the person [acknowledged] [UNENCRYPTED_COPY_WARNING].
      *
@@ -41,7 +44,7 @@ interface ScheduledBackups {
     /** Forgets the recovery secret shown after setup, once the person has saved it. It can't be shown again. */
     fun secretSaved()
 
-    /** Changes how many copies the schedule keeps, within the same bounds as [turnOn]. */
+    /** Changes the retention target, within the same bounds as [turnOn]. */
     fun keep(kept: Int)
 
     /**
@@ -93,6 +96,9 @@ interface ScheduledBackups {
     fun dismissRecovery()
 }
 
+/** A control that only some devices offer: [ScheduledBackups.pause] and [ScheduledBackups.resume], [ScheduledBackups.changeFolder] and [ScheduledBackups.backUpNow]. */
+enum class ScheduleControl { Pause, ChangeFolder, BackUpNow }
+
 /** A time, and how it reads to the person. */
 data class Moment(val epochMillis: Long, val text: String)
 
@@ -101,7 +107,8 @@ data class Moment(val epochMillis: Long, val text: String)
  * with [ScheduledBackups.backUpNow] is being made, and [schedule] has what its records say when they can be read. [folder]
  * is the schedule's folder, or otherwise the folder chosen for a new one. [encryptionAvailable] holds when this device
  * has a secret store for a recovery secret, and [recoverySecret] is the secret of a new encrypted schedule until the
- * person says they saved it.
+ * person says they saved it. Set [manualCleanup] before folder selection and while running for destinations where
+ * Renkan can't safely remove old copies. A null value keeps the automatic cleanup presentation.
  */
 data class ScheduleState(
     val loaded: Boolean = false,
@@ -116,9 +123,23 @@ data class ScheduleState(
     val recovery: RecoveryState = RecoveryState.Idle,
     val encryptionAvailable: Boolean = false,
     val recoverySecret: RecoverySecretText? = null,
+    val manualCleanup: ManualCleanup? = null,
 )
 
-/** [kept] is null when the stored count is invalid, and then no copy is deleted. */
+/**
+ * The folder's file count relative to the limit for new backups, independent of the last verified save. [Unknown] when
+ * the folder couldn't be listed, which never counts as room.
+ */
+enum class ManualCleanup { Normal, NearLimit, Blocked, Unknown }
+
+/** Which limit a copy reported as [CopyOutcome.TooLarge] reached: the folder's file count, or the size of one copy. */
+enum class CopyLimit { FolderFiles, CopySize }
+
+/**
+ * [kept] is null when the stored count is invalid, and then no copy is deleted. [limit] says why the latest copy was
+ * [CopyOutcome.TooLarge], when that was recorded. [beyondTarget] says whether the folder holds more of this schedule's
+ * copies than [kept], and is null when the folder couldn't be checked or the device doesn't report it.
+ */
 data class DailySchedule(
     val kept: Int?,
     val notes: Boolean,
@@ -128,6 +149,8 @@ data class DailySchedule(
     val latest: CopyOutcome,
     val unfinished: Boolean,
     val encrypted: Boolean = false,
+    val limit: CopyLimit? = null,
+    val beyondTarget: Boolean? = null,
 )
 
 /** How the latest copy ended. It never names a file, a folder or what the library holds. */
@@ -241,9 +264,15 @@ sealed interface RecoveryState {
      * The copies of each schedule in the folder, and those made with [ScheduledBackups.backUpNow], the newest copy first,
      * so that copies of two devices' schedules stay apart. [unusable] counts the files that failed, by reason. A failed
      * file can't tell which schedule wrote it. [wrongSecret] holds when the recovery secret typed last opened none of the
-     * encrypted files.
+     * encrypted files. [offer] tells one search's copies from those of a later search that look the same, so that each
+     * shown copy is the one a choice recovers.
      */
-    data class Found(val schedules: List<ScheduleCopies>, val unusable: Map<CopyFileProblem, Int>, val wrongSecret: Boolean = false) : RecoveryState
+    data class Found(
+        val schedules: List<ScheduleCopies>,
+        val unusable: Map<CopyFileProblem, Int>,
+        val wrongSecret: Boolean = false,
+        val offer: Long = 0,
+    ) : RecoveryState
 
     data class Recovering(val copy: FoundCopy) : RecoveryState
     data object Recovered : RecoveryState

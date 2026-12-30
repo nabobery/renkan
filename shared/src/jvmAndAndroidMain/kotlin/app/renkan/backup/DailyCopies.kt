@@ -105,3 +105,24 @@ internal fun copyProblem(failure: Exception) = when (failure) {
     is IOException, is SecurityException, is CopyTooLarge -> CopyProblem.Unreadable
     else -> throw failure
 }
+
+internal fun outcomeOf(result: CopyResult) = when (result) {
+    CopyResult.NotDue -> CopyOutcome.None
+    CopyResult.Saved -> CopyOutcome.Saved
+    CopyResult.CleanupIncomplete -> CopyOutcome.CleanupIncomplete
+    CopyResult.Interrupted -> CopyOutcome.Interrupted
+    CopyResult.KeyUnavailable -> CopyOutcome.KeyUnavailable
+    CopyResult.CapacityUnavailable -> CopyOutcome.CapacityUnavailable
+    CopyResult.TooLarge -> CopyOutcome.TooLarge
+    CopyResult.Full -> CopyOutcome.Full
+    CopyResult.LostAccess -> CopyOutcome.LostAccess
+    CopyResult.Invalid -> CopyOutcome.Invalid
+    CopyResult.Failed -> CopyOutcome.Failed
+}
+
+internal fun fileProblem(problem: CopyProblem) = when (problem) {
+    CopyProblem.Damaged -> CopyFileProblem.Damaged
+    CopyProblem.Unsupported -> CopyFileProblem.Unsupported
+    CopyProblem.Unreadable -> CopyFileProblem.Unreadable
+    CopyProblem.Locked -> CopyFileProblem.Locked
+}
