@@ -116,7 +116,12 @@ class DeviceSettingsStorageTest {
         withLibrary(path) { db ->
             assertEquals(WindowBounds(-1280, 24, 720, 900), db.read { it.settings[DeviceSetting.ReaderWindowBounds] })
         }
-        for (unreadable in listOf("", "1,2,3", "1,2,0,900", "1,2,720,-1", "1,2,720,900,5", "01,2,720,900", "a,2,720,900", " 1,2,720,900")) {
+        rawExecute(path, "UPDATE device_setting SET value = '-2147483648,-2147483648,2147483647,2147483647' WHERE key = 'reader_window_bounds'")
+        withLibrary(path) { db ->
+            assertEquals(WindowBounds(Int.MIN_VALUE, Int.MIN_VALUE, Int.MAX_VALUE, Int.MAX_VALUE), db.read { it.settings[DeviceSetting.ReaderWindowBounds] })
+        }
+        val long = "1,".repeat(50_000) + "1"
+        for (unreadable in listOf(long, "-2147483649,2,720,900", "", "1,2,3", "1,2,0,900", "1,2,720,-1", "1,2,720,900,5", "01,2,720,900", "a,2,720,900", " 1,2,720,900")) {
             rawExecute(path, "UPDATE device_setting SET value = '$unreadable' WHERE key = 'reader_window_bounds'")
             withLibrary(path) { db -> assertEquals(null, db.read { it.settings[DeviceSetting.ReaderWindowBounds] }, unreadable) }
         }

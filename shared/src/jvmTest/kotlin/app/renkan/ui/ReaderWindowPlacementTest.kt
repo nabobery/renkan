@@ -35,6 +35,14 @@ class ReaderWindowPlacementTest {
     }
 
     @Test
+    fun boundsAtTheEdgesOfTheCoordinatesMoveOntoTheFirstScreen() {
+        val one = WindowBounds(0, 0, 1920, 1080)
+        val two = WindowBounds(1920, 0, 1920, 1080)
+        assertEquals(WindowBounds(0, 10, 720, 900), WindowBounds(Int.MIN_VALUE, 10, 720, 900).fittedTo(listOf(one, two)))
+        assertEquals(WindowBounds(1200, 10, 720, 900), WindowBounds(Int.MAX_VALUE - 100, 10, 720, 900).fittedTo(listOf(one, two)))
+    }
+
+    @Test
     fun boundsLargerThanTheScreenShrinkToIt() {
         assertEquals(main, WindowBounds(-50, 0, 3000, 2000).fittedTo(listOf(main)))
     }

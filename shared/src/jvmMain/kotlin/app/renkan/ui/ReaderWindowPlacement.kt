@@ -27,9 +27,9 @@ internal fun WindowBounds.fittedTo(screens: List<WindowBounds>): WindowBounds? {
 }
 
 private fun WindowBounds.overlap(other: WindowBounds): Long {
-    val across = minOf(x + width, other.x + other.width) - maxOf(x, other.x)
-    val down = minOf(y + height, other.y + other.height) - maxOf(y, other.y)
-    return if (across > 0 && down > 0) across.toLong() * down else 0
+    val across = minOf(x.toLong() + width, other.x.toLong() + other.width) - maxOf(x, other.x)
+    val down = minOf(y.toLong() + height, other.y.toLong() + other.height) - maxOf(y, other.y)
+    return if (across > 0 && down > 0) across * down else 0
 }
 
 /** The part of each connected screen a window may use, without its menu bar, dock or task bar, in the window system's units. */

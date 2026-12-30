@@ -72,7 +72,7 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
         override fun encode(value: WindowBounds?) = value?.run { "$x,$y,$width,$height" }.orEmpty()
 
         override fun decode(stored: String): WindowBounds? {
-            val parts = stored.split(',').map { it.toIntOrNull() ?: return null }
+            val parts = stored.split(',', limit = 5).map { it.toIntOrNull() ?: return null }
             if (parts.size != 4 || parts[2] <= 0 || parts[3] <= 0) return null
             return WindowBounds(parts[0], parts[1], parts[2], parts[3]).takeIf { encode(it) == stored }
         }
