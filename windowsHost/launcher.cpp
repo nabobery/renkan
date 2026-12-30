@@ -270,11 +270,9 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     fs::path storage;
     if (readOnlyStorage(mode)) {
         storage = storageFixture(sid, directory.filename().wstring(), mode == "readonly-profileless");
-        if (mode == "readonly-ac-denied") {
-            try {
-                protectProfileStorage(storage, directory.filename().wstring());
-            } catch (const std::runtime_error& error) {
-                std::cout << "AC DACL error=" << error.what() << "\n";
+        if (protectedStorage(mode)) {
+            if (!protectProfileStorage(storage, directory.filename().wstring())) {
+                std::cout << "AC DACL error=set AC DACL " << ERROR_ACCESS_DENIED << "\n";
                 return;
             }
             std::cout << "AC DACL=protected\n";
@@ -305,6 +303,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         if (mode == "suspended" || mode == "sid-suspended") barrier(pi.dwProcessId);
         require(ResumeThread(pi.hThread) == 1, "resume");
         std::cout << "resumed\n";
+        if (mode == "ac-resumed") barrier(pi.dwProcessId);
         exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess, directory);
     } catch (...) {
         reap(owner, pi.hProcess);

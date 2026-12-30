@@ -34,7 +34,7 @@ static bool measureStorage(const std::filesystem::path& profile) {
     auto size = GetEnvironmentVariableW(L"TEMP", temp, MAX_PATH);
     if (!size || size >= MAX_PATH) return false;
     return frame("working write=" + tryWrite(cwd / "previous") +
-                 "\ntemp write=" + tryWrite(std::filesystem::path(temp) / "temp-marker") +
+                 "\nTEMP second name write=" + tryWrite(std::filesystem::path(temp) / "temp-marker") +
                  "\nAC write=" + tryWrite(profile / "profile-marker") + "\n");
 }
 

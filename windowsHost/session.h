@@ -191,7 +191,7 @@ inline fs::path packageDirectory(const wstring& name) {
     return fs::path(local) / "Packages" / name;
 }
 
-inline void protectProfileStorage(const fs::path& storage, const wstring& name) {
+inline bool protectProfileStorage(const fs::path& storage, const wstring& name) {
     std::error_code error;
     bool matches = fs::equivalent(storage, packageDirectory(name) / "AC", error);
     require(matches, "unexpected AC directory", DWORD(error.value()));
@@ -204,6 +204,7 @@ inline void protectProfileStorage(const fs::path& storage, const wstring& name) 
     auto status = SetSecurityInfo(directory.get(), SE_FILE_OBJECT,
                                   DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                                   nullptr, nullptr, expected, nullptr);
+    if (status == ERROR_ACCESS_DENIED) return false;
     require(status == ERROR_SUCCESS, "set AC DACL", status);
 
     PACL actual;
@@ -224,11 +225,12 @@ inline void protectProfileStorage(const fs::path& storage, const wstring& name) 
         require(static_cast<ACE_HEADER*>(found)->AceSize == size && std::memcmp(wanted, found, size) == 0,
                 "unexpected AC ACE");
     }
+    return true;
 }
 
 inline void cleanup(HANDLE session, const wstring& name) {
-    const bool profileless = name.size() == 48 && name.substr(44) == L".sid";
-    require((profileless || name.size() == 44) && name.substr(0, 12) == L"renkan.test." &&
+    const bool marked = name.size() == 48 && name.substr(44) == L".sid";
+    require((marked || name.size() == 44) && name.substr(0, 12) == L"renkan.test." &&
             name.substr(12, 32).find_first_not_of(L"0123456789abcdef") == wstring::npos, "session name");
     PSID sid;
     require(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(name.c_str(), &sid)), "derive SID");
@@ -237,11 +239,9 @@ inline void cleanup(HANDLE session, const wstring& name) {
                    L"AppContainer\\Mappings\\" + sidText(sid);
     require(!(attributes(session) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe session root");
     children(session, removeEntry);
-    if (!profileless) {
-        HRESULT result = DeleteAppContainerProfile(name.c_str());
-        require(SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
-                result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "delete profile", result);
-    }
+    HRESULT result = DeleteAppContainerProfile(name.c_str());
+    require(SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
+            result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "delete profile", result);
     HKEY key;
     auto status = RegOpenKeyExW(HKEY_CURRENT_USER, mapping.c_str(), 0, KEY_READ, &key);
     if (status == ERROR_SUCCESS) RegCloseKey(key);
@@ -285,8 +285,12 @@ inline void verifyRuntimeAcl(const fs::path& image, PSID sid) {
     require(found, "missing JVM access");
 }
 
+inline bool protectedStorage(const string& mode) {
+    return mode == "readonly-ac-denied" || mode == "ac-resumed";
+}
+
 inline bool readOnlyStorage(const string& mode) {
-    return mode == "readonly" || mode == "readonly-profileless" || mode == "readonly-ac-denied";
+    return mode == "readonly" || mode == "readonly-profileless" || protectedStorage(mode);
 }
 
 inline Sid prepare(const fs::path& root, const fs::path& directory, const string& mode) {

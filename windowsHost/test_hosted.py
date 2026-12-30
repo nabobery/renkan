@@ -73,6 +73,7 @@ class HostedTest(unittest.TestCase):
         self.assertIn("| packages | FAIL | open &#124; open &lt;bad&gt; |", self.read_report())
 
     def storage_report(self, log, expected, code=0, mode="readonly"):
+        self.launch.reset_mock()
         self.launch.side_effect = [(0, "fresh=true\n" + EXIT), (code, log), (0, "")]
         self.run_suite.side_effect = lambda: suite.readonly_test(mode)
         self.assertEqual(hosted.run(suite, self.report), expected)
@@ -156,8 +157,8 @@ class HostedTest(unittest.TestCase):
                 suite.results.clear()
                 report = self.storage_report(setup + WRITES + ANSWER + EXIT, 1, mode=mode)
                 self.assertIn(f"| {label} storage | FAIL |", report)
-                self.assertIn("AC", report)
-                self.assertIn("wrote", report)
+                self.assertIn("unexpected write", report)
+                self.assertIn("AC=wrote" if mode == "readonly-ac-denied" else "AC write=wrote", report)
 
     def test_working_and_second_name_must_both_be_denied(self):
         for mode, setup in (("readonly", ""), ("readonly-profileless", "profile=derived\nAC folder=present\n"),

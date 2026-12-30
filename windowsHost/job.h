@@ -46,13 +46,17 @@ inline Handle makeJob(const string& mode) {
 }
 
 inline void verifyPackageOptOut(HANDLE token, bool lpac) {
-    std::vector<BYTE> buffer(65536);
-    DWORD size;
-    if (!GetTokenInformation(token, TokenSecurityAttributes, buffer.data(), DWORD(buffer.size()), &size)) {
-        DWORD error = GetLastError();
+    DWORD size = 0;
+    BOOL success = GetTokenInformation(token, TokenSecurityAttributes, nullptr, 0, &size);
+    DWORD error = success ? ERROR_SUCCESS : GetLastError();
+    if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED) {
         std::cout << "token attribute error=" << error << "\nnoAllAppPkg=unavailable\n";
         return;
     }
+    require(error == ERROR_INSUFFICIENT_BUFFER && size && size <= 65536, "token attribute length", error);
+    std::vector<BYTE> buffer(size);
+    check(GetTokenInformation(token, TokenSecurityAttributes, buffer.data(), DWORD(buffer.size()), &size),
+          "read token attributes");
     const auto* info = reinterpret_cast<const CLAIM_SECURITY_ATTRIBUTES_INFORMATION*>(buffer.data());
     require(size >= sizeof(*info) && info->Version == CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1,
             "token attribute format");

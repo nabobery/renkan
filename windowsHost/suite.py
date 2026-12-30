@@ -430,7 +430,7 @@ def readonly_test(mode="readonly"):
     code, log = launch(mode)
     print(mode, log.strip(), sep="\n")
     report = parse(log.encode())
-    working, temp, ac = (report.get(key + " write") for key in ("working", "temp", "AC"))
+    working, temp, ac = (report.get(key + " write") for key in ("working", "TEMP second name", "AC"))
     outcomes = ("denied", "wrote")
     if mode == "readonly-profileless":
         label = "profileless storage"
@@ -449,7 +449,7 @@ def readonly_test(mode="readonly"):
         label = "protected AC storage"
         error = report.get("AC DACL error")
         setup, resumed, _ = log.partition("resumed\n")
-        if error and not code and not resumed and clean():
+        if error == "set AC DACL 5" and not code and not resumed and clean():
             results.append((label, "UNVERIFIED", error))
             return
         observed = not error and resumed and "AC DACL=protected" in setup.splitlines() and ac in outcomes
@@ -464,7 +464,11 @@ def readonly_test(mode="readonly"):
     failed = re.fullmatch(r"(load|create) failed -?[1-9]\d*", jvm)
     if (not code and "active=0 exit=0" in log and clean() and (answered or failed)
             and working in outcomes and temp in outcomes and observed):
-        results.append((label, "MEASURED", f"JVM {jvm}, working={working}, temp={temp}, {detail}"))
+        detail = f"JVM {jvm}, working={working}, TEMP (same directory)={temp}, {detail}"
+        if working != "denied" or temp != "denied" or (mode != "readonly" and ac == "wrote"):
+            row(label, False, "unexpected write: " + detail)
+        else:
+            results.append((label, "MEASURED", detail))
     else:
         row(label, False, log[-400:])
 
@@ -580,7 +584,7 @@ def job_evidence(mode, log):
     ui = re.search(r"^job .* UI=(\d+)$", setup, re.MULTILINE)
     row(label + " UI limits", bool(ui and ui[1] == "255"), "UI=" + (ui[1] if ui else "missing"))
     attr = re.search(r"^noAllAppPkg=([01]|unavailable)$", setup, re.MULTILINE)
-    if attr and attr[1] == "unavailable":
+    if attr and attr[1] == "unavailable" and re.search(r"^token attribute error=(50|87)$", setup, re.MULTILINE):
         results.append((label + " token", "UNVERIFIED", attr[0]))
     else:
         expected = "1" if mode == "lpac" else "0"
