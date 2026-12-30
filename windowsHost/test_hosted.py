@@ -19,7 +19,10 @@ class HostedTest(unittest.TestCase):
         self.report = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "results.md"
         stack.enter_context(patch.object(suite, "results", []))
         stack.enter_context(patch.object(suite, "sys", platform="win32"))
-        stack.enter_context(patch.object(suite, "clean", return_value=True))
+        stack.enter_context(patch.object(suite, "ROOT", self.report.parent))
+        stack.enter_context(patch.dict(suite.os.environ, LOCALAPPDATA=str(self.report.parent)))
+        (suite.ROOT / "sessions").mkdir()
+        (suite.ROOT / "Packages").mkdir()
         stack.enter_context(patch.object(suite, "profiles", return_value=set()))
         self.run_suite = stack.enter_context(patch.object(suite, "run_suite"))
         self.launch = stack.enter_context(patch.object(suite, "launch"))
@@ -147,8 +150,11 @@ class HostedTest(unittest.TestCase):
 
     def test_profileless_present_folder_requires_removal(self):
         log = "profile=derived\nAC folder=present\n" + WRITES.replace("wrote", "denied") + ANSWER + EXIT
-        with patch.object(suite, "clean", side_effect=[False, True]):
+        with tempfile.TemporaryDirectory(dir=suite.ROOT / "Packages", prefix="renkan.test.", suffix=".sid") as package:
+            (Path(package) / "AC").mkdir()
             self.assertIn("| profileless storage | FAIL |", self.storage_report(log, 1, mode="readonly-profileless"))
+        suite.results.clear()
+        self.assertIn("| profileless storage | MEASURED |", self.storage_report(log, 0, mode="readonly-profileless"))
 
     def test_only_registered_unprotected_ac_can_be_writable(self):
         for mode, setup, label in (("readonly-profileless", "profile=derived\nAC folder=present\n", "profileless"),
