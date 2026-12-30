@@ -43,6 +43,15 @@ class EvidenceTest(unittest.TestCase):
         self.assertIn("2097152", detail)
         self.assertIn("1048576 over", detail)
 
+    def test_job_writes_are_compared_with_the_frame_and_file_without_assuming_pipe_accounting(self):
+        log = "marker bytes=36\nresponse bytes=100\n"
+        for count in (36, 140):
+            suite.exchange_evidence(log + f"WriteTransferCount={count}\n")
+            self.assertEqual(suite.results[-1], ("normal writes", "MEASURED",
+                             f"WriteTransferCount={count}, response 100 + 4 header, file 36 bytes"))
+        suite.exchange_evidence(log)
+        self.assertEqual(suite.results[-1][1], "FAIL")
+
     def test_missing_cutoff_cannot_pass_on_exit_code_alone(self):
         with patch.object(suite, "launch", return_value=(1, "reap 1 ms active=0 exit=77\n")):
             suite.scratch_test()

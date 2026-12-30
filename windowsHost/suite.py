@@ -403,6 +403,17 @@ def dump_snapshot(roots):
     return dumps, inaccessible
 
 
+def exchange_evidence(log):
+    response = re.search(r"^response bytes=(\d+)$", log, re.MULTILINE)
+    file = re.search(r"^marker bytes=(\d+)$", log, re.MULTILINE)
+    job = re.search(r"^WriteTransferCount=(\d+)$", log, re.MULTILINE)
+    if response and file and job and int(response[1]) > 0 and int(file[1]) == 36:
+        results.append(("normal writes", "MEASURED",
+                        f"WriteTransferCount={job[1]}, response {response[1]} + 4 header, file {file[1]} bytes"))
+    else:
+        row("normal writes", False, log[-400:])
+
+
 def scratch_test(mode="scratch"):
     code, log = launch(mode)
     name = mode + " cutoff"
@@ -456,6 +467,8 @@ def lifecycle():
         status = "exit=0" if mode == "normal" else "exit=77"
         row(mode, not code and "active=0" in log and expected in log and status in log and clean()
             and (mode != "timeout" or "cancelled read" in log), timing(log))
+        if mode == "normal":
+            exchange_evidence(log)
         if mode in ("normal", "kill"):
             again, second = launch("normal")
             row("fresh after " + mode, not again and "fresh=true" in second and clean()
