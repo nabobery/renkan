@@ -876,28 +876,79 @@ class RestoreControllerTest {
     }
 
     @Test
+    fun listingChangeDuringStageSpaceCheckIsUnavailable() = fixture {
+        val w = duringSpaceCheck(RestorePhase.Stage) { relist(current = true) }
+        val result = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
+        assertEquals(BackupState.Idle(PreviewProblem.Unavailable), result.state)
+        assertEquals(RestoreStep.Refused, result.step)
+        assertEquals(listOf(RestorePhase.Stage), usage.map { it.phase })
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+    }
+
+    @Test
+    fun unchangedListingDuringStageSpaceCheckAllowsPreview() = fixture {
+        val w = duringSpaceCheck(RestorePhase.Stage) {}
+        val result = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
+        assertIs<BackupState.Shown>(result.state)
+        assertTrue(result.canReview)
+        w.current().end()
+    }
+
+    @Test
     fun listChangeWhilePreparingRejectsBeforeMapping() = fixture {
+        checkRelistDuringPrepare(current = true, expected = PreviewProblem.LibraryChanged)
+    }
+
+    @Test
+    fun failedListingDuringPrepareSpaceCheckIsUnavailable() = fixture {
+        checkRelistDuringPrepare(current = false, expected = PreviewProblem.Unavailable)
+    }
+
+    private suspend fun RestoreFixture.checkRelistDuringPrepare(current: Boolean, expected: PreviewProblem) {
+        // If requireSpace misses the change, fail the lease before the later consent check can give the same refusal.
+        val w = duringSpaceCheck(RestorePhase.Prepare, RestoreSpace(available, 1)) { relist(current) }
+        val refused = w.frame.first { it.state is BackupState.Idle }
+        assertEquals(BackupState.Idle(expected), refused.state)
+        assertEquals(RestoreStep.Refused, refused.step)
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+    }
+
+    private suspend fun RestoreFixture.relist(current: Boolean) {
+        if (!current) driver.beforeListing = { throw java.io.IOException() }
+        val version = library.state.value.listingVersion
+        library.retryListing()
+        val latest = library.state.first { it.listingVersion != version }
+        assertTrue(latest.loaded)
+        assertEquals(current, latest.categoriesCurrent)
+    }
+
+    private suspend fun RestoreFixture.duringSpaceCheck(
+        phase: RestorePhase,
+        space: RestoreSpace = RestoreSpace(64L shl 20, scratch),
+        change: suspend () -> Unit,
+    ): RestoreWindow {
         val paused = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
+        val admit = probe
         probe = {
-            if (it.phase == RestorePhase.Prepare) {
+            if (it.phase == phase) {
                 paused.complete(Unit)
                 resume.await()
-            }
-            RestoreSpace(64L shl 20, 1024)
+                space
+            } else admit(it)
         }
         val w = window(bytes)
         w.choose()
-        w.review().confirm()
+        if (phase == RestorePhase.Prepare) w.review().confirm()
         paused.await()
-        val version = library.state.value.listingVersion
-        library.retryListing()
-        library.state.first { it.listingVersion != version }
-        resume.complete(Unit)
-        val refused = w.frame.first { it.step == RestoreStep.Refused }
-        assertEquals(BackupState.Idle(PreviewProblem.LibraryChanged), refused.state)
-        assertEquals(0, maps)
-        assertEquals(0, driver.writes)
+        try {
+            change()
+        } finally {
+            resume.complete(Unit)
+        }
+        return w
     }
 
     @Test
