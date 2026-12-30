@@ -270,6 +270,15 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     fs::path storage;
     if (readOnlyStorage(mode)) {
         storage = storageFixture(sid, directory.filename().wstring(), mode == "readonly-profileless");
+        if (mode == "readonly-ac-denied") {
+            try {
+                protectProfileStorage(storage, directory.filename().wstring());
+            } catch (const std::runtime_error& error) {
+                std::cout << "AC DACL error=" << error.what() << "\n";
+                return;
+            }
+            std::cout << "AC DACL=protected\n";
+        }
         env += L"RENKAN_PROBE_AC=" + storage.wstring() + L'\0';
     }
     env += wstring(L"SystemRoot=") + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
@@ -334,7 +343,7 @@ int wmain(int argc, wchar_t** argv) try {
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
-    if (mode == "readonly-profileless") request = "readonly\n";
+    if (readOnlyStorage(mode)) request = "readonly\n";
     if (fixture) {
         std::ifstream stream(fs::path(argv[2]), std::ios::binary);
         char bytes[8193];

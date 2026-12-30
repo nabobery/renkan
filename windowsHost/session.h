@@ -5,6 +5,7 @@
 #include <userenv.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -63,15 +64,19 @@ inline std::vector<BYTE> tokenInfo(HANDLE token, TOKEN_INFORMATION_CLASS kind) {
     return value;
 }
 
-inline void privateDirectory(const fs::path& path) {
+inline auto privateDirectoryDescriptor() {
     auto user = tokenInfo(GetCurrentProcessToken(), TokenUser);
     auto sid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
     auto acl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + sidText(sid) + L")";
     PSECURITY_DESCRIPTOR raw;
     check(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &raw, nullptr),
           "private directory ACL");
-    std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
-    SECURITY_ATTRIBUTES security{sizeof(security), raw, FALSE};
+    return std::unique_ptr<void, decltype(&LocalFree)>(raw, LocalFree);
+}
+
+inline void privateDirectory(const fs::path& path) {
+    auto descriptor = privateDirectoryDescriptor();
+    SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
     check(CreateDirectoryW(path.c_str(), &security), "private session");
 }
 
@@ -186,6 +191,41 @@ inline fs::path packageDirectory(const wstring& name) {
     return fs::path(local) / "Packages" / name;
 }
 
+inline void protectProfileStorage(const fs::path& storage, const wstring& name) {
+    std::error_code error;
+    bool matches = fs::equivalent(storage, packageDirectory(name) / "AC", error);
+    require(matches, "unexpected AC directory", DWORD(error.value()));
+    auto directory = openDirectory(storage, READ_CONTROL | WRITE_DAC);
+    auto descriptor = privateDirectoryDescriptor();
+    BOOL present, defaulted;
+    PACL expected;
+    check(GetSecurityDescriptorDacl(descriptor.get(), &present, &expected, &defaulted), "get private DACL");
+    require(present && expected, "missing private DACL");
+    auto status = SetSecurityInfo(directory.get(), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, expected, nullptr);
+    require(status == ERROR_SUCCESS, "set AC DACL", status);
+
+    PACL actual;
+    PSECURITY_DESCRIPTOR raw;
+    status = GetSecurityInfo(directory.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                             nullptr, nullptr, &actual, nullptr, &raw);
+    require(status == ERROR_SUCCESS, "read AC DACL", status);
+    std::unique_ptr<void, decltype(&LocalFree)> readback(raw, LocalFree);
+    SECURITY_DESCRIPTOR_CONTROL control;
+    DWORD revision;
+    check(GetSecurityDescriptorControl(raw, &control, &revision), "read AC protection");
+    require((control & SE_DACL_PROTECTED) && actual && actual->AceCount == expected->AceCount, "unexpected AC DACL");
+    for (DWORD i = 0; i < expected->AceCount; ++i) {
+        void *wanted, *found;
+        check(GetAce(expected, i, &wanted), "get private ACE");
+        check(GetAce(actual, i, &found), "read AC ACE");
+        auto size = static_cast<ACE_HEADER*>(wanted)->AceSize;
+        require(static_cast<ACE_HEADER*>(found)->AceSize == size && std::memcmp(wanted, found, size) == 0,
+                "unexpected AC ACE");
+    }
+}
+
 inline void cleanup(HANDLE session, const wstring& name) {
     const bool profileless = name.size() == 48 && name.substr(44) == L".sid";
     require((profileless || name.size() == 44) && name.substr(0, 12) == L"renkan.test." &&
@@ -246,7 +286,7 @@ inline void verifyRuntimeAcl(const fs::path& image, PSID sid) {
 }
 
 inline bool readOnlyStorage(const string& mode) {
-    return mode == "readonly" || mode == "readonly-profileless";
+    return mode == "readonly" || mode == "readonly-profileless" || mode == "readonly-ac-denied";
 }
 
 inline Sid prepare(const fs::path& root, const fs::path& directory, const string& mode) {
