@@ -7,6 +7,10 @@ from unittest.mock import patch
 import hosted
 import suite
 
+WRITES = "working write=denied\ntemp write=denied\nAC write=wrote\n"
+ANSWER = "jvm=answered\nruntime=open\nuser.home=true\njava.io.tmpdir=true\nErrorFileToStderr=true\n"
+EXIT = "reap 1 ms active=0 exit=0\n"
+
 
 class HostedTest(unittest.TestCase):
     def setUp(self):
@@ -67,6 +71,31 @@ class HostedTest(unittest.TestCase):
         suite.row("packages", False, "open | open\n<bad>")
         self.assertEqual(hosted.run(suite, self.report), 1)
         self.assertIn("| packages | FAIL | open &#124; open &lt;bad&gt; |", self.read_report())
+
+    def storage_report(self, log, expected, code=0):
+        self.launch.side_effect = [(0, "fresh=true\n" + EXIT), (code, log), (0, "")]
+        self.run_suite.side_effect = suite.readonly_test
+        self.assertEqual(hosted.run(suite, self.report), expected)
+        return self.read_report()
+
+    def test_writable_profile_is_a_measurement(self):
+        report = self.storage_report(WRITES + ANSWER + EXIT, 0)
+        self.assertIn("| read-only storage | MEASURED | JVM answered, working=denied, temp=denied, AC=wrote |", report)
+
+    def test_denied_writes_and_explicit_startup_failure_are_a_measurement(self):
+        report = self.storage_report(WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT, 0)
+        self.assertIn("| read-only storage | MEASURED | JVM create failed -1, working=denied, temp=denied, AC=denied |",
+                      report)
+
+    def test_missing_or_ambiguous_storage_evidence_fails(self):
+        for log in (WRITES + EXIT, ANSWER + EXIT, WRITES + "jvm=answered\n" + EXIT, WRITES + ANSWER,
+                    WRITES.replace("wrote", "win3") + ANSWER + EXIT, WRITES + "jvm=load failed 0\n" + EXIT):
+            with self.subTest(log=log):
+                suite.results.clear()
+                self.assertIn("| read-only storage | FAIL |", self.storage_report(log, 1))
+
+    def test_storage_cannot_mask_launcher_failure(self):
+        self.assertIn("| read-only storage | FAIL |", self.storage_report(WRITES + ANSWER + EXIT, 1, code=1))
 
     def test_interrupt_keeps_partial_results_and_fails_despite_cleanup(self):
         suite.row("registry default", True, "open -> win5 -> win5")

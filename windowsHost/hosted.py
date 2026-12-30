@@ -35,6 +35,7 @@ def run(suite, report):
             print("## Windows host probe (hosted CI)\n", file=output)
             print(f"Windows {platform.version()}, image {os.getenv('ImageVersion', 'unknown')}, "
                   f"commit `{os.getenv('GITHUB_SHA', 'unknown')}`\n", file=output)
+            print("MEASURED records a complete observation. It does not establish a storage limit.\n", file=output)
             print("| Check | Result | Detail (control → AppContainer → LPAC) |", file=output)
             print("| --- | --- | --- |", file=output)
             for name, status, detail in rows + suite.results:

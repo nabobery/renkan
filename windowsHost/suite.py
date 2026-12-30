@@ -403,6 +403,23 @@ def dump_snapshot(roots):
     return dumps, inaccessible
 
 
+def readonly_test():
+    code, log = launch("readonly")
+    print("readonly", log.strip(), sep="\n")
+    report = parse(log.encode())
+    writes = [report.get(key + " write") for key in ("working", "temp", "AC")]
+    jvm = report.get("jvm", "")
+    answered = (jvm == "answered" and report.get("runtime") == "open" and report.get("user.home") == "true"
+                and report.get("java.io.tmpdir") == "true" and report.get("ErrorFileToStderr") == "true")
+    failed = re.fullmatch(r"(load|create) failed -?[1-9]\d*", jvm)
+    if (not code and "active=0 exit=0" in log and clean() and (answered or failed)
+            and all(value in ("denied", "wrote") for value in writes)):
+        results.append(("read-only storage", "MEASURED",
+                        f"JVM {jvm}, working={writes[0]}, temp={writes[1]}, AC={writes[2]}"))
+    else:
+        row("read-only storage", False, log[-400:])
+
+
 def exchange_evidence(log):
     response = re.search(r"^response bytes=(\d+)$", log, re.MULTILINE)
     file = re.search(r"^marker bytes=(\d+)$", log, re.MULTILINE)
@@ -547,6 +564,7 @@ def run_suite():
     code, log = launch("recover")
     if code or not clean():
         raise RuntimeError("startup cleanup failed " + log)
+    readonly_test()
     with fixtures() as fixture:
         before = control(fixture)
         ordinary = confined("check", fixture)
