@@ -437,7 +437,8 @@ def ac_subfolders(setup, response):
     for i, ((index, name, flags), (written, outcome)) in enumerate(zip(folders, writes)):
         if index != str(i) or written != index:
             return None
-        status = "MEASURED" if outcome == "denied" else "FAIL"
+        expected = flags == "inherited=1 containerAllow=0" and outcome == "denied"
+        status = "MEASURED" if expected else "FAIL"
         rows.append(("AC/" + name, status, f"{flags} write={outcome}"))
     return rows
 
