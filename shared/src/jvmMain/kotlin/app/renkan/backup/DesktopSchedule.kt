@@ -75,7 +75,7 @@ internal class DesktopSchedule(
         var leased = false
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
-                writer.status() ?: return@withContext CopyResult.NotDue
+                writer.statusForCopy() ?: return@withContext CopyResult.NotDue
             } catch (failure: Exception) {
                 return@withContext writer.resultOf(failure)
             }
@@ -99,10 +99,11 @@ internal class DesktopSchedule(
         if (!withContext(Dispatchers.IO) { selected() }) return CopyResult.NotDue
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
-                writer.status() ?: return@withContext CopyResult.NotDue
+                writer.statusForCopy { !closed.isCompleted && selected() } ?: return@withContext CopyResult.NotDue
             } catch (failure: Exception) {
                 return@withContext writer.resultOf(failure)
             }
+            if (closed.isCompleted) return@withContext CopyResult.NotDue
             copy(database, schedule, scheduled = false)
         }
         if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
@@ -125,14 +126,15 @@ internal class DesktopSchedule(
             checkSpace(folder, 1)
             checkSpace(writer.staging, 1)
             val context = currentCoroutineContext()
-            StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
-                if (!(if (scheduled) owned() else selected())) return@reserved CopyResult.NotDue
-                if (protection is RecoverySecret && copyBytes(rows, scheduled) > capacity.limits.encryptedTotal) throw CopyRefused(CopyResult.TooLarge)
-                val check = {
-                    context.ensureActive()
-                    checkSpace(folder, capacity.writeBytes(rows, scheduled))
+            writer.stage(schedule, selected) { attempt ->
+                StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
+                    if (!(if (scheduled) owned() else selected())) return@stage CopyResult.NotDue
+                    if (protection is RecoverySecret && copyBytes(rows, scheduled) > capacity.limits.encryptedTotal) throw CopyRefused(CopyResult.TooLarge)
+                    writer.publish(attempt, now(), scheduled, protection, rows) {
+                        context.ensureActive()
+                        checkSpace(folder, capacity.writeBytes(rows, scheduled))
+                    }
                 }
-                if (scheduled) writer.due(schedule, now(), protection, rows, check) else writer.manual(schedule, now(), protection, rows, check)
             }
         }
     } catch (failure: Exception) {
