@@ -126,17 +126,14 @@ void verifyCrash(const fs::path& directory, DWORD pid) {
     std::cout << "HotSpot fatal exception 0xE0524B4E in checks.dll\n";
 }
 
-void exchange(Channel& control, Channel& data, const string& mode, string& request,
-              DWORD pid, HANDLE process, const fs::path& directory) {
-    auto deadline = GetTickCount64() + 30000;
-    require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
+DWORD receive(Channel& data, const string& mode, ULONGLONG deadline) {
     DWORD header;
     require(data.transfer(false, &header, sizeof(header), deadline), "header timeout");
     DWORD length = _byteswap_ulong(header);
     if (length > 8192) {
         std::cout << "refused length " << length << "\n";
         require(mode == "oversize" && length == INT_MAX, "oversized frame");
-        return;
+        return 0;
     }
     require(length && mode != "oversize", "unexpected header");
     string result(length, '\0');
@@ -145,8 +142,19 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
         if (byte != '\n' && (byte < ' ' || byte > '~')) byte = '?';
     }
     std::cout << result;
+    return length;
+}
+
+void exchange(Channel& control, Channel& data, const string& mode, string& request,
+              DWORD pid, HANDLE process, const fs::path& directory) {
+    auto deadline = GetTickCount64() + 30000;
+    require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
+    if (mode == "readonly") receive(data, mode, deadline);
+    DWORD length = receive(data, mode, deadline);
+    if (!length) return;
     if (mode == "stall" || mode == "readonly-file") barrier(pid);
     if (mode == "timeout") {
+        DWORD header;
         require(!data.transfer(false, &header, sizeof(header), GetTickCount64() + 200), "unexpected data");
         std::cout << "cancelled read\n";
     } else if (mode != "kill" && mode != "scratch") {
@@ -245,9 +253,17 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     wchar_t system[MAX_PATH];
     auto length = GetWindowsDirectoryW(system, MAX_PATH);
     require(length && length < MAX_PATH, "Windows directory");
-    wstring env = L"APPDATA=" + cwd.wstring() + L'\0' + L"LOCALAPPDATA=" + cwd.wstring() + L'\0'
-                  + L"SystemRoot=" + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
-                  + L"TMP=" + cwd.wstring() + L'\0' + L"USERPROFILE=" + cwd.wstring() + L'\0';
+    wstring env = L"APPDATA=" + cwd.wstring() + L'\0' + L"LOCALAPPDATA=" + cwd.wstring() + L'\0';
+    if (mode == "readonly") {
+        PWSTR folder;
+        auto result = GetAppContainerFolderPath(sidText(sid).c_str(), &folder);
+        require(SUCCEEDED(result), "resolve profile storage", result);
+        std::unique_ptr<void, decltype(&CoTaskMemFree)> owned(folder, CoTaskMemFree);
+        require(fs::is_directory(folder), "missing profile storage");
+        env += L"RENKAN_PROBE_AC=" + wstring(folder) + L'\0';
+    }
+    env += wstring(L"SystemRoot=") + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
+           + L"TMP=" + cwd.wstring() + L'\0' + L"USERPROFILE=" + cwd.wstring() + L'\0';
     wchar_t command[] = L"bootstrap.exe";
     Handle held;
     if (mode == "blocked") {
@@ -298,7 +314,7 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
-            mode == "after-reply" || mode == "fail-profile" ||
+            mode == "after-reply" || mode == "readonly" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";

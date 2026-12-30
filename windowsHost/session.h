@@ -251,7 +251,7 @@ inline Sid prepare(const fs::path& root, const fs::path& directory, const string
     auto scratch = directory / L"読";
     require(fs::create_directory(image) && fs::create_directory(scratch), "session layout");
     grant(image, raw, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
-    grant(scratch, raw, FILE_GENERIC_READ | FILE_GENERIC_WRITE);
+    grant(scratch, raw, FILE_GENERIC_READ | (mode == "readonly" ? FILE_GENERIC_EXECUTE : FILE_GENERIC_WRITE));
     if (mode == "check" || mode == "lpac" || mode == "lpac-empty") {
         auto shared = directory / "shared";
         require(fs::create_directory(shared), "new shared fixture");
