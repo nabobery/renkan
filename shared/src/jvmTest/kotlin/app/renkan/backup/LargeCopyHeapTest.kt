@@ -31,11 +31,7 @@ class LargeCopyHeapTest {
         }
     }
 
-    /**
-     * An encrypted copy is held in memory while its tag is checked, so it has a byte limit of its own, a quarter of the
-     * heap here as on the desktop. One within it is written, checked and recovered, and a larger one is refused before
-     * anything reaches the folder.
-     */
+    /** A smaller configured encryption limit still applies to both the scheduled write and its read-back. */
     @OptIn(ExperimentalPathApi::class)
     @Test
     fun anEncryptedCopyIsCheckedWithinItsOwnLimitAndALargerOneIsRefused() {
