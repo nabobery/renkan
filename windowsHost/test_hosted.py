@@ -152,7 +152,7 @@ class HostedTest(unittest.TestCase):
 
     def test_only_registered_unprotected_ac_can_be_writable(self):
         for mode, setup, label in (("readonly-profileless", "profile=derived\nAC folder=present\n", "profileless"),
-                                   ("readonly-ac-denied", "AC DACL=protected\nresumed\n", "protected AC")):
+                                   ("readonly-ac-denied", "AC DACL=protected\nAC children=0\nresumed\n", "protected AC")):
             with self.subTest(mode=mode):
                 suite.results.clear()
                 report = self.storage_report(setup + WRITES + ANSWER + EXIT, 1, mode=mode)
@@ -162,7 +162,7 @@ class HostedTest(unittest.TestCase):
 
     def test_working_and_second_name_must_both_be_denied(self):
         for mode, setup in (("readonly", ""), ("readonly-profileless", "profile=derived\nAC folder=present\n"),
-                            ("readonly-ac-denied", "AC DACL=protected\nresumed\n")):
+                            ("readonly-ac-denied", "AC DACL=protected\nAC children=0\nresumed\n")):
             for key in ("working", "TEMP second name"):
                 with self.subTest(mode=mode, key=key):
                     suite.results.clear()
@@ -177,9 +177,33 @@ class HostedTest(unittest.TestCase):
                 self.assertIn("| protected AC storage | FAIL |", report)
 
     def test_protected_ac_reports_jvm_creation_failure(self):
-        log = "AC DACL=protected\nresumed\n" + WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT
+        log = "AC DACL=protected\nAC children=0\nresumed\n" + WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT
         report = self.storage_report(log, 0, mode="readonly-ac-denied")
         self.assertIn("| protected AC storage | MEASURED | JVM create failed -1,", report)
+
+    def test_ac_subfolders_pair_inheritance_and_container_grants_with_writes(self):
+        setup = ("AC DACL=protected\nAC child 0=Temp inherited=1 containerAllow=0\n"
+                 "AC child 1=INetCache inherited=0 containerAllow=1\nAC children=2\nresumed\n")
+        for write, status, code in (("denied", "MEASURED", 0), ("wrote", "FAIL", 1)):
+            with self.subTest(write=write):
+                suite.results.clear()
+                log = (setup + WRITES.replace("wrote", "denied") + "AC child write 0=denied\n"
+                       + f"AC child write 1={write}\n" + ANSWER + EXIT)
+                report = self.storage_report(log, code, mode="readonly-ac-denied")
+                self.assertIn("| AC/Temp | MEASURED | inherited=1 containerAllow=0 write=denied |", report)
+                self.assertIn(f"| AC/INetCache | {status} | inherited=0 containerAllow=1 write={write} |", report)
+
+    def test_ac_inventory_must_match_the_probe(self):
+        item = "AC child 0=Temp inherited=1 containerAllow=0\n"
+        attempt = "AC child write 0=denied\n"
+        for inventory, writes in (("", ""), ("AC children=1\n", attempt), (item + "AC children=1\n", ""),
+                                  (item + "AC children=1\n", attempt * 2), ("AC children=0\n", attempt),
+                                  (item + "AC children=1\n", "AC child write 0=win3\n")):
+            with self.subTest(inventory=inventory, writes=writes):
+                suite.results.clear()
+                log = ("AC DACL=protected\n" + inventory + "resumed\n" + WRITES.replace("wrote", "denied")
+                       + writes + ANSWER + EXIT)
+                self.assertIn("| FAIL |", self.storage_report(log, 1, mode="readonly-ac-denied"))
 
     def test_protected_ac_requires_dacl_evidence_before_resume(self):
         for setup in ("", "resumed\nAC DACL=protected\n", "AC DACL error=set AC DACL 5\nresumed\n"):

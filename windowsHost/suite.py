@@ -426,12 +426,29 @@ def dump_snapshot(roots):
     return dumps, inaccessible
 
 
+def ac_subfolders(setup, response):
+    counts = re.findall(r"^AC children=(\d{1,2})$", setup, re.MULTILINE)
+    folders = re.findall(r"^AC child (\d+)=(.+) (inherited=[01] containerAllow=[01])$", setup, re.MULTILINE)
+    writes = re.findall(r"^AC child write (\d+)=(.+)$", response, re.MULTILINE)
+    if (counts != [str(len(folders))] or len(folders) > 64 or len(writes) != len(folders)
+            or len(set(name for _, name, _ in folders)) != len(folders)):
+        return None
+    rows = []
+    for i, ((index, name, flags), (written, outcome)) in enumerate(zip(folders, writes)):
+        if index != str(i) or written != index:
+            return None
+        status = "MEASURED" if outcome == "denied" else "FAIL"
+        rows.append(("AC/" + name, status, f"{flags} write={outcome}"))
+    return rows
+
+
 def readonly_test(mode="readonly"):
     code, log = launch(mode)
     print(mode, log.strip(), sep="\n")
     report = parse(log.encode())
     working, temp, ac = (report.get(key + " write") for key in ("working", "TEMP second name", "AC"))
     outcomes = ("denied", "wrote")
+    folders = []
     if mode == "readonly-profileless":
         label = "profileless storage"
         if (code == 1 and report.get("profile") == "derived" and "resumed" not in log
@@ -448,12 +465,14 @@ def readonly_test(mode="readonly"):
     elif mode == "readonly-ac-denied":
         label = "protected AC storage"
         error = report.get("AC DACL error")
-        setup, resumed, _ = log.partition("resumed\n")
+        setup, resumed, response = log.partition("resumed\n")
         if error == "set AC DACL 5" and not code and not resumed and clean():
             results.append((label, "UNVERIFIED", error))
             return
-        observed = not error and resumed and "AC DACL=protected" in setup.splitlines() and ac in outcomes
-        detail = f"AC={ac}"
+        folders = ac_subfolders(setup, response)
+        observed = (not error and resumed and "AC DACL=protected" in setup.splitlines()
+                    and ac in outcomes and folders is not None)
+        detail = f"AC={ac}, subfolders={len(folders or [])}"
     else:
         label = "read-only storage"
         observed = ac in outcomes
@@ -469,6 +488,7 @@ def readonly_test(mode="readonly"):
             row(label, False, "unexpected write: " + detail)
         else:
             results.append((label, "MEASURED", detail))
+        results.extend(folders)
     else:
         row(label, False, log[-400:])
 
