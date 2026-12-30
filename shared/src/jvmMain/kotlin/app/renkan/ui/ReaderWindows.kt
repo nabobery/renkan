@@ -243,6 +243,10 @@ class DesktopWindows internal constructor(
     }
 }
 
+/** Whether any reader window is open, or opening, which [RenkanApp] counts as an open chapter in the library window. */
+@Composable
+fun DesktopWindows.readerWindowOpen(): Boolean = readers.collectAsState().value.isNotEmpty()
+
 /** A reader's window: its [id], which stays the same while it reads, the [title] it shows and what its window controls do. */
 internal class ReaderWindow(val id: String, val title: String, val onCloseRequest: () -> Unit, val onShowLibrary: () -> Unit)
 
