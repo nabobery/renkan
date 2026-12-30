@@ -11,11 +11,17 @@ plugins {
 }
 
 val capacityNormalHeap = providers.gradleProperty("renkan.capacityNormalHeap").orNull?.toBooleanStrict() ?: false
+val capacitySqlite = providers.gradleProperty("renkan.capacitySqlite").orNull?.toBooleanStrict() ?: false
 
 extensions.configure<KotlinMultiplatformAndroidComponentsExtension> {
     onVariants { variant ->
         variant.deviceTests.values.forEach { test ->
             if (capacityNormalHeap) test.applicationId.set("app.renkan.shared.capacity")
+            if (capacitySqlite) {
+                val libs = layout.buildDirectory.dir("capacity/jniLibs").get().asFile
+                check(libs.resolve("arm64-v8a/librenkan_cache.so").isFile) { "Run tools/capacity/build-cache.sh android first" }
+                checkNotNull(test.sources.jniLibs).addStaticSourceDirectory(libs.absolutePath)
+            }
             test.manifestPlaceholders.put("testLargeHeap", (!capacityNormalHeap).toString())
         }
     }
@@ -222,7 +228,8 @@ providers.gradleProperty("renkan.realKeychain").orNull?.let { realKeychain ->
     }
 }
 
-if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
+if (providers.environmentVariable("RENKAN_CAPACITY_SQLITE").isPresent ||
+    providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
     providers.environmentVariable("RENKAN_EXPORT_SAMPLES").orNull == "1"
 ) {
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {

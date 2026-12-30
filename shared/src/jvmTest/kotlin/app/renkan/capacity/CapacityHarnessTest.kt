@@ -104,6 +104,43 @@ class CapacityHarnessTest {
     }
 
     @Test
+    fun missingCacheExtensionFailsAtOpenWithoutWaitingForAListing() = runBlocking {
+        val dir = directory("missing-extension")
+        val cfg = config(Scenario.Restore, dir.resolve("library.db"), chapters = 10)
+            .copy(sqliteExtension = dir.resolve("missing.so").toString(), timeoutMillis = 1)
+        val result = runCapacity(cfg, DesktopProbe(), documents)
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome)
+        assertEquals("SQLiteException", result.reason)
+        assertFalse(result.passed)
+        assertTrue("\"sqliteProfile\":{}" in result.toJsonLine())
+    }
+
+    @Test
+    fun sqliteProfilesOnlyTheRequestedWriteAndItsListing() = runBlocking {
+        val extension = CapacityDesktopChild.sqliteExtension() ?: return@runBlocking
+        for (scenario in listOf(Scenario.Restore, Scenario.Merge)) {
+            val cfg = config(scenario, directory("profile").resolve("library.db"))
+            val result = runCapacity(cfg.copy(sqliteExtension = extension), DesktopProbe(), documents, localChapters)
+            assertReported(result, TimingNames.ImportWrite, TimingNames.FirstListing)
+            val profile = checkNotNull(result.sqliteProfile)
+            for (name in listOf("chapter", "importedChapter")) {
+                val group = profile.statements.getValue(name)
+                assertEquals(cfg.chapters, group.prepares)
+                assertEquals(cfg.chapters * 2, group.steps)
+            }
+            assertTrue(profile.write.count > 2 && profile.listing.count >= 2)
+            assertTrue(profile.write.maxBytes > 0 && profile.listing.maxBytes > 0)
+            val elapsed = profile.beginNanos + profile.commitNanos + profile.otherNanos +
+                profile.statements.values.sumOf { it.prepareNanos + it.stepNanos }
+            assertTrue(profile.otherNanos >= 0)
+            assertEquals(result.timings[TimingNames.ImportWrite], elapsed / 1_000_000)
+            val line = result.toJsonLine()
+            assertTrue("sqliteProfile" in topLevelKeys(line))
+            assertFalse(extension in line)
+        }
+    }
+
+    @Test
     fun aFreshRestoreReportsItsWriteItsListingsAndItsRescan() = runBlocking {
         val database = directory("restore").resolve("library.db")
         val result = runCapacity(config(Scenario.Restore, database), DesktopProbe(), documents)
@@ -112,6 +149,7 @@ class CapacityHarnessTest {
             TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.PostCommitPublication, TimingNames.FirstListing,
             TimingNames.BookmarkRelist, TimingNames.Rescan, TimingNames.Reopen, TimingNames.Integrity, TimingNames.ForeignKeys,
         )
+        assertFalse("sqliteProfile" in topLevelKeys(result.toJsonLine()))
         assertEquals("imported", result.outcome)
         assertEquals(expectedCounts(CapacitySpec(Shape.Uniform, 1_000, 11)), result.expected)
         assertEquals(result.expected, result.found)

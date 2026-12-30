@@ -109,6 +109,60 @@ class. That leaves zero bytes for ballast. The harness still budgets 112/192 of 
 the experiment. The Android app currently subtracts 48 MiB of reader input and 32 MiB of other
 heap for preview. At 128 MiB those calculations leave 74.7 and 48 MiB respectively.
 
+## Profiling SQLite
+
+Use a separate batch for diagnostics. The opt-in probe loads a test-only SQLite extension through
+[BundledSQLiteDriver.addExtension](https://developer.android.com/reference/kotlin/androidx/sqlite/driver/bundled/BundledSQLiteDriver).
+It uses the API table supplied by the bundled engine, without linking a system SQLite. The extension
+reads [SQLITE_DBSTATUS_CACHE_USED](https://sqlite.org/c3ref/c_dbstatus_options.html) from the handle
+executing the query. SQLite reports approximate current heap bytes across that connection's pager
+caches and supplies no high-water mark. A configured cache size, database size, process PSS and native
+heap are different measures. Never add these overlapping readings or infer a native reserve from them.
+
+Use a C compiler and upstream SQLite development headers (3.30 or later, including `sqlite3ext.h`).
+On macOS the SDK headers disable extension loading. For example, with Homebrew SQLite installed,
+run these commands from the repository root with the JDK and SDK set as above.
+
+```sh
+export SQLITE_INCLUDE="$(brew --prefix sqlite)/include"
+sh tools/capacity/build-cache.sh desktop
+RENKAN_CAPACITY_SQLITE=true tools/gradle.sh :shared:jvmTest --rerun \
+    --tests 'app.renkan.capacity.CapacityHarnessTest.sqliteProfilesOnlyTheRequestedWriteAndItsListing' \
+    --tests 'app.renkan.capacity.CapacityObservationTest'
+RENKAN_CAPACITY_SQLITE=true RUNS=1 HEAPS=512 OUT=shared/build/capacity/profile \
+    ENTRIES='restore:Uniform:20000 merge:Uniform:20000' sh tools/capacity/run-desktop.sh
+python3 -B tools/capacity/summarize.py shared/build/capacity/profile/results.jsonl
+```
+
+Use a fresh output directory for each batch. Repeat without `RENKAN_CAPACITY_SQLITE` in another
+directory for ordinary timings. Profile only restore and merge. Rebuild the extension after a clean
+or a change to its source. Build the diagnostic APK for **arm64-v8a** with the Android NDK, for example
+
+```sh
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+sh tools/capacity/build-cache.sh android
+tools/gradle.sh :shared:assembleAndroidDeviceTest -Prenkan.capacityNormalHeap=true -Prenkan.capacitySqlite=true
+```
+
+Verify the APK contains `lib/arm64-v8a/librenkan_cache.so`. Follow the normal-heap safeguards above
+using this APK and a new batch, adding `-e renkan.capacitySqlite true` to the instrumentation command.
+Check each pulled line for `sqliteProfile`. An ordinary APK lacks the extension. A load failure or a
+missing sample invalidates that diagnostic attempt. Keep its log. Do not reuse a batch for a second APK.
+
+The driver samples synchronously before the first statement in the write, every 512 statements
+thereafter and before COMMIT. It repeats this from the first post-commit `LibraryDisplay.members`
+query through that read's COMMIT. It identifies the query by its ordering clause. This captures the
+listing read even when a competing save runs first. It excludes opening the database, the merge's
+setup import, subsequent listings, the control database and separate integrity checks. Each maximum
+is the largest sample observed. Short spikes within statements can be missed.
+
+Statement times are wall times for prepare and step calls inside the write, grouped by the two
+chapter inserts and everything else. Counts include every step, including the final one after a
+RETURNING row. BEGIN and COMMIT time just their steps. Other time is the rest of the transaction,
+including binding, reading rows, closing statements, Kotlin work, scheduling and probe overhead.
+Neither step time nor COMMIT alone measures physical disk I/O. The summary prints each profile
+separately, omits gate verdicts for diagnostic runs and rejects pooling them with ordinary timings.
+
 ## Cold starts
 
 A cold start opens a library that an earlier restore made, in a process of its own. Both hosts pair two
