@@ -4,7 +4,8 @@ name: Desktop release
 # and drafts a GitHub Release for a person to review and publish. A manual run
 # builds the same files as workflow artifacts and drafts nothing. No job here
 # signs with a developer identity or receives signing material: the DMG holds
-# the ad-hoc signature that Compose's packaging applies, and the MSI is unsigned.
+# an ad-hoc signature, which the build applies on Intel because Compose's
+# packaging applies it only on Apple silicon, and the MSI is unsigned.
 
 on:
   push:
@@ -96,15 +97,27 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          check_app() {
-            local app=$1 details
-            details=$(codesign --display --verbose=2 "$app" 2>&1)
-            echo "$details"
-            if ! grep -qx 'Signature=adhoc' <<<"$details"; then
-              echo "::error::$app is not ad-hoc signed"
-              exit 1
+          fail() {
+            local message=$1 output=${2-}
+            if [ -n "$output" ]; then
+              message="$message:"$'\n'"$output"
             fi
-            codesign --verify --deep --strict --verbose=2 "$app"
+            message=${message//'%'/%25}
+            message=${message//$'\r'/%0D}
+            message=${message//$'\n'/%0A}
+            echo "::error::$message"
+            exit 1
+          }
+
+          check_app() {
+            local app=$1 details verified
+            details=$(codesign --display --verbose=2 "$app" 2>&1) \
+              || fail "codesign could not read a signature on $app" "$details"
+            echo "$details"
+            grep -qx 'Signature=adhoc' <<<"$details" || fail "$app is not ad-hoc signed" "$details"
+            verified=$(codesign --verify --deep --strict --verbose=2 "$app" 2>&1) \
+              || fail "$app fails codesign --verify --deep --strict" "$verified"
+            echo "$verified"
             if spctl --assess --type execute --verbose=2 "$app"; then
               echo "::warning::Gatekeeper accepted $app, which is not notarized"
             else
@@ -113,21 +126,23 @@ jobs:
           }
 
           app=desktopApp/build/compose/binaries/main/app/Renkan.app
-          built=$(lipo -archs "$app/Contents/MacOS/Renkan")
+          lipo_errors=$(mktemp)
+          built=$(lipo -archs "$app/Contents/MacOS/Renkan" 2>"$lipo_errors") \
+            || fail "lipo could not read the launcher's architectures" "$(cat "$lipo_errors")"
           if [ "$built" != "$ARCH" ]; then
-            echo "::error::The launcher is built for $built, not $ARCH"
-            exit 1
+            fail "The launcher is built for $built, not $ARCH"
           fi
           spctl --status || true
           check_app "$app"
 
           dmgs=(desktopApp/build/compose/binaries/main/dmg/*.dmg)
           if [ "${#dmgs[@]}" -ne 1 ] || [ ! -f "${dmgs[0]}" ]; then
-            echo "::error::Expected one DMG, found: ${dmgs[*]}"
-            exit 1
+            fail "Expected one DMG, found: ${dmgs[*]}"
           fi
           mountpoint=$(mktemp -d)
-          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mountpoint" "${dmgs[0]}"
+          attached=$(hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mountpoint" "${dmgs[0]}" 2>&1) \
+            || fail "hdiutil could not attach ${dmgs[0]}" "$attached"
+          echo "$attached"
           trap 'hdiutil detach "$mountpoint"' EXIT
           check_app "$mountpoint/Renkan.app"
 
@@ -273,6 +288,8 @@ jobs:
           Confirm that the line for the installer you downloaded printed `OK`, because `--ignore-missing` skips the files you did not download.
 
           The macOS app is ad-hoc signed and not notarized. After macOS blocks the first launch, open it with System Settings → Privacy & Security → Open Anyway. The Windows installer is not signed, so SmartScreen warns before it runs.
+
+          The Windows installer installs Renkan for your Windows account only, without asking for administrator rights, into `%LOCALAPPDATA%\RenkanApp`, and adds it to the Start menu. Uninstalling it from Installed apps leaves your library in `%LOCALAPPDATA%\Renkan`.
           EOF
           title="Renkan $VERSION"
           files=(Renkan-*.dmg Renkan-*.msi SHA256SUMS)
