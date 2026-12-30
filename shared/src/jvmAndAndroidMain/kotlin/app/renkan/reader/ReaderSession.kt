@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -140,7 +141,9 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  *
  * A visible band waits for room only when the bands the view needs and the band's decoding fit
  * the pixel budget together, so it waits for work in progress and never for bands that stay on
- * show. A page that cannot fit that way says it is too large instead. Whenever the bands the view
+ * show in this session. While it waits, every other session sharing [ReaderResources] drops the
+ * bands it keeps ahead of its view and keeps none it decodes, so only bands other views show can
+ * keep it waiting. A page that cannot fit that way says it is too large instead. Whenever the bands the view
  * needs change while a band waits, including when a band decoded ahead comes into view, the wait
  * is checked again in the same way.
  *
@@ -293,7 +296,7 @@ class ReaderSession internal constructor(
     /** Identifies what [state] shows, as [ReaderView.Showing.frame]. */
     private var frame = 0L
 
-    /** Visible bands waiting for room. While any wait, bands decoded ahead of the view are not kept. */
+    /** Visible bands of this session waiting for room. While any wait in any session, bands decoded ahead of the view are not kept. */
     private var visibleWaiting = 0
 
     /** The bands every page needs for what is visible now, set by [refresh], which visible bands waiting for room watch. */
@@ -697,6 +700,7 @@ class ReaderSession internal constructor(
                 false
             } else {
                 closed = true
+                resources.closed(this)
                 takePagesOffTheView()
                 true
             }
@@ -1304,7 +1308,9 @@ class ReaderSession internal constructor(
             if (!fits()) return null
             resources.tileBytes.tryReserve(total)?.let { return it }
             coroutineScope {
-                val waiting = launch { granted = resources.tileBytes.reserve(total) }
+                // Queued first, so bands another session decodes ahead from now on are not kept.
+                val waiting = launch(start = CoroutineStart.UNDISPATCHED) { granted = resources.tileBytes.reserve(total) }
+                if (!waiting.isCompleted) resources.makeRoomForVisible(this@ReaderSession)
                 val watching = launch {
                     while (true) {
                         seen = visibleBands.first { it !== seen }
@@ -1678,6 +1684,7 @@ class ReaderSession internal constructor(
                         val roomToKeep = current?.visible == true || (visibleWaiting == 0 && !resources.tileBytes.isContended)
                         val keep = !closed && this.bands?.sample == bands.sample && current != null && roomToKeep
                         if (keep) shown.put(band.key, shownBand)?.dispose()
+                        if (keep && current?.visible == false) resources.keepsBandsAhead(this@ReaderSession)
                         keep
                     }
                     if (stored) refresh() else shownBand.dispose()
@@ -1715,6 +1722,12 @@ class ReaderSession internal constructor(
             if (needed != null && needed > capacity) throw BudgetExceededException(needed, capacity)
             return needed != null
         }
+    }
+
+    /** Drops the bands kept ahead of the view, for a visible band of another session that waits for room. */
+    internal fun dropBandsAhead() {
+        val hidden = synchronized(lock) { if (closed) emptyList() else pages.values.flatMap { it.detachHidden() } }
+        if (hidden.isNotEmpty()) showThenDispose(hidden)
     }
 
     /** Shows the view without [detached] bands, which no page holds any more, before releasing them, so the view never shows released pixels. */

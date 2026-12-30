@@ -750,6 +750,37 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun bandsAnotherSessionDecodedAheadOfItsViewGiveWayToAVisibleBandWaitingForRoom() = runBlocking {
+        // Each view of 400 × 600 needs about 1 MB of bands, and the column around it about 2 MB of the 2.6 MB budget.
+        val resources = resources(decoders = 2, tileBytes = 5L shl 19, tileBytesTarget = 1L shl 17)
+        val pages = (0 until 8).map { page(it, 800, 1200) }
+        val imaging = FakeImaging()
+        val first = session(pages, imaging = imaging, resources = resources)
+        val second = session(pages, imaging = imaging, resources = resources)
+        try {
+            first.setViewport(400, 600)
+            first.rendered(600)
+            // Bands ahead decoded beside visible ones are not kept, so moving the view asks for them again once nothing visible waits.
+            first.scrollBy(10f)
+            first.rendered(600)
+            // Nothing signals that the bands ahead are done, so wait until they fill the budget.
+            val filled = withTimeoutOrNull(5_000) { while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5) }
+            assertNotNull(filled, "Only ${resources.tileBytes.inUse} bytes were decoded, ${resources.tileBytes.peak} at most.")
+
+            second.setViewport(400, 600)
+            val shown = second.coveredOrFailed(600)
+
+            assertTrue(shown.pages.all { it.failure == null })
+            assertTrue(first.view.value.let { it is ReaderView.Showing && it.pages.all { page -> page.covers(600f) } }, "The first view lost bands it shows.")
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
     fun decodingReservesTheBytesTheDecoderWorksWithUntilTheBandIsReady() = runBlocking {
         val resources = resources(ReaderLimits.Desktop)
         val reservedWhileDecoding = Collections.synchronizedList(mutableListOf<Pair<Long, Long>>())

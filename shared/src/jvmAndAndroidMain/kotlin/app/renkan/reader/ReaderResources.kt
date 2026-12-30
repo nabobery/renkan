@@ -11,6 +11,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -53,7 +54,8 @@ data class ReaderLimits(
 /**
  * What every reading session in the process shares: the budgets of [limits], a private directory
  * for pages kept in files, and the threads that decode. Create one per process. Files an earlier
- * process left in [pageStaging] are deleted before the first page is kept.
+ * process left in [pageStaging] are deleted before the first page is kept. While a visible band of
+ * any session waits for pixel room, no session keeps bands decoded ahead of its view.
  */
 class ReaderResources(val limits: ReaderLimits, internal val pageStaging: ArchiveStaging) {
     private val leftovers = Mutex()
@@ -63,6 +65,22 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     val decoders = ResourceBudget(limits.decoders.toLong())
     val inputBytes = ResourceBudget(limits.inputBytes)
     val tileBytes = ResourceBudget(limits.tileBytes)
+
+    /** The sessions that keep bands decoded ahead of their views, which give them up for a visible band waiting for room. */
+    private val keepingAhead = CopyOnWriteArraySet<ReaderSession>()
+
+    internal fun keepsBandsAhead(session: ReaderSession) {
+        keepingAhead += session
+    }
+
+    internal fun closed(session: ReaderSession) {
+        keepingAhead -= session
+    }
+
+    /** A visible band of [waiting] waits for room, so every other session drops the bands it keeps ahead of its view. */
+    internal fun makeRoomForVisible(waiting: ReaderSession) {
+        for (session in keepingAhead) if (session !== waiting) session.dropBandsAhead()
+    }
 
     /** Decoding runs here, one page decoder per thread at most. */
     internal val decoding: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(limits.decoders)
