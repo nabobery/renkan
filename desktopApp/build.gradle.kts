@@ -1,4 +1,7 @@
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -34,6 +37,43 @@ compose.desktop {
             windows {
                 // Never change it: Windows Installer does not treat an MSI with another upgrade code as an upgrade of earlier releases. See ADR 0045.
                 upgradeUuid = "fb1caa8e-ab62-42f6-a692-9d3bc74ad691"
+            }
+        }
+    }
+}
+
+// Without a signing identity, Compose ad-hoc signs the app image only on an Apple silicon host. On an Intel host it
+// removes the signature and leaves the app unsigned, so repeat its signing steps there. See ADR 0045.
+val composeAdHocSignsAppImage =
+    !System.getProperty("os.name").startsWith("Mac") || System.getProperty("os.arch") == "aarch64"
+if (!composeAdHocSignsAppImage) {
+    tasks.withType<AbstractJPackageTask>().configureEach {
+        if (targetFormat == TargetFormat.AppImage) {
+            doLast {
+                val task = this as AbstractJPackageTask
+                fun adHocSign(target: File, entitlements: File?) {
+                    val command = listOf("codesign", "-vvvv", "--sign", "-", "--options", "runtime", "--force") +
+                        (entitlements?.let { listOf("--entitlements", it.absolutePath) } ?: emptyList()) +
+                        target.absolutePath
+                    val process = ProcessBuilder(command).redirectErrorStream(true).start()
+                    val output = process.inputStream.bufferedReader().readText()
+                    if (process.waitFor() != 0) {
+                        throw GradleException("codesign could not ad-hoc sign $target:\n$output")
+                    }
+                    task.logger.info(output)
+                }
+
+                val app = task.destinationDir.get().asFile.resolve("${task.packageName.get()}.app")
+                val runtime = app.resolve("Contents/runtime")
+                val runtimeEntitlements = task.macRuntimeEntitlementsFile.orNull?.asFile
+                runtime.walkTopDown()
+                    .filter { file ->
+                        Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                            (Files.isExecutable(file.toPath()) || file.name.endsWith(".dylib") || file.name.endsWith(".jnilib"))
+                    }
+                    .forEach { adHocSign(it, runtimeEntitlements) }
+                adHocSign(runtime, runtimeEntitlements)
+                adHocSign(app, task.macEntitlementsFile.orNull?.asFile)
             }
         }
     }
