@@ -294,6 +294,10 @@ class ReaderSessionTest {
     private suspend fun ReaderSession.rendered(viewHeight: Int): ReaderView.Showing =
         showing { shown -> shown.pages.all { it.covers(viewHeight.toFloat()) } }
 
+    /** Waits until the problem on show offers [ReaderAction.Retry], which a retry needs. */
+    private suspend fun ReaderSession.offeringRetry(): ReaderView.Showing =
+        showing { ReaderAction.Retry in it.problem?.actions.orEmpty() }
+
     private fun VisiblePage.covers(viewHeight: Float): Boolean {
         var from = maxOf(0f, -top)
         val to = minOf(height, viewHeight - top)
@@ -1480,11 +1484,39 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun retryThatTheProblemDoesNotOfferLeavesTheSessionAsItIs() = runBlocking {
+        val damaged = listOf(page(0), page(1, failure = PageFailure.DamagedImage))
+        for (chapter in listOf(damaged, listOf(page(0)), emptyList())) {
+            val loads = AtomicInteger()
+            val chapterPages = FakePages()
+            val session = session(chapter, load = {
+                loads.incrementAndGet()
+                LoadedChapter(chapterId, 3, revision(chapter), null, chapterPages)
+            })
+            session.setViewport(400, 600)
+            val before = when {
+                chapter.isEmpty() -> withTimeout(10_000) { session.view.first { it is ReaderView.Failed } }
+                else -> session.rendered(600).also { assertEquals(if (chapter == damaged) setOf(ReaderAction.Rescan) else null, it.problem?.actions) }
+            }
+            val reads = chapterPages.reads.size
+
+            session.retry()
+            delay(200)
+            val after = session.view.value
+            session.close()
+
+            assertEquals(1, loads.get(), "pages: ${chapter.size}")
+            assertEquals(reads, chapterPages.reads.size, "pages: ${chapter.size}")
+            assertEquals(before, after, "pages: ${chapter.size}")
+        }
+    }
+
+    @Test
     fun bandDecodedWhileARetryReplacesThePagesStartsNoWorkOnTheEarlierPages() = runBlocking {
         val gate = CountDownLatch(1)
         val imaging = FakeImaging(pageGates = mapOf("0.png" to gate))
         val resources = resources()
-        val earlier = FakePages()
+        val earlier = FakePages(missing = setOf("1.png"))
         val later = FakePages()
         val loads = AtomicInteger()
         val session = session(pages, imaging = imaging, resources = resources, load = {
@@ -1492,6 +1524,7 @@ class ReaderSessionTest {
         })
         session.setViewport(400, 600)
         withTimeout(10_000) { imaging.decodingPage.getValue("0.png").await() }
+        session.offeringRetry()
 
         session.retry()
         withTimeout(3_000) { while (loads.get() < 2) delay(5) }
@@ -1600,10 +1633,10 @@ class ReaderSessionTest {
         val loads = AtomicInteger()
         val gate = CompletableDeferred<Unit>()
         val later = FakePages()
-        val chapter = listOf(page(0), page(1, failure = PageFailure.DamagedImage))
+        val chapter = listOf(page(0), page(1))
         val session = session(chapter, load = {
             if (loads.incrementAndGet() == 1) {
-                LoadedChapter(chapterId, 3, revision(chapter), null, FakePages())
+                LoadedChapter(chapterId, 3, revision(chapter), null, FakePages(missing = setOf("1.png")))
             } else {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
                 LoadedChapter(chapterId, 3, revision(chapter), null, later)
@@ -1611,6 +1644,7 @@ class ReaderSessionTest {
         })
         session.setViewport(400, 600)
         session.rendered(600)
+        session.offeringRetry()
 
         session.retry()
         session.retry()
@@ -1956,7 +1990,7 @@ class ReaderSessionTest {
             val held = CompletableDeferred<Unit>()
             // Holds the first decode, which cancellation cannot interrupt, so replacing the pages waits for it.
             val imaging = FakeImaging(during = { if (held.complete(Unit)) gate.await(10, TimeUnit.SECONDS) })
-            val replaced = FakePages()
+            val replaced = FakePages(missing = setOf("1.png"))
             val superseded = FakePages()
             val current = FakePages()
             val supersededLoaded = CompletableDeferred<Unit>()
@@ -1972,6 +2006,7 @@ class ReaderSessionTest {
             try {
                 session.setViewport(400, 600)
                 withTimeout(10_000) { held.await() }
+                session.offeringRetry()
                 session.retry()
                 withTimeout(10_000) { supersededLoaded.await() }
                 session.reopen()
@@ -2876,10 +2911,12 @@ class ReaderSessionTest {
             val loads = AtomicInteger()
             val saves = Saves(failWith = IOException("The disk is full."))
             val session = session(pages, saves = saves, load = {
-                LoadedChapter(chapterId, if (loads.incrementAndGet() == 1) 3 else 4, revision(pages), null, FakePages())
+                val first = loads.incrementAndGet() == 1
+                LoadedChapter(chapterId, if (first) 3 else 4, revision(pages), null, FakePages(missing = if (first) setOf("1.png") else emptySet()))
             })
             session.setViewport(400, 600)
             session.rendered(600)
+            session.offeringRetry()
 
             session.scrollBy(150f)
             session.settle()
@@ -3276,7 +3313,6 @@ class ReaderSessionTest {
         session.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
         assertTrue(!session.showing { it.mode == ReadingMode.SinglePage && it.pages.all { page -> page.tiles.isNotEmpty() } }.offersReadMark)
         session.setLayout(ReadingMode.Continuous, ReadingDirection.TopToBottom)
-        session.retry()
         assertTrue(!session.drawFramesUntil(300) { (session.view.value as? ReaderView.Showing)?.offersReadMark == true }, "The declined offer came back.")
 
         session.scrollBy(-2_000f)

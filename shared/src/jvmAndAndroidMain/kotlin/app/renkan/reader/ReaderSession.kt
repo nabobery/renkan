@@ -485,6 +485,9 @@ class ReaderSession internal constructor(
     override fun retry() {
         synchronized(lock) {
             if (closed || lookingUp) return
+            val chapter = chapter
+            val offered = if (chapter == null) (state.value as? ReaderView.Failed)?.actions else problem(chapter)?.actions
+            if (ReaderAction.Retry !in offered.orEmpty()) return
             if (chapter == null) {
                 state.value = ReaderView.Opening
                 loading = lookUp { open(it) }

@@ -66,7 +66,8 @@ interface ChapterReader {
      * Looks the chapter's file up in the library again and reads its pages from it, failed pages
      * included, or opens a chapter that could not be opened. Every page is read and decoded again,
      * so pages on show reappear once decoded. When the library now holds other pages for the
-     * chapter, or its reading progress started over, places are no longer saved.
+     * chapter, or its reading progress started over, places are no longer saved. Does nothing unless the problem
+     * [view] shows offers [ReaderAction.Retry].
      */
     fun retry()
 
