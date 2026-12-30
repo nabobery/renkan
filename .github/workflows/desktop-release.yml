@@ -273,6 +273,8 @@ jobs:
           Confirm that the line for the installer you downloaded printed `OK`, because `--ignore-missing` skips the files you did not download.
 
           The macOS app is ad-hoc signed and not notarized. After macOS blocks the first launch, open it with System Settings → Privacy & Security → Open Anyway. The Windows installer is not signed, so SmartScreen warns before it runs.
+
+          The Windows installer installs Renkan for your Windows account only, without asking for administrator rights, into `%LOCALAPPDATA%\Programs\Renkan`, and adds it to the Start menu. Uninstalling it from Installed apps leaves your library in `%LOCALAPPDATA%\Renkan`.
           EOF
           title="Renkan $VERSION"
           files=(Renkan-*.dmg Renkan-*.msi SHA256SUMS)
