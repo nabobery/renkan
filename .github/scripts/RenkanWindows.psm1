@@ -68,8 +68,15 @@ public static class InstallerDatabase {
     static extern uint MsiRecordGetString(uint record, uint field, StringBuilder value, ref uint length);
     [DllImport("msi.dll")]
     static extern uint MsiCloseHandle(uint handle);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    static extern uint MsiGetSummaryInformation(uint database, string path, uint updateCount, out uint summary);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    static extern uint MsiSummaryInfoGetProperty(uint summary, uint property, out uint dataType, out int integer,
+        ref System.Runtime.InteropServices.ComTypes.FILETIME time, StringBuilder value, ref uint length);
 
     const uint NoMoreItems = 259;
+    const uint WordCountProperty = 15;
+    const uint IntegerType = 3;
 
     static void Check(uint result, string what) {
         if (result != 0) throw new InvalidOperationException(what + " failed with Windows Installer error " + result);
@@ -114,6 +121,23 @@ public static class InstallerDatabase {
             MsiCloseHandle(database);
         }
     }
+
+    // The Word Count of the MSI file's summary information, whose bit 8 says it installs without elevation.
+    public static int PackageWordCount(string path) {
+        uint summary;
+        Check(MsiGetSummaryInformation(0, path, 0, out summary), "MsiGetSummaryInformation");
+        try {
+            uint dataType, length = 1;
+            int value;
+            var time = new System.Runtime.InteropServices.ComTypes.FILETIME();
+            Check(MsiSummaryInfoGetProperty(summary, WordCountProperty, out dataType, out value, ref time, new StringBuilder(1), ref length),
+                "MsiSummaryInfoGetProperty Word Count");
+            if (dataType != IntegerType) throw new InvalidOperationException("The Word Count has type " + dataType + ", not an integer");
+            return value;
+        } finally {
+            MsiCloseHandle(summary);
+        }
+    }
 }
 '@
 
@@ -121,6 +145,26 @@ public static class InstallerDatabase {
 $script:UpgradeCode = '{FB1CAA8E-AB62-42F6-A692-9D3BC74AD691}'
 
 function Get-RenkanDataDirectory { Join-Path $env:LOCALAPPDATA 'Renkan' }
+
+# Where the MSI installs the app for the current user: Compose's windows { installationPath } under the folder that
+# Windows Installer calls LocalAppDataFolder, %LOCALAPPDATA%.
+function Get-RenkanInstallDirectory { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Renkan' }
+
+# The Start menu group the MSI adds for the current user, from Compose's windows { menuGroup }.
+function Get-RenkanMenuGroup { Join-Path ([Environment]::GetFolderPath('Programs')) 'Renkan' }
+
+function Get-RenkanStartMenuShortcut { Join-Path (Get-RenkanMenuGroup) 'Renkan.lnk' }
+
+# Every place a per-machine install, a Start menu entry for all users or a desktop shortcut would put Renkan.
+function Get-RenkanForbiddenPaths {
+    @(
+        (Join-Path $env:ProgramFiles 'Renkan')
+        (Join-Path ${env:ProgramFiles(x86)} 'Renkan')
+        (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Renkan')
+        (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Renkan.lnk')
+        (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Renkan.lnk')
+    )
+}
 
 function Get-RenkanLibrary { Join-Path (Get-RenkanDataDirectory) 'library.db' }
 
@@ -130,15 +174,18 @@ function Get-RenkanWork {
     $work
 }
 
-# The MSI's version, upgrade code and product code. Fails if its upgrade code is not Renkan's.
+# The MSI's version, upgrade code, product code, ALLUSERS, manufacturer and Word Count. Fails if its upgrade code is not Renkan's.
 function Get-RenkanPackage([string] $Path) {
     $package = [pscustomobject]@{
-        Path        = $Path
-        Name        = Split-Path $Path -Leaf
-        Version     = [InstallerDatabase]::PackageProperty($Path, 'ProductVersion')
-        UpgradeCode = [InstallerDatabase]::PackageProperty($Path, 'UpgradeCode')
-        ProductCode = [InstallerDatabase]::PackageProperty($Path, 'ProductCode')
-        Sha256      = (Get-FileHash $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        Path         = $Path
+        Name         = Split-Path $Path -Leaf
+        Version      = [InstallerDatabase]::PackageProperty($Path, 'ProductVersion')
+        UpgradeCode  = [InstallerDatabase]::PackageProperty($Path, 'UpgradeCode')
+        ProductCode  = [InstallerDatabase]::PackageProperty($Path, 'ProductCode')
+        AllUsers     = [InstallerDatabase]::PackageProperty($Path, 'ALLUSERS')
+        Manufacturer = [InstallerDatabase]::PackageProperty($Path, 'Manufacturer')
+        WordCount    = [InstallerDatabase]::PackageWordCount($Path)
+        Sha256       = (Get-FileHash $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     if ($package.UpgradeCode -ne $script:UpgradeCode) {
         throw "$($package.Name) has upgrade code $($package.UpgradeCode), not $script:UpgradeCode"
@@ -146,25 +193,90 @@ function Get-RenkanPackage([string] $Path) {
     $package
 }
 
+# Fails unless the MSI installs for the current user without elevation and names Renkan as its manufacturer. A
+# per-machine MSI sets ALLUSERS to 1 in its Property table. A per-user one leaves it out and sets bit 8 of the
+# summary information's Word Count, so Windows Installer runs it with the user's own rights.
+function Assert-PerUserPackage($Package) {
+    if ($null -ne $Package.AllUsers) { throw "$($Package.Name) sets ALLUSERS to '$($Package.AllUsers)', so it does not install for the current user only" }
+    $elevationFree = 8
+    if (-not ($Package.WordCount -band $elevationFree)) { throw "$($Package.Name) has Word Count $($Package.WordCount), so installing it asks for elevation" }
+    if ($Package.Manufacturer -ne 'Renkan') { throw "$($Package.Name) names manufacturer '$($Package.Manufacturer)', not Renkan" }
+}
+
+# The target and working folder of the Windows shortcut at $Path.
+function Get-ShortcutTarget([string] $Path) {
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $link = $shell.CreateShortcut($Path)
+        [pscustomobject]@{ Target = $link.TargetPath; WorkingDirectory = $link.WorkingDirectory }
+    } finally {
+        $null = [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+}
+
+# Fails unless the app is in the current user's install folder, its only Start menu entry is Renkan in the Renkan
+# group and leads to that app, and nothing is in Program Files, the Start menu for all users or on a desktop.
+function Assert-InstalledForUser {
+    $exe = Get-RenkanExecutable
+    if (-not (Test-Path $exe)) { throw "Renkan.exe is not at $exe" }
+    Write-Host "Renkan.exe is at $exe"
+    foreach ($path in Get-RenkanForbiddenPaths) {
+        if (Test-Path $path) { throw "Installing put Renkan at $path" }
+    }
+
+    $shortcut = Get-RenkanStartMenuShortcut
+    if (-not (Test-Path $shortcut)) { throw "There is no Start menu shortcut at $shortcut" }
+    $entries = @(Get-ChildItem (Get-RenkanMenuGroup) -Recurse -File | ForEach-Object FullName)
+    if ($entries.Count -ne 1) { throw "The Renkan Start menu group holds $($entries -join ', '), not only $shortcut" }
+    $link = Get-ShortcutTarget $shortcut
+    if ($link.Target -ne $exe) { throw "The Start menu shortcut leads to $($link.Target), not $exe" }
+    Write-Host "The Start menu shortcut $shortcut leads to $($link.Target), started in $($link.WorkingDirectory)"
+    Write-Host "Nothing is in $((Get-RenkanForbiddenPaths) -join ', ')"
+}
+
+# Fails if uninstalling left the app, its Start menu entry or its install folder behind.
+function Assert-UninstalledForUser {
+    $directory = Get-RenkanInstallDirectory
+    if (Test-Path (Get-RenkanExecutable)) { throw "Renkan.exe is still in $directory after uninstalling" }
+    if (Test-Path $directory) { throw "Uninstalling left $directory behind: $((Get-ChildItem $directory -Recurse -Name) -join ', ')" }
+    if (Test-Path (Get-RenkanStartMenuShortcut)) { throw "Uninstalling left the Start menu shortcut $(Get-RenkanStartMenuShortcut)" }
+    if (Test-Path (Get-RenkanMenuGroup)) { throw "Uninstalling left the Start menu group $(Get-RenkanMenuGroup)" }
+    foreach ($path in Get-RenkanForbiddenPaths) {
+        if (Test-Path $path) { throw "Renkan is at $path after uninstalling" }
+    }
+    Write-Host "Uninstalling removed $directory and the Start menu group $(Get-RenkanMenuGroup)"
+}
+
 # Every product Windows Installer has under Renkan's upgrade code, and every entry named Renkan in Installed apps.
+# AssignmentType is 0 for a product installed for the current user and 1 for one installed for the computer.
 function Get-RenkanInstallations {
     $products = @([InstallerDatabase]::RelatedProducts($script:UpgradeCode) | ForEach-Object {
-        [pscustomobject]@{ ProductCode = $_; Version = [InstallerDatabase]::ProductInfo($_, 'VersionString') }
+        [pscustomobject]@{
+            ProductCode     = $_
+            Version         = [InstallerDatabase]::ProductInfo($_, 'VersionString')
+            AssignmentType  = [InstallerDatabase]::ProductInfo($_, 'AssignmentType')
+            InstallLocation = [InstallerDatabase]::ProductInfo($_, 'InstallLocation')
+        }
     })
     $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
     $entries = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue |
         Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Renkan*' } |
-        ForEach-Object { [pscustomobject]@{ Key = $_.PSChildName; Name = $_.DisplayName; Version = $_.DisplayVersion } })
+        ForEach-Object {
+            [pscustomobject]@{ Hive = $_.PSDrive.Name; Key = $_.PSChildName; Name = $_.DisplayName; Version = $_.DisplayVersion }
+        })
     [pscustomobject]@{ Products = $products; Entries = $entries }
 }
 
-# Fails unless the only Renkan installed is $Package, both to Windows Installer and in Installed apps.
+# Fails unless the only Renkan installed is $Package, both to Windows Installer and in Installed apps, and it is
+# installed for the current user in its install folder, with its Installed apps entry under HKCU.
 function Assert-OnlyInstalled($Package) {
     $installed = Get-RenkanInstallations
-    $installed.Products | ForEach-Object { Write-Host "Installed product $($_.ProductCode) version $($_.Version)" }
-    $installed.Entries | ForEach-Object { Write-Host "Installed apps entry $($_.Key): $($_.Name) $($_.Version)" }
+    $installed.Products | ForEach-Object {
+        Write-Host "Installed product $($_.ProductCode) version $($_.Version), assignment type $($_.AssignmentType), in $($_.InstallLocation)"
+    }
+    $installed.Entries | ForEach-Object { Write-Host "Installed apps entry $($_.Hive):$($_.Key): $($_.Name) $($_.Version)" }
     if ($installed.Products.Count -ne 1) { throw "Windows Installer has $($installed.Products.Count) Renkan products, not 1" }
     if ($installed.Products[0].ProductCode -ne $Package.ProductCode) {
         throw "The installed product is $($installed.Products[0].ProductCode), not $($Package.Name)'s $($Package.ProductCode)"
@@ -172,6 +284,12 @@ function Assert-OnlyInstalled($Package) {
     if ($installed.Products[0].Version -ne $Package.Version) {
         throw "The installed product has version $($installed.Products[0].Version), not $($Package.Version)"
     }
+    $perUser = '0'
+    if ($installed.Products[0].AssignmentType -ne $perUser) {
+        throw "The installed product has assignment type $($installed.Products[0].AssignmentType), so it is not installed for the current user only"
+    }
+    $location = $installed.Products[0].InstallLocation.TrimEnd('\')
+    if ($location -ne (Get-RenkanInstallDirectory)) { throw "The installed product is in $location, not $(Get-RenkanInstallDirectory)" }
     if ($installed.Entries.Count -ne 1) { throw "Installed apps lists $($installed.Entries.Count) entries named Renkan, not 1" }
     if ($installed.Entries[0].Key -ne $Package.ProductCode) {
         throw "The Installed apps entry is $($installed.Entries[0].Key), not $($Package.Name)'s product code $($Package.ProductCode)"
@@ -179,13 +297,14 @@ function Assert-OnlyInstalled($Package) {
     if ($installed.Entries[0].Version -ne $Package.Version) {
         throw "The Installed apps entry has version $($installed.Entries[0].Version), not $($Package.Version)"
     }
+    if ($installed.Entries[0].Hive -ne 'HKCU') { throw "The Installed apps entry is under $($installed.Entries[0].Hive), not HKCU" }
 }
 
 function Assert-NothingInstalled {
     $installed = Get-RenkanInstallations
     if ($installed.Products.Count -or $installed.Entries.Count) {
         $found = @($installed.Products | ForEach-Object { "product $($_.ProductCode) $($_.Version)" }) +
-            @($installed.Entries | ForEach-Object { "Installed apps entry $($_.Key) $($_.Name) $($_.Version)" })
+            @($installed.Entries | ForEach-Object { "Installed apps entry $($_.Hive):$($_.Key) $($_.Name) $($_.Version)" })
         throw "Renkan is installed: $($found -join '; ')"
     }
 }
@@ -200,14 +319,7 @@ function Invoke-Msiexec([string] $Action, [string] $Target, [string] $Log) {
     }
 }
 
-function Get-RenkanExecutable {
-    $exe = Join-Path $env:ProgramFiles 'Renkan\Renkan.exe'
-    if (-not (Test-Path $exe)) {
-        $exe = Get-ChildItem $env:ProgramFiles, $env:LOCALAPPDATA -Recurse -Filter Renkan.exe -ErrorAction SilentlyContinue |
-            Select-Object -First 1 -ExpandProperty FullName
-    }
-    $exe
-}
+function Get-RenkanExecutable { Join-Path (Get-RenkanInstallDirectory) 'Renkan.exe' }
 
 function Get-RenkanWindow {
     Get-Process Renkan -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'Renkan' } | Select-Object -First 1
@@ -310,23 +422,32 @@ function Wait-DownloadsSettled([string] $Label) {
     Remove-Item $copy
 }
 
-# Launches the installed Renkan and checks that its window shows. With -ExpectLibraryOpen it also checks that the app
-# accepted the library: it holds the downloads' lock, taken only after the library opened, and library.db is open, and
-# waits until it settled its downloads.
+# Launches the installed Renkan and checks that its window shows and belongs to the installed Renkan.exe. With
+# -ThroughShortcut it opens the Start menu shortcut as a click on it does, so Renkan's own output is not captured.
+# With -ExpectLibraryOpen it also checks that the app accepted the library: it holds the downloads' lock, taken only
+# after the library opened, and library.db is open, and waits until it settled its downloads.
 # Then it closes the window as a person would and checks that it quits with 0 and frees library.lock.
 function Invoke-RenkanLaunch {
     param(
         [Parameter(Mandatory)] [string] $Label,
         [switch] $CheckWindowContent,
-        [switch] $ExpectLibraryOpen
+        [switch] $ExpectLibraryOpen,
+        [switch] $ThroughShortcut
     )
     $exe = Get-RenkanExecutable
-    if (-not $exe) { throw 'Renkan.exe was not installed' }
+    if (-not (Test-Path $exe)) { throw "Renkan.exe is not at $exe" }
+    if (Get-Process Renkan -ErrorAction SilentlyContinue) { throw 'Renkan is already running' }
     $work = Get-RenkanWork
-    Write-Host "Launching $exe ($Label)"
 
-    $null = Start-Process -FilePath $exe -PassThru `
-        -RedirectStandardOutput (Join-Path $work "$Label.out.log") -RedirectStandardError (Join-Path $work "$Label.err.log")
+    if ($ThroughShortcut) {
+        $shortcut = Get-RenkanStartMenuShortcut
+        Write-Host "Opening $shortcut ($Label)"
+        Start-Process -FilePath $shortcut
+    } else {
+        Write-Host "Launching $exe ($Label)"
+        $null = Start-Process -FilePath $exe -PassThru `
+            -RedirectStandardOutput (Join-Path $work "$Label.out.log") -RedirectStandardError (Join-Path $work "$Label.err.log")
+    }
     try {
         $deadline = (Get-Date).AddSeconds(90)
         do {
@@ -335,6 +456,7 @@ function Invoke-RenkanLaunch {
             if (-not $window -and -not (Get-Process Renkan -ErrorAction SilentlyContinue)) { throw 'Renkan exited before showing a window' }
         } until ($window -or (Get-Date) -gt $deadline)
         if (-not $window) { throw 'No window titled Renkan appeared within 90 seconds' }
+        if ($window.Path -ne $exe) { throw "The Renkan window belongs to $($window.Path), not $exe" }
 
         Start-Sleep -Seconds 10
         $window = Get-RenkanWindow
