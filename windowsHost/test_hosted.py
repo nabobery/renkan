@@ -98,6 +98,28 @@ class HostedTest(unittest.TestCase):
     def test_storage_cannot_mask_launcher_failure(self):
         self.assertIn("| read-only storage | FAIL |", self.storage_report(WRITES + ANSWER + EXIT, 1, code=1))
 
+    def test_profileless_create_process_file_not_found_is_measured_after_cleanup(self):
+        log = "profile=derived\nAC lookup HRESULT=-2147024894\nrefused: create suspended 2\n"
+        report = self.storage_report(log, 0, code=1, mode="readonly-profileless")
+        self.assertIn("| profileless storage | MEASURED | launch refused: create suspended 2 (no registered profile) |",
+                      report)
+
+    def test_profileless_refusal_requires_the_exact_launch_failure(self):
+        refusal = "refused: create suspended 2\n"
+        for log in (refusal, "profile=derived\nrefused: create suspended 20\n",
+                    "profile=derived\nrefused: missing profileless launch paths 0\n",
+                    "profile=derived\nresumed\n" + refusal, "profile=derived\n" + refusal + "refused: cleanup 2\n"):
+            with self.subTest(log=log):
+                suite.results.clear()
+                report = self.storage_report(log, 1, code=1, mode="readonly-profileless")
+                self.assertIn("| profileless storage | FAIL |", report)
+
+    def test_profileless_refusal_cannot_mask_leftovers(self):
+        with patch.object(suite, "clean", side_effect=[False, True]):
+            report = self.storage_report("profile=derived\nrefused: create suspended 2\n", 1, code=1,
+                                         mode="readonly-profileless")
+        self.assertIn("| profileless storage | FAIL |", report)
+
     def test_profileless_reports_absence_separately_from_access_denied(self):
         for folder, write in (("absent", "win3"), ("absent", "denied"), ("present", "denied"), ("present", "wrote")):
             with self.subTest(folder=folder, write=write):
