@@ -279,6 +279,9 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     if (mode == "blocked") {
         held = own(CreateFileW(exe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr), "hold executable");
     }
+    if (mode == "readonly-profileless") {
+        require(fs::is_regular_file(exe) && fs::is_directory(cwd), "missing profileless launch paths");
+    }
     PROCESS_INFORMATION pi{};
     check(CreateProcessW(exe.c_str(), command, nullptr, nullptr, TRUE, DETACHED_PROCESS | CREATE_SUSPENDED |
               CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),

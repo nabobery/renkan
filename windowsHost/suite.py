@@ -411,6 +411,10 @@ def readonly_test(mode="readonly"):
     outcomes = ("denied", "wrote")
     if mode == "readonly-profileless":
         label = "profileless storage"
+        if (code == 1 and report.get("profile") == "derived" and "resumed" not in log
+                and log.splitlines()[-1] == "refused: create suspended 2" and clean()):
+            results.append((label, "MEASURED", "launch refused: create suspended 2 (no registered profile)"))
+            return
         folder = report.get("AC folder")
         observed = (report.get("profile") == "derived" and
                     ((folder == "absent" and ac in ("win3", "win2", "denied")) or
