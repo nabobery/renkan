@@ -18,16 +18,22 @@ int main(int argc, char **argv) {
     int device = open("/dev/vsock", O_RDONLY);
     if (device >= 0 && ioctl(device, IOCTL_VM_SOCKETS_GET_LOCAL_CID, &local) == 0) printf("local %u\n", local);
     else printf("local unknown errno %d\n", errno);
+    if (device >= 0) close(device);
     static unsigned counts[256];
     unsigned open_ports = 0;
     for (unsigned port = first; port <= last && port >= first; port++) {
         int s = socket(AF_VSOCK, SOCK_STREAM, 0);
         if (s < 0) {
-            counts[errno & 0xFF]++;
-            continue;
+            perror("socket");
+            return 3;
         }
         struct timeval timeout = {1, 0};
-        setsockopt(s, AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD, &timeout, sizeof timeout);
+        if (setsockopt(s, AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD, &timeout, sizeof timeout) ||
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout)) {
+            perror("setsockopt");
+            close(s);
+            return 4;
+        }
         struct sockaddr_vm target = {.svm_family = AF_VSOCK, .svm_cid = cid, .svm_port = port};
         if (connect(s, (struct sockaddr *)&target, sizeof target) == 0) {
             char byte;

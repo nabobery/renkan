@@ -55,6 +55,11 @@ public final class Probe {
                             }
                         }, "blocked-call-" + id);
                         blocked.start();
+                        while (blocked.getState() != Thread.State.TIMED_WAITING) {
+                            if (!blocked.isAlive()) throw new IOException("blocked call ended");
+                            Thread.yield();
+                        }
+                        frame(ANSWER, id, "blocked".getBytes(StandardCharsets.US_ASCII));
                     } else {
                         answer(id, "unknown " + argument);
                     }

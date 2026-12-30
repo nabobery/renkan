@@ -8,7 +8,7 @@ import Virtualization
 let port: UInt32 = 5000
 
 struct Options {
-    var kernel = "", root = "", scratch = "", console: String? = nil
+    var kernel = "", root = "", scratch = ""
     var scratchMiB: UInt64 = 64, cpus = 2, memoryMiB: UInt64 = 256
 }
 
@@ -22,8 +22,13 @@ func emit(_ event: String, _ extra: [String: Any] = [:]) {
     var record = extra
     record["event"] = event
     record["ms"] = now()
-    let data = try! JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+    guard let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) else { exit(70) }
     FileHandle.standardError.write(data + Data("\n".utf8))
+}
+
+func badArguments() -> Never {
+    emit("bad-arguments")
+    exit(64)
 }
 
 func parse() -> Options {
@@ -35,25 +40,59 @@ func parse() -> Options {
         case "--kernel": options.kernel = value
         case "--root": options.root = value
         case "--scratch": options.scratch = value
-        case "--scratch-mib": options.scratchMiB = UInt64(value)!
-        case "--cpus": options.cpus = Int(value)!
-        case "--memory-mib": options.memoryMiB = UInt64(value)!
-        case "--console": options.console = value
-        default: emit("bad-arguments", ["flag": flag]); exit(64)
+        case "--scratch-mib":
+            guard let size = UInt64(value), (1...64).contains(size) else { badArguments() }
+            options.scratchMiB = size
+        case "--cpus":
+            let limits = VZVirtualMachineConfiguration.minimumAllowedCPUCount...VZVirtualMachineConfiguration.maximumAllowedCPUCount
+            guard let count = Int(value), limits.contains(count) else { badArguments() }
+            options.cpus = count
+        case "--memory-mib":
+            guard let size = UInt64(value), size > 0,
+                  size <= VZVirtualMachineConfiguration.maximumAllowedMemorySize >> 20,
+                  size << 20 >= VZVirtualMachineConfiguration.minimumAllowedMemorySize else { badArguments() }
+            options.memoryMiB = size
+        default: badArguments()
         }
     }
+    guard !options.kernel.isEmpty, !options.root.isEmpty, !options.scratch.isEmpty else { badArguments() }
     return options
 }
 
 /// Creates the scratch disk, which must not exist yet, as a sparse file of zeros.
 func createScratch(_ path: String, mib: UInt64) {
     let fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    guard fd >= 0, ftruncate(fd, off_t(mib << 20)) == 0 else { emit("scratch-failed", ["errno": errno]); exit(65) }
+    guard fd >= 0 else { emit("scratch-failed", ["errno": errno]); exit(65) }
+    guard ftruncate(fd, off_t(mib << 20)) == 0 else {
+        let error = errno
+        close(fd)
+        unlink(path)
+        emit("scratch-failed", ["errno": error])
+        exit(65)
+    }
     close(fd)
 }
 
+func transfer(_ fd: Int32, waitingFor events: Int16, operation: () -> Int) -> Int {
+    while true {
+        let count = operation()
+        if count >= 0 { return count }
+        if errno == EINTR { continue }
+        guard errno == EAGAIN else { return -1 }
+        var item = pollfd(fd: fd, events: events, revents: 0)
+        while poll(&item, 1, -1) < 0 {
+            if errno != EINTR { return -1 }
+        }
+    }
+}
+
 final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate {
-    var machine: VZVirtualMachine!
+    let machine: VZVirtualMachine
+
+    init(machine: VZVirtualMachine) {
+        self.machine = machine
+    }
+
     var connection: VZVirtioSocketConnection?
     var refused = 0
     var finishing = false
@@ -63,8 +102,6 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
         if finishing { return }
         finishing = true
         emit("finish", ["reason": reason, "state": machine.state.rawValue])
-        // Exiting ends the VM process too. Without this, a stop that races the guest powering itself off can
-        // leave neither the stop completion nor guestDidStop delivered.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { emit("stop-timeout"); exit(3) }
         if machine.canStop {
             machine.stop { error in
@@ -106,12 +143,14 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
             var first = true
             while true {
-                let count = read(source, &buffer, buffer.count)
+                let count = transfer(source, waitingFor: Int16(POLLIN)) { read(source, &buffer, buffer.count) }
                 if count <= 0 { break }
                 if first { emit("first-bytes", ["direction": end]); first = false }
                 var offset = 0
                 while offset < count {
-                    let written = buffer[offset..<count].withUnsafeBytes { write(target, $0.baseAddress, count - offset) }
+                    let written = transfer(target, waitingFor: Int16(POLLOUT)) {
+                        buffer[offset..<count].withUnsafeBytes { write(target, $0.baseAddress, count - offset) }
+                    }
                     if written <= 0 { DispatchQueue.main.async { self.finish(end + "-write") }; return }
                     offset += written
                 }
@@ -125,22 +164,25 @@ emit("launch", ["pid": getpid(), "parent": getppid()])
 signal(SIGPIPE, SIG_IGN)
 let options = parse()
 createScratch(options.scratch, mib: options.scratchMiB)
+atexit { unlink(options.scratch) }
 
 let configuration = VZVirtualMachineConfiguration()
 let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: options.kernel))
-boot.commandLine = "root=/dev/vda ro rootfstype=squashfs init=/sbin/init" + (options.console == nil ? " quiet" : " console=hvc0")
+boot.commandLine = "root=/dev/vda ro rootfstype=squashfs init=/sbin/init quiet"
 configuration.bootLoader = boot
 let platform = VZGenericPlatformConfiguration()
 platform.machineIdentifier = VZGenericMachineIdentifier()
 configuration.platform = platform
 configuration.cpuCount = options.cpus
 configuration.memorySize = options.memoryMiB << 20
-configuration.storageDevices = [
-    VZVirtioBlockDeviceConfiguration(attachment: try! VZDiskImageStorageDeviceAttachment(
-        url: URL(fileURLWithPath: options.root), readOnly: true)),
-    VZVirtioBlockDeviceConfiguration(attachment: try! VZDiskImageStorageDeviceAttachment(
-        url: URL(fileURLWithPath: options.scratch), readOnly: false)),
-]
+do {
+    configuration.storageDevices = [
+        VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(
+            url: URL(fileURLWithPath: options.root), readOnly: true)),
+        VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(
+            url: URL(fileURLWithPath: options.scratch), readOnly: false)),
+    ]
+} catch { emit("invalid", ["error": "\(error)"]); exit(66) }
 configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
 configuration.networkDevices = []
 configuration.directorySharingDevices = []
@@ -152,19 +194,11 @@ configuration.keyboards = []
 configuration.pointingDevices = []
 configuration.audioDevices = []
 configuration.usbControllers = []
-if let console = options.console {
-    let log = FileManager.default.createFile(atPath: console, contents: nil) ? FileHandle(forWritingAtPath: console) : nil
-    let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
-    serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: log)
-    configuration.serialPorts = [serial]
-} else {
-    configuration.serialPorts = []
-}
 do { try configuration.validate() } catch { emit("invalid", ["error": "\(error)"]); exit(66) }
 emit("configured", [
     "storage": configuration.storageDevices.count, "sockets": configuration.socketDevices.count,
     "network": configuration.networkDevices.count, "sharing": configuration.directorySharingDevices.count,
-    "consoles": configuration.consoleDevices.count, "serial": configuration.serialPorts.count,
+    "consoles": configuration.consoleDevices.count,
     "entropy": configuration.entropyDevices.count, "balloon": configuration.memoryBalloonDevices.count,
     "graphics": configuration.graphicsDevices.count, "keyboards": configuration.keyboards.count,
     "pointing": configuration.pointingDevices.count, "audio": configuration.audioDevices.count,
@@ -172,13 +206,13 @@ emit("configured", [
     "machine": platform.machineIdentifier.dataRepresentation.base64EncodedString(),
 ])
 
-let owner = Owner()
 let machine = VZVirtualMachine(configuration: configuration)
-owner.machine = machine
+let owner = Owner(machine: machine)
 machine.delegate = owner
 let listener = VZVirtioSocketListener()
 listener.delegate = owner
-(machine.socketDevices[0] as! VZVirtioSocketDevice).setSocketListener(listener, forPort: port)
+guard let socket = machine.socketDevices.first as? VZVirtioSocketDevice else { emit("invalid-socket"); exit(66) }
+socket.setSocketListener(listener, forPort: port)
 
 var sources: [DispatchSourceProtocol] = []
 for number in [SIGTERM, SIGINT, SIGHUP] {

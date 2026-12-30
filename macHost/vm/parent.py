@@ -7,11 +7,14 @@ unasked: cancel the call, close the connection, terminate the owner and wait for
 """
 import argparse
 import json
+import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,8 +23,8 @@ VERSION = 1
 HELLO, OPEN, CALL, CANCEL, ANSWER, ANSWER_END, CREDIT, CLOSE = 1, 2, 3, 4, 5, 6, 7, 13
 HEADER = struct.Struct(">BBii")
 MAX_DATA = 64 * 1024
-MAX_REQUEST = 256 * 1024
-TO_PARENT = {HELLO: (0, 0, 0, 0), ANSWER: (0, None, 1, MAX_DATA), ANSWER_END: (0, None, 0, 0)}
+ANSWER_WINDOW = 256 * 1024
+TO_PARENT = {HELLO: (0, 0), ANSWER: (1, MAX_DATA), ANSWER_END: (0, 0)}
 
 
 class ProtocolError(Exception):
@@ -55,7 +58,7 @@ def read_exact(stream, size):
     return data
 
 
-def read_frame(stream):
+def read_frame(stream, expected=TO_PARENT, call=0, credit=ANSWER_WINDOW):
     """The next frame for the parent, checked before its payload is read. None when the stream ends between frames."""
     first = stream.read(1)
     if not first:
@@ -63,14 +66,38 @@ def read_frame(stream):
     version, kind, ident, length = HEADER.unpack(first + read_exact(stream, HEADER.size - 1))
     if version != VERSION:
         raise ProtocolError(f"version {version}")
-    if kind not in TO_PARENT:
-        raise ProtocolError(f"type {kind} is not for the parent")
-    low, high, shortest, longest = TO_PARENT[kind]
-    if ident < low or (high is not None and ident > high):
-        raise ProtocolError(f"type {kind} cannot have ID {ident}")
-    if not shortest <= length <= longest:
+    if kind not in TO_PARENT or kind not in expected or ident != call:
+        raise ProtocolError(f"unexpected type {kind} or ID {ident}")
+    shortest, longest = TO_PARENT[kind]
+    if not shortest <= length <= min(longest, credit):
         raise ProtocolError(f"type {kind} cannot carry {length} bytes")
     return kind, ident, read_exact(stream, length)
+
+
+def required_frame(stream, expected, call=0, credit=ANSWER_WINDOW):
+    record = read_frame(stream, expected, call, credit)
+    if record is None:
+        raise EOFError("expected another frame")
+    return record
+
+
+def read_answer(stream):
+    answer = bytearray()
+    while True:
+        kind, _, payload = required_frame(stream, (ANSWER, ANSWER_END), credit=ANSWER_WINDOW - len(answer))
+        if kind == ANSWER_END:
+            return answer
+        answer.extend(payload)
+
+
+def expect_blocked(stream):
+    if required_frame(stream, (ANSWER,), call=1, credit=7)[2] != b"blocked":
+        raise ProtocolError("expected blocked acknowledgement for call 1")
+
+
+def expect_eof(stream):
+    if stream.read(1):
+        raise ProtocolError("unexpected trailing bytes")
 
 
 def say(**record):
@@ -89,7 +116,7 @@ def main():
     parser.add_argument("--mode", default="hello")
     parser.add_argument("--marker", default="")
     parser.add_argument("--block", action="store_true")
-    parser.add_argument("--console")
+    parser.add_argument("--input-pipe", nargs=2, type=int)
     parser.add_argument("--memory-mib", default="256")
     parser.add_argument("--cpus", default="2")
     args = parser.parse_args()
@@ -97,38 +124,46 @@ def main():
     scratch_dir = Path(tempfile.mkdtemp(prefix="run-", dir=args.runs))
     cancel = threading.Event()
     signal.signal(signal.SIGUSR1, lambda *_: cancel.set())
-    command = [args.owner, "--kernel", args.kernel, "--root", args.root, "--scratch", str(scratch_dir / "scratch.img"),
+    command = [str(Path(__file__).resolve().parent / "build/bin/launch"), args.owner, "--kernel", args.kernel,
+               "--root", args.root, "--scratch", str(scratch_dir / "scratch.img"),
                "--memory-mib", args.memory_mib, "--cpus", args.cpus]
-    if args.console:
-        command += ["--console", args.console]
     try:
         with open(args.events, "wb") as events:
+            monotonic = time.clock_gettime(time.CLOCK_MONOTONIC)
             launched = time.time() * 1000
-            owner = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=events, env={},
-                                     bufsize=0, close_fds=True)
+            source = args.input_pipe[0] if args.input_pipe else subprocess.PIPE
+            owner = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=events, env={}, bufsize=0)
     except OSError:
         shutil.rmtree(scratch_dir, ignore_errors=True)
         raise
-    say(event="launched", owner=owner.pid, launched=launched, scratch=str(scratch_dir))
+    if args.input_pipe:
+        os.close(args.input_pipe[0])
+        owner.stdin = os.fdopen(args.input_pipe[1], "wb", buffering=0)
+    say(event="launched", owner=owner.pid, launched=launched, monotonic=monotonic, scratch=str(scratch_dir))
     result = {"owner": owner.pid}
     try:
-        hello = read_frame(owner.stdout)
-        if hello is None or hello[0] != HELLO:
-            raise ProtocolError(f"expected hello, got {hello}")
+        required_frame(owner.stdout, (HELLO,))
         say(event="hello")
         owner.stdin.write(frame(OPEN, 0, open_payload(args.source, {"mode": args.mode, "marker": args.marker})))
-        answer = b""
-        while True:
-            kind, ident, payload = read_frame(owner.stdout)
-            if kind == ANSWER:
-                answer += payload
-            elif kind == ANSWER_END:
-                break
+        answer = read_answer(owner.stdout)
         say(event="answer", answer=json.loads(answer))
         if args.block:
             owner.stdin.write(frame(CALL, 1, call_payload(0, "block")))
+            expect_blocked(owner.stdout)
             say(event="blocked")
-            while not cancel.wait(0.05):
+            while not cancel.is_set():
+                if select.select([sys.stdin], [], [], 0.05)[0]:
+                    command = sys.stdin.readline().strip()
+                    if command == "cancel":
+                        cancel.set()
+                    elif command == "kill":
+                        owner.kill()
+                    elif command == "terminate":
+                        owner.terminate()
+                    elif not command:
+                        raise ProtocolError("runner closed control pipe")
+                    else:
+                        raise ProtocolError("unknown control command")
                 if owner.poll() is not None:
                     raise ProtocolError("owner exited while the call was blocked")
             owner.stdin.write(frame(CANCEL, 1))
@@ -138,14 +173,15 @@ def main():
         else:
             owner.stdin.write(frame(CLOSE, 0))
             owner.stdin.close()
-        rest = owner.stdout.read()
-        say(event="eof", trailing=len(rest))
         result["exit"] = owner.wait(timeout=10)
-    except (ProtocolError, EOFError, struct.error) as failure:
+        expect_eof(owner.stdout)
+        say(event="eof", trailing=0)
+    except (ProtocolError, EOFError, struct.error, subprocess.TimeoutExpired, ValueError, OSError) as failure:
         owner.kill()
         result["error"] = repr(failure)
         result["exit"] = owner.wait(timeout=10)
     finally:
+        result["scratchFileLeft"] = (scratch_dir / "scratch.img").exists()
         shutil.rmtree(scratch_dir, ignore_errors=True)
     say(event="done", **result)
 

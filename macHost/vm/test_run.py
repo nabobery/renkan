@@ -2,13 +2,16 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import struct
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import fetch
 import images
@@ -24,6 +27,35 @@ class Wire(unittest.TestCase):
         self.assertEqual(payload[:12], struct.pack(">qi", 7, 2))
         self.assertEqual(payload[12:], struct.pack(">i", 4) + b"mode" + struct.pack(">i", 5) + b"hello"
                          + struct.pack(">i", 6) + b"marker" + struct.pack(">i", 2) + "é".encode())
+
+    def test_open_requires_its_own_data_and_end(self):
+        for data in [b"", parent.frame(parent.ANSWER, 0, b"x")]:
+            with self.assertRaises(EOFError):
+                parent.read_answer(io.BytesIO(data))
+        for data in [parent.frame(parent.HELLO, 0), parent.frame(parent.ANSWER, 1, b"x"),
+                     parent.frame(parent.ANSWER_END, 1)]:
+            with self.assertRaises(parent.ProtocolError):
+                parent.read_answer(io.BytesIO(data))
+
+    def test_answer_credit_and_trailing_bytes(self):
+        chunk = parent.frame(parent.ANSWER, 0, b"x" * parent.MAX_DATA)
+        self.assertEqual(len(parent.read_answer(io.BytesIO(chunk * 4 + parent.frame(parent.ANSWER_END, 0)))), 262144)
+        with self.assertRaises(parent.ProtocolError):
+            parent.read_answer(io.BytesIO(chunk * 5))
+        stream = io.BytesIO(b"x" * 100)
+        with self.assertRaises(parent.ProtocolError):
+            parent.expect_eof(stream)
+        self.assertEqual(stream.tell(), 1)
+
+    def test_rejects_wrong_call_before_waiting_for_its_payload(self):
+        with self.assertRaises(parent.ProtocolError):
+            parent.read_answer(io.BytesIO(parent.frame(parent.ANSWER, 1, b"x")[:-1]))
+
+    def test_block_requires_guest_ack_for_the_call(self):
+        for data in [parent.frame(parent.ANSWER, 0, b"blocked"), parent.frame(parent.ANSWER_END, 1),
+                     parent.frame(parent.ANSWER, 1, b"ready")]:
+            with self.assertRaises(parent.ProtocolError):
+                parent.expect_blocked(io.BytesIO(data))
 
     def test_reads_frames_for_the_parent(self):
         stream = io.BytesIO(parent.frame(parent.HELLO, 0) + parent.frame(parent.ANSWER, 0, b"{}")
@@ -153,6 +185,46 @@ class Packages(unittest.TestCase):
 
 
 class Recipes(unittest.TestCase):
+    def test_toolchain_rejects_wrong_package_before_install_and_wrong_version_after(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            for name in ["in", "out", "apk-cache"]:
+                (work / name).mkdir()
+            package = work / "apk-cache/test.apk"
+            package.write_bytes(b"expected")
+            (work / "in/buildenv-packages").write_text("test")
+            lock = work / "in/buildenv.lock"
+            lock.write_text(f"installed test-1\napk {fetch.sha256(package)}  test.apk\n")
+            apk = work / "apk"
+            apk.write_text('#!/bin/sh\ncase "$1 $2" in "add "*) touch installed;; "info -v") echo test-1;; esac\n')
+            apk.chmod(0o755)
+
+            def install():
+                return subprocess.run(["sh", GUEST / "install.sh"], cwd=work, capture_output=True,
+                                      env=dict(os.environ, PATH=f"{work}:{os.environ['PATH']}")).returncode
+
+            package.write_bytes(b"changed")
+            self.assertNotEqual(install(), 0)
+            self.assertFalse((work / "installed").exists())
+            package.write_bytes(b"expected")
+            self.assertEqual(install(), 0)
+            self.assertTrue((work / "installed").exists())
+            lock.write_text(lock.read_text().replace("test-1", "test-2"))
+            self.assertNotEqual(install(), 0)
+
+    def test_staging_requires_two_matching_pairs_before_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with mock.patch.object(run, "OUT", out), mock.patch.object(run, "ASSETS", out / "assets"):
+                for name in ["Image.1", "Image.2", "root.1.img"]:
+                    (out / name).write_bytes(b"one")
+                with self.assertRaises(FileNotFoundError):
+                    run.stage_assets()
+                (out / "root.2.img").write_bytes(b"two")
+                with self.assertRaises(ValueError):
+                    run.stage_assets()
+                self.assertFalse(run.ASSETS.exists())
+
     def test_pins_are_https_and_sha256(self):
         for name, pin in fetch.pins().items():
             with self.subTest(name=name):
@@ -179,7 +251,9 @@ class Recipes(unittest.TestCase):
     def test_owner_attaches_no_forbidden_device(self):
         source = (Path(__file__).resolve().parent / "owner/Owner.swift").read_text()
         for name in ["VZNATNetworkDeviceAttachment", "VZSharedDirectory", "VZSpiceAgent", "VZVirtioEntropy",
-                     "VZVirtioTraditionalMemoryBalloon", "VZMacGraphics", "VZVirtioGraphics", "VZUSB", "VZVirtioSound"]:
+                     "VZVirtioTraditionalMemoryBalloon", "VZMacGraphics", "VZVirtioGraphics", "VZUSB", "VZVirtioSound",
+                     "VZVirtioConsoleDeviceSerialPortConfiguration", "VZFileHandleSerialPortAttachment", "serialPorts",
+                     "--console", "try!", "as!"]:
             self.assertNotIn(name, source, name)
         self.assertIn("readOnly: true", source)
 
@@ -189,7 +263,108 @@ class Recipes(unittest.TestCase):
         self.assertEqual(re.search(r"let port: UInt32 = (\d+)", owner)[1], re.search(r"#define PORT (\d+)", init)[1])
 
 
+class Observer(unittest.TestCase):
+    def setUp(self):
+        self.trial = run.Run.__new__(run.Run)
+        self.trial.parent = mock.Mock()
+        self.trial.parent.poll.return_value = None
+        self.trial.before = {10}
+        self.trial.owner = 20
+        self.trial.owner_path = "owner"
+        self.trial.scratch = self.trial.xpc = None
+        self.trial.keeper = None
+
+    @mock.patch("run.os.kill")
+    def test_unrelated_vm_is_inconclusive_and_never_signalled(self, kill):
+        with mock.patch("run.xpc_processes", return_value={10: 1, 30: 1}), \
+                mock.patch("run.responsible_pid", return_value=99):
+            with self.assertRaises(run.Inconclusive):
+                self.trial.find_vm()
+            self.trial.cleanup()
+        self.assertIsNone(self.trial.xpc)
+        self.trial.parent.kill.assert_called_once()
+        kill.assert_not_called()
+
+    @mock.patch("run.os.kill")
+    def test_even_an_attributed_vm_is_never_signalled(self, kill):
+        with mock.patch("run.xpc_processes", return_value={10: 1, 30: 1}), \
+                mock.patch("run.responsible_pid", return_value=20), \
+                mock.patch("run.identity", side_effect=[("owner", 42), ("/" + run.XPC, 44)]):
+            self.assertEqual(self.trial.find_vm(), 1)
+            self.assertEqual(self.trial.xpc, 30)
+            self.trial.cleanup()
+        kill.assert_not_called()
+
+    def test_surviving_unrelated_vm_makes_the_result_inconclusive(self):
+        self.trial.xpc = 30
+        with mock.patch("run.xpc_processes", return_value={10: 1, 40: 1}):
+            with self.assertRaises(run.Inconclusive):
+                self.trial.check_inventory()
+
+    def test_multiple_vms_are_inconclusive(self):
+        with mock.patch("run.xpc_processes", return_value={10: 1, 30: 20, 40: 1}):
+            with self.assertRaises(run.Inconclusive):
+                self.trial.find_vm()
+
+    def test_owner_exit_alone_does_not_confirm_termination(self):
+        self.trial.owner_identity = ("owner", 1)
+        self.trial.xpc = 30
+        self.trial.xpc_identity = ("vm", 2)
+        with mock.patch("run.xpc_processes", return_value={10: 1}), \
+                mock.patch("run.identity", side_effect=[None, ("vm", 2), None]), \
+                mock.patch("time.monotonic", side_effect=[1, 1.001, 1.002, 1.009]):
+            owner_ms, vm_ms = self.trial.wait_for_exit(1)
+        self.assertAlmostEqual(owner_ms, 1)
+        self.assertAlmostEqual(vm_ms, 9)
+
+    def test_exit_is_distinct_from_pid_reuse_and_observation_failure(self):
+        with mock.patch("run.identity", return_value=None):
+            self.assertTrue(run.gone(20, ("owner", 42)))
+        with mock.patch("run.identity", return_value=("owner", 43)):
+            with self.assertRaisesRegex(run.Inconclusive, "replaced"):
+                run.gone(20, ("owner", 42))
+        with mock.patch("run._libproc") as lib, mock.patch("ctypes.get_errno", return_value=1):
+            lib.proc_pidpath.return_value = 0
+            with self.assertRaisesRegex(run.Inconclusive, "proc_pidpath"):
+                run.gone(20, ("owner", 42))
+
+
 class Results(unittest.TestCase):
+    def test_only_complete_reset_scans_pass(self):
+        guest = {key: f"local 3\nerrno 104 Connection reset by peer count {last}\n"
+                      f"cid {cid} ports 1-{last} open 0\nexit 0"
+                 for key, cid, last in [("host", 2, 65535), ("local", 1, 1024), ("hypervisor", 0, 1024)]}
+        self.assertTrue(run.scans_reset(guest))
+        for key, result in guest.items():
+            for bad in [result.replace("exit 0", "exit 1"), result.replace("errno 104", "errno 24"),
+                        result.replace("count ", "count 0"), result.replace("open 0", "open 1"),
+                        "socket: failure\n" + result, ""]:
+                self.assertFalse(run.scans_reset({**guest, key: bad}))
+
+    def test_failed_or_inconclusive_gate_exits_unsuccessfully(self):
+        with mock.patch("run.os.chdir"), mock.patch("run.sys.argv", ["run.py", "--live", "owner"]), \
+                mock.patch("run.host"), mock.patch("run.build_owner"), mock.patch("run.stage_assets"), \
+                mock.patch("run.save") as save, mock.patch("run.gate_owner") as gate, mock.patch("builtins.print"):
+            gate.return_value = dict(checks={"failed": False})
+            with self.assertRaises(SystemExit) as failure:
+                run.main()
+            self.assertTrue(failure.exception.code)
+            gate.side_effect = run.Inconclusive("unrelated VM")
+            with self.assertRaises(SystemExit):
+                run.main()
+            save.assert_called_with("gate1", dict(status="INCONCLUSIVE", reason="unrelated VM", checks={}))
+
+    def test_app_requires_all_jvm_entitlements_and_runtime(self):
+        with mock.patch("run.signature", return_value=dict(adhoc=True, runtime=False)) as signature, \
+                mock.patch("run.signed_entitlements", return_value=run.JVM_ENTITLEMENTS) as entitlements:
+            with self.assertRaises(RuntimeError):
+                run.check_app("app")
+            signature.return_value = dict(adhoc=True, runtime=True)
+            self.assertTrue(run.check_app("app")["runtime"])
+            entitlements.return_value = {}
+            with self.assertRaises(RuntimeError):
+                run.check_app("app")
+
     def test_device_tree_difference(self):
         first = "/chosen/kaslr-seed 8 aa\n/memory/reg 16 bb\n/only-first 1 cc"
         second = "/chosen/kaslr-seed 8 dd\n/memory/reg 16 bb\n/only-second 1 ee"
@@ -200,6 +375,43 @@ class Results(unittest.TestCase):
         samples = [(0, (10, 20), (100, 200)), (1, (5, 5), None), (2, None, (300, 50))]
         self.assertEqual(run.peak(samples), dict(residentBytes=300, footprintBytes=220, samples=3))
         self.assertEqual(run.peak([]), dict(residentBytes=0, footprintBytes=0, samples=0))
+
+    def test_sample_clock_agrees_with_parent_process(self):
+        trial = run.Run.__new__(run.Run)
+        trial.samples = []
+        trial.owner = trial.xpc = None
+        trial.launched = float(subprocess.check_output([run.sys.executable, "-B", "-c",
+            "import time; print(time.clock_gettime(time.CLOCK_MONOTONIC))"]))
+        trial.sample()
+        self.assertGreaterEqual(trial.samples[0][0], 0)
+        self.assertLessEqual(trial.samples[0][0], (time.clock_gettime(time.CLOCK_MONOTONIC) - trial.launched) * 1000)
+
+    def test_memory_coverage_excludes_unobserved_intervals(self):
+        trial = mock.Mock(duration_ms=80, samples=[(1, None, None), (2, (4, 1), None), (7, (5, 2), (2, 4)),
+                                                   (60, (5, 1), (6, 3)), (70, None, None)])
+        report = run.memory(trial)
+        self.assertEqual((report["firstSampleMs"], report["lastSampleMs"], report["runMs"]), (2, 60, 80))
+        self.assertEqual((report["firstPairMs"], report["lastPairMs"], report["pairedSamples"]), (7, 60, 2))
+        trial.samples = trial.samples[:2]
+        with self.assertRaises(run.Inconclusive):
+            run.memory(trial)
+
+    def test_runner_recovery_cannot_mask_failed_parent_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = run.Run.__new__(run.Run)
+            trial.scratch = Path(directory) / "scratch"
+            trial.scratch.mkdir()
+            trial.parent = mock.Mock()
+            trial.keeper = None
+            trial.samples = []
+            trial.launched = 0
+            trial.wait_for = mock.Mock(return_value=dict(exit=0, scratchFileLeft=False))
+            trial.find_vm = trial.check_inventory = trial.wait_for_exit = mock.Mock()
+            with mock.patch("run.Run", return_value=trial), mock.patch("run.sampler"):
+                completed, _, _ = run.complete()
+            self.assertFalse(completed.parent_removed)
+            self.assertTrue(completed.recovered)
+            self.assertFalse(trial.scratch.exists())
 
     def test_recorded_checks_are_booleans(self):
         if not run.MEASUREMENT.exists():

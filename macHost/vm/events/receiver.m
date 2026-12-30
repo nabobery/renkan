@@ -11,6 +11,10 @@
     [manager setEventHandler:self andSelector:@selector(record:reply:) forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
 }
 
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    [[NSFileManager defaultManager] createFileAtPath:@LOG_PATH contents:nil attributes:nil];
+}
+
 - (void)record:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
     NSAppleEventDescriptor *sender = [event attributeDescriptorForKeyword:keySenderPIDAttr];
     NSAppleEventDescriptor *direct = [event paramDescriptorForKeyword:keyDirectObject];

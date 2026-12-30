@@ -96,12 +96,14 @@ def verify_apk(path, keys):
     return info, members[2]
 
 
-def fetch():
+def fetch(offline=False):
     """Downloads every pin that is missing and checks it. Returns the verified paths by name."""
     paths = {}
     for name, pin in pins().items():
         target = location(name, pin["url"])
         if not target.is_file():
+            if offline:
+                raise FileNotFoundError(target)
             print("download", pin["url"], flush=True)
             download(pin["url"], target)
         actual = sha256(target)

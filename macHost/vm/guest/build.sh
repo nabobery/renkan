@@ -9,10 +9,7 @@ export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0
 export KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970" KBUILD_BUILD_USER=renkan KBUILD_BUILD_HOST=renkan KBUILD_BUILD_VERSION=1
 mkdir -p /share/out
 
-echo https://dl-cdn.alpinelinux.org/alpine/v3.25/main > /etc/apk/repositories
-apk add --quiet --cache-dir /share/apk-cache $(cat /share/in/buildenv-packages)
-apk info -v | sort > /share/out/buildenv-installed.txt
-(cd /share/apk-cache && sha256sum *.apk | sort -k2) > /share/out/buildenv-apks.sha256
+(cd /share && sh in/install.sh)
 
 if ! blkid /dev/vda | grep -q ext4; then mkfs.ext4 -q -F /dev/vda; fi
 mkdir -p /work

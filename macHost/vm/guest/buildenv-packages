@@ -1,1 +1,1 @@
-build-base bc flex bison perl linux-headers findutils diffutils coreutils tar xz gawk squashfs-tools e2fsprogs
+gcc g++ make binutils musl-dev patch file bc flex bison perl linux-headers findutils diffutils coreutils tar xz gawk squashfs-tools e2fsprogs
