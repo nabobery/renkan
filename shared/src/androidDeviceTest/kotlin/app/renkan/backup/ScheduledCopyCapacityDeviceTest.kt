@@ -98,10 +98,7 @@ class ScheduledCopyCapacityDeviceTest {
                         writer.confirm(reference, DailyOptions(2, request.encrypted), 0, acknowledged = true)
                     }
                 } finally {
-                    instrumentation.runOnMainSync {
-                        if (!activity.picked.isCompleted) activity.finishActivity(1)
-                        activity.finish()
-                    }
+                    instrumentation.runOnMainSync { activity.finishPicking() }
                 }
                 report(JSONObject().put("api", Build.VERSION.SDK_INT).put("model", Build.MODEL).put("build", Build.DISPLAY)
                     .put("provider", STORAGE)

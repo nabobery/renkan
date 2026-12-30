@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.library.access.syncDirectoryIfSupported
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -37,13 +38,18 @@ internal fun SecretStore.forget(name: String) {
  * removes them from [keys]. A name leaves the record only once its secret is removed or its schedule is in use, so
  * [retry] can finish removals that failed or were cut short. The file holds only names.
  */
-internal class SecretRemovals(private val keys: SecretStore, private val file: Path) {
-    /** Adds [names] to the record durably. False, recording nothing new, when the record can't be written. */
+internal class SecretRemovals(
+    private val keys: SecretStore,
+    private val file: Path,
+    private val syncDirectory: (Path) -> Unit = Path::syncDirectoryIfSupported,
+) {
+    /** A failed directory sync can leave the names readable. Retry the sync before relying on them. */
     fun record(vararg names: String): Boolean = synchronized(LOCK) {
         try {
             val recorded = read()
             val added = names.filter { it !in recorded }
             if (added.isNotEmpty()) write(recorded + added)
+            if (names.isNotEmpty()) syncDirectory(file.parent)
             true
         } catch (_: IOException) {
             false

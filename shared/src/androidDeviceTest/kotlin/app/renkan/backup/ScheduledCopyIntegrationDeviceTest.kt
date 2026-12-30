@@ -220,10 +220,7 @@ class ScheduledCopyIntegrationDeviceTest {
                 trial.store().save(SECRET, RecoverySecret.generate())
                 trial.schedule(folder).confirm(trial.reference, DailyOptions(2, encrypted = true), 0, acknowledged = true)
             } finally {
-                instrumentation.runOnMainSync {
-                    if (!activity.picked.isCompleted) activity.finishActivity(1)
-                    activity.finish()
-                }
+                instrumentation.runOnMainSync { activity.finishPicking() }
             }
             withBlockingCalls {
                 checkNotNull(AndroidTreeDocuments(context, trial.reference, it).available()) {

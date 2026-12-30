@@ -130,7 +130,7 @@ class AndroidTreeSpaceDeviceTest {
                 assertFailsWith<SecurityException> { documents.available() }
             }
         } finally {
-            instrumentation.runOnMainSync { activity.finish() }
+            instrumentation.runOnMainSync { activity.finishPicking() }
             if (reference in grants.heldWrites()) grants.releaseWrite(reference)
             if (reference in grants.held()) grants.release(reference)
         }
