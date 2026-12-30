@@ -937,10 +937,17 @@ class SourceReadingTest {
         } finally {
             held.complete(Unit)
         }
-        app.state { it.removed.isNotEmpty() && it.activity == null }
+        // Shown while the change still waits and once it is saved, so this holds whichever comes first.
         app.library.showStored(null)
         assertEquals(layout, handle.unlisted.value?.readingLayout)
-        assertEquals(layout, app.library.openDatabase().read { it.readingLayout(edition) })
+        // Closing saves the changes still queued, in order.
+        app.library.close()
+        val db = LibraryDatabase.open(app.library.databasePath, PackageFormat.Apk)
+        try {
+            assertEquals(layout, db.read { it.readingLayout(edition) }, "The layout was not saved.")
+        } finally {
+            db.close()
+        }
     }
 
     @Test
