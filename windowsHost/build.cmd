@@ -26,8 +26,8 @@ if not exist "%out%\image\bin\java.exe" (
 set "flags=/nologo /std:c++17 /EHsc /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE /Fo%out%\"
 cl %flags% windowsHost\test_native.cpp /Fe%out%\test_native.exe || exit /b 1
 "%out%\test_native.exe" || exit /b 1
-cl %flags% /LD /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\checks.cpp /Fe%out%\image\checks.dll /link /IMPLIB:%out%\checks.lib user32.lib advapi32.lib || exit /b 1
-cl %flags% /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\bootstrap.cpp /Fe%out%\image\bin\bootstrap.exe /link wer.lib advapi32.lib || exit /b 1
+cl %flags% /LD /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\checks.cpp /Fe%out%\image\checks.dll /link /IMPLIB:%out%\checks.lib user32.lib advapi32.lib ntdll.lib || exit /b 1
+cl %flags% /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\bootstrap.cpp /Fe%out%\image\bin\bootstrap.exe /link wer.lib advapi32.lib ntdll.lib || exit /b 1
 cl %flags% windowsHost\launcher.cpp /Fe%out%\launcher.exe /link userenv.lib advapi32.lib ole32.lib onecore.lib ntdll.lib || exit /b 1
 exit /b 0
 

@@ -11,6 +11,7 @@ public final class Probe {
     private static native int registry(String suffix, int index);
     private static native void crash();
     private static native String survey();
+    private static native String lowered(String suffix, String label);
     private static native int junction();
     private static native int clipboard(int format);
     private static native int preferences(String name);
@@ -58,6 +59,14 @@ public final class Probe {
         win32("HKLM version", registry(suffix, 2));
         win32("HKLM code page", registry(suffix, 3));
         file("packages", Path.of("..", "shared", "canary"));
+        if (System.getenv("RENKAN_PROBE_LOWERED") != null) {
+            report.append(lowered(suffix, "java"));
+            var later = new String[1];
+            var thread = new Thread(() -> later[0] = lowered(suffix, "java thread"));
+            thread.start();
+            thread.join();
+            report.append(later[0]);
+        }
         win32("inherited", inherited(Long.parseLong(in.readLine())));
         win32("pipe", named(in.readLine(), true));
         win32("event", named(in.readLine(), false));

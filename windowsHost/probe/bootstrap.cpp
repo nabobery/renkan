@@ -1,7 +1,10 @@
+#include <winsock2.h>
 #include <windows.h>
 #include <werapi.h>
 #include <jni.h>
 #include "frame.h"
+#include "trace.h"
+#include "lower.h"
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -102,6 +105,81 @@ static void diagnose(const std::filesystem::path& jvm, DWORD error) {
     frame(report);
 }
 
+static int traceLoad(const std::filesystem::path& jvm) {
+    wchar_t deny[1024];
+    DWORD length = GetEnvironmentVariableW(L"RENKAN_PROBE_TRACE_DENY", deny, 1024);
+    if (length >= 1024) return 20;
+    if (!trace::install(std::wstring(deny, length))) return frame("trace=unavailable\ntrace end\n") ? 0 : 19;
+    HMODULE module = LoadLibraryExW(jvm.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    DWORD error = module ? 0 : GetLastError();
+    auto entries = trace::take();
+    std::string summary = "trace jvm=" + std::to_string(error) + " forced=" + std::to_string(trace::denied) +
+                          " bytes=" + std::to_string(entries.size()) + "\n";
+    for (size_t start = 0; start < entries.size();) {
+        auto end = entries.rfind('\n', (std::min)(entries.size(), start + 8000) - 1);
+        if (end == std::string::npos || end < start) return 21;
+        if (!frame(entries.substr(start, end + 1 - start))) return 19;
+        start = end + 1;
+    }
+    return frame(summary + "trace end\n") ? 0 : 19;
+}
+
+struct Worker {
+    std::wstring id;
+    std::string report;
+};
+
+static DWORD WINAPI worker(void* state) {
+    auto work = static_cast<Worker*>(state);
+    work->report = lower::evidence("lowered worker", work->id);
+    return 0;
+}
+
+// Runs on the initial thread while it impersonates a token with registryRead. Loads the JVM DLL when asked,
+// closes every registry handle, reverts to the primary token and reports what remains reachable. Returns false,
+// so the helper exits before any Java code runs, unless every handle closed and the thread runs on its primary
+// token without capabilities.
+static bool lowerToken(const std::filesystem::path& jvmPath, bool loadJvm, HMODULE& jvm) {
+    wchar_t text[33];
+    if (GetEnvironmentVariableW(L"RENKAN_PROBE_CANARY", text, 33) != 32) return false;
+    std::wstring id(text, 32);
+    if (id.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return false;
+    PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
+    if (!GetProcessMitigationPolicy(GetCurrentProcess(), ProcessStrictHandleCheckPolicy, &strict, sizeof(strict))) {
+        return false;
+    }
+    auto report = "lowered strict handles=" + std::to_string(strict.RaiseExceptionOnInvalidHandleReference) + "\n";
+    report += lower::evidence("lowered before", id);
+    Worker started{id};
+    HANDLE thread = CreateThread(nullptr, 0, worker, &started, 0, nullptr);
+    if (!thread || WaitForSingleObject(thread, 10000) != WAIT_OBJECT_0) return false;
+    CloseHandle(thread);
+    report += started.report;
+    HANDLE held;
+    report += "lowered held open=" + lower::win(lower::openKey(lower::paths(id).readable, KEY_QUERY_VALUE, held)) + "\n";
+    report += "lowered held key handles=" + lower::heldKeys() + "\n";
+    if (loadJvm) {
+        jvm = LoadLibraryExW(jvmPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        report += "lowered jvm=" + (jvm ? std::string("loaded") : "load failed " + std::to_string(GetLastError())) + "\n";
+        // HotSpot starts Winsock while it creates the VM. Winsock reads its catalog from the registry once per
+        // process, so it starts here, before lowering, and the VM's own call reuses it.
+        auto symbol = jvm ? GetProcAddress(GetModuleHandleW(L"ws2_32.dll"), "WSAStartup") : nullptr;
+        decltype(&WSAStartup) startup = nullptr;
+        memcpy(&startup, &symbol, sizeof(startup));
+        WSADATA winsock;
+        report += "lowered winsock=" + (startup ? std::to_string(startup(MAKEWORD(2, 2), &winsock)) : "missing") + "\n";
+    }
+    bool closed;
+    report += "lowered " + lower::closeKeys(closed);
+    report += "lowered held after close=" + lower::held(held) + "\n";
+    bool reverted = RevertToSelf();
+    report += "lowered revert=" + std::string(reverted ? "ok" : "win" + std::to_string(GetLastError())) + "\n";
+    report += lower::evidence("lowered after", id);
+    bool lowered = closed && reverted && lower::thread() == "primary" && lower::effectiveCapabilities() == 0;
+    if (!lowered) report += "lowered refused=1\n";
+    return frame(report) && lowered;
+}
+
 int main() {
     constexpr DWORD mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
     SetErrorMode(GetErrorMode() | mode);
@@ -116,7 +194,18 @@ int main() {
     bool readonly = size != 0;
     if (readonly && (size >= MAX_PATH || !measureStorage(profile))) return 19;
     auto path = std::filesystem::absolute(L"..\\image\\bin\\server\\jvm.dll").lexically_normal();
-    HMODULE jvm = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (GetEnvironmentVariableW(L"RENKAN_PROBE_TRACE", nullptr, 0)) return traceLoad(path);
+    wchar_t lowered[8];
+    DWORD loweredSize = GetEnvironmentVariableW(L"RENKAN_PROBE_LOWERED", lowered, 8);
+    HMODULE jvm = nullptr;
+    if (loweredSize) {
+        bool native = std::wstring(lowered, loweredSize) == L"native";
+        if (!lowerToken(path, !native, jvm)) return 22;
+        if (native) return 0;
+        if (!jvm) return 0;
+    } else {
+        jvm = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
     if (!jvm) {
         DWORD error = GetLastError();
         if (readonly) return frame("jvm=load failed " + std::to_string(error) + "\n") ? 0 : 19;

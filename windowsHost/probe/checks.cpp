@@ -6,6 +6,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <utility>
+#include "lower.h"
 
 extern "C" JNIEXPORT void JNICALL Java_Probe_crash(JNIEnv*, jclass) {
     RaiseException(0xE0524B4E, EXCEPTION_NONCONTINUABLE, 0, nullptr);
@@ -298,4 +299,16 @@ extern "C" JNIEXPORT jint JNICALL Java_Probe_named(JNIEnv* env, jclass, jstring 
     if (!h || h == INVALID_HANDLE_VALUE) return GetLastError();
     CloseHandle(h);
     return ERROR_SUCCESS;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_Probe_lowered(JNIEnv* env, jclass, jstring suffix, jstring label) {
+    if (env->GetStringLength(suffix) != 32) return env->NewStringUTF("lowered id=invalid\n");
+    std::wstring id(32, L'\0');
+    env->GetStringRegion(suffix, 0, 32, reinterpret_cast<jchar*>(id.data()));
+    if (id.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return env->NewStringUTF("lowered id=invalid\n");
+    auto chars = env->GetStringUTFChars(label, nullptr);
+    if (!chars) return nullptr;
+    std::string prefix = std::string("lowered ") + chars;
+    env->ReleaseStringUTFChars(label, chars);
+    return env->NewStringUTF(lower::evidence(prefix, id).c_str());
 }

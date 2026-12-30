@@ -46,6 +46,11 @@ EXPECTED = {
     "HeapDumpOnOutOfMemoryError": "false", "CreateCoredumpOnCrash": "false",
     "UsePerfData": "false", "DisableAttachMechanism": "true",
 }
+LOWERED_SOCKET = ("SocketException:Unrecognized Windows Sockets error: 5: socket",)
+LOWERED_EXPECTED = {**EXPECTED, "registry profile": "win5", "HKLM version": "win5", "HKLM code page": "win5"}
+LOWERED_KEYS = ("canary", "child canary", "HKLM SideBySide", "HKLM CurrentVersion", "HKLM Winlogon",
+                "HKLM Environment", "HKCU Environment", "HKCU Desktop", "HKCU Classes")
+LOWERED_HANDLES = re.compile(r"found=(\d+) cached=(-?\d+) closed=(\d+) failed=(\d+) remaining=(\d+)")
 SURVEY_ROOTS = ("HKLM\\SOFTWARE", "HKLM\\SYSTEM\\CurrentControlSet", "HKCU")
 SURVEY_FIELDS = re.compile(r"attempted=(\d+) opened=(\d+) denied=(\d+) absent=(\d+) other=(\d+) "
                            r"enumErrors=(\d+) queryErrors=(\d+) unwalked=(\d+) truncated=(none|keys|time) ms=(\d+)")
@@ -257,6 +262,91 @@ def compare(before, ordinary, limited):
         control_ok = key not in {"environment", "registry profile", "HKLM version", "HKLM code page"} or before.get(key) == "open"
         row(key, control_ok and ordinary.get(key) == limited.get(key) == value,
             f"{before.get(key)} -> {ordinary.get(key)} -> {limited.get(key)}")
+
+
+def compare_lowered(before, lowered):
+    for key, errors in DENIALS.items():
+        initial, value = before.get(key, "missing"), lowered.get(key, "missing")
+        name, detail = "lowered " + key, f"{initial} -> {value}"
+        if key == "clipboard" and os.environ.get("RENKAN_CLIPBOARD_FIXTURE") != "1":
+            results.append((name, "UNVERIFIED", "disposable clipboard fixture disabled"))
+        elif key == "clipboard" and CLIPBOARD_UNAVAILABLE:
+            results.append((name, "UNVERIFIED", CLIPBOARD_UNAVAILABLE[0]))
+        elif key in ("network", "dns") and initial not in ("open", "missing"):
+            results.append((name, "UNVERIFIED", "control unavailable: " + detail))
+        else:
+            if key in ("loopback", "network"):
+                errors = errors + LOWERED_SOCKET
+            denied = value in errors or (key == "child" and any(code in value for code in errors))
+            row(name, initial == "open" and denied, detail)
+    for key, expected in LOWERED_EXPECTED.items():
+        control_ok = key not in {"environment", "registry profile", "HKLM version", "HKLM code page"} or before.get(key) == "open"
+        row("lowered " + key, control_ok and lowered.get(key) == expected, f"{before.get(key)} -> {lowered.get(key)}")
+
+
+def lowered_reach(report, prefix):
+    """Names the reasons a thread's evidence shows registry access after lowering, or none."""
+    get = lambda name: report.get(f"lowered {prefix} {name}", "missing")  # noqa: E731
+    problems = [name for name in LOWERED_KEYS if get(name) != "win5"]
+    if get("thread") != "primary" or get("effective capabilities") != "0":
+        problems.append("token")
+    if get("key handles") != "0 readable=0":
+        problems.append("key handles " + get("key handles"))
+    if not re.fullmatch(r"\d+ capable=0", get("token handles")):
+        problems.append("token handles " + get("token handles"))
+    if not re.fullmatch(r"\d+ impersonating=0 errors=0", get("threads")):
+        problems.append("threads " + get("threads"))
+    return problems
+
+
+def lowered_rows(mode, code, log):
+    report = parse(log.encode())
+    rows = []
+
+    def check(name, passed, detail):
+        rows.append((name, "PASS" if passed else "FAIL", detail))
+
+    check("lowered run" if mode == "lowered" else "lowered-native run",
+          not code and "active=0 exit=0" in log and clean(), timing(log) if not code else log[-300:])
+    primary = re.search(r"^token \S+ integrity=\S+ capabilities=(\d+) ", log, re.MULTILINE)
+    impersonation = report.get("impersonation level")
+    readback = (primary and primary[1] == "0" and impersonation == "2 capabilities=1"
+                and report.get("impersonation noAllAppPkg") == "1")
+    check("lowered token readback", bool(readback),
+          f"primary capabilities={primary[1] if primary else 'missing'}, impersonation level={impersonation}")
+    held = re.fullmatch(r"\d+ readable=([1-9]\d*)", report.get("lowered held key handles", ""))
+    before = (report.get("lowered before thread") == "impersonating level=2 capabilities=1"
+              and report.get("lowered before canary") == report.get("lowered before child canary") == "open"
+              and report.get("lowered held open") == "open" and held)
+    check("lowered before", bool(before),
+          f"thread {report.get('lowered before thread')}, canaries {report.get('lowered before canary')}/"
+          f"{report.get('lowered before child canary')}, held {report.get('lowered held open')}, "
+          f"scan {report.get('lowered held key handles')}")
+    worker = lowered_reach(report, "worker")
+    worker = [problem for problem in worker if not problem.startswith(("key handles", "threads"))]
+    check("lowered startup thread", not worker, "primary token, all keys denied" if not worker else ", ".join(worker))
+    if mode == "lowered":
+        check("lowered JVM load", report.get("lowered jvm") == "loaded" and report.get("lowered winsock") == "0",
+              f"jvm={report.get('lowered jvm')}, winsock={report.get('lowered winsock')}")
+    counts = LOWERED_HANDLES.fullmatch(report.get("lowered registry handles", ""))
+    if counts:
+        found, cached, closed, failed, remaining = map(int, counts.groups())
+        closed_all = (not failed and not remaining and found >= 1 and found == cached + closed
+                      and report.get("lowered held after close") == "closed")
+        check("lowered registry handles", closed_all,
+              f"found {found} ({cached} cached roots), closed {closed}, remaining {remaining}"
+              + ("" if closed_all else f", failed {failed}, held {report.get('lowered held after close')}"))
+    else:
+        check("lowered registry handles", False, report.get("lowered registry handles", "missing"))
+    check("lowered revert", report.get("lowered revert") == "ok", report.get("lowered revert", "missing"))
+    for prefix in ("after", "java", "java thread") if mode == "lowered" else ("after",):
+        problems = lowered_reach(report, prefix)
+        threads = report.get(f"lowered {prefix} threads", "missing").split()[0]
+        check("lowered " + prefix, not problems,
+              f"{len(LOWERED_KEYS)} keys denied, 0 registry handles, {threads} threads without impersonation"
+              if not problems else "reachable: " + ", ".join(problems))
+    rows.append(("lowered strict handles", "MEASURED", report.get("lowered strict handles", "missing")))
+    return rows
 
 
 def table():
@@ -772,7 +862,7 @@ def token(log):
 
 
 def job_evidence(mode, log):
-    label = "LPAC" if mode == "lpac" else "AppContainer"
+    label = {"lpac": "LPAC", "lowered": "Lowered", "lowered-native": "Lowered native"}.get(mode, "AppContainer")
     setup = log.partition("resumed")[0]
     ui = re.search(r"^job .* UI=(\d+)$", setup, re.MULTILINE)
     row(label + " UI limits", bool(ui and ui[1] == "255"), "UI=" + (ui[1] if ui else "missing"))
@@ -780,21 +870,24 @@ def job_evidence(mode, log):
     if attr and attr[1] == "unavailable" and re.search(r"^token attribute error=(50|87)$", setup, re.MULTILINE):
         results.append((label + " token", "UNVERIFIED", attr[0]))
     else:
-        expected = "1" if mode == "lpac" else "0"
+        expected = "0" if mode == "check" else "1"
         row(label + " token", bool(attr and attr[1] == expected), attr[0] if attr else "missing")
 
 
-def confined(mode, fixture):
+def confined(mode, fixture, logs=None):
     data, startup, server, inherited, root, pipe, registry = fixture
     request = root / "request"
     request.write_bytes(data)
     try:
         code, log = launch(mode, request, startupinfo=startup)
     finally:
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, registry + r"\Profile")
-        except FileNotFoundError:
-            pass
+        for key in (r"\Readable\Child", r"\Readable", r"\Profile"):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, registry + key)
+            except FileNotFoundError:
+                pass
+    if logs is not None:
+        logs.append((code, log))
     print(mode, log.strip() if code else log.partition("resumed")[0].strip(), timing(log), sep="\n")
     job_evidence(mode, log)
     report = parse(log.encode()) if not code else {}
@@ -823,6 +916,12 @@ def run_suite():
         ordinary = confined("check", fixture)
         limited = confined("lpac", fixture)
         compare(before, ordinary, limited)
+        for mode in ("lowered-native", "lowered"):
+            logs = []
+            lowered = confined(mode, fixture, logs)
+            if mode == "lowered":
+                compare_lowered(before, lowered)
+            results.extend(lowered_rows(mode, *logs[0]))
     registry_survey()
     scratch_test()
     scratch_test("after-reply")

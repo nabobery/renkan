@@ -373,7 +373,7 @@ inline Sid prepare(const fs::path& root, const fs::path& directory, const string
     require(fs::create_directory(image) && fs::create_directory(scratch), "session layout");
     grant(image, raw, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
     grant(scratch, raw, FILE_GENERIC_READ | (readOnlyStorage(mode) ? FILE_GENERIC_EXECUTE : FILE_GENERIC_WRITE));
-    if (mode == "check" || mode == "lpac" || mode == "lpac-empty") {
+    if (mode == "check" || mode == "lpac" || mode == "lpac-empty" || mode == "lowered" || mode == "lowered-native") {
         auto shared = directory / "shared";
         require(fs::create_directory(shared), "new shared fixture");
         BYTE packages[SECURITY_MAX_SID_SIZE];

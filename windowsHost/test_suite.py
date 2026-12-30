@@ -319,6 +319,157 @@ class SurveyTest(unittest.TestCase):
                                             "launcher exit 3; listing delimiter missing; copied 7 bytes"))
 
 
+LOWERED_KEYS = ("canary", "child canary", "HKLM SideBySide", "HKLM CurrentVersion", "HKLM Winlogon",
+                 "HKLM Environment", "HKCU Environment", "HKCU Desktop", "HKCU Classes")
+
+
+def lowered_evidence(prefix, thread="primary", capabilities=0, outcome="win5", keys="0 readable=0",
+                     tokens="0 capable=0", threads="4 impersonating=0 errors=0"):
+    lines = [f"{prefix} thread={thread}", f"{prefix} effective capabilities={capabilities}"]
+    lines += [f"{prefix} {name}={outcome}" for name in LOWERED_KEYS]
+    lines += [f"{prefix} key handles={keys}", f"{prefix} token handles={tokens}", f"{prefix} threads={threads}"]
+    return "\n".join(lines) + "\n"
+
+
+def lowered_log(mode="lowered", replace=(), code=0):
+    log = ("readable canaries=2\njob flags=9736 UI=255\n"
+           "token S-1-15-2-1 integrity=S-1-16-4096 capabilities=0 noChild=1\nnoAllAppPkg=1\n"
+           "verified pipes=2 suspended handles=2\nimpersonation level=2 capabilities=1\n"
+           "impersonation noAllAppPkg=1\nresumed\nlowered strict handles=1\n"
+           + lowered_evidence("lowered before", "impersonating level=2 capabilities=1", 1, "open",
+                              "2 readable=0", threads="3 impersonating=1 errors=0")
+           + lowered_evidence("lowered worker", keys="2 readable=0", threads="4 impersonating=1 errors=0")
+           + "lowered held open=open\nlowered held key handles=3 readable=1\n")
+    if mode == "lowered":
+        log += "lowered jvm=loaded\nlowered winsock=0\n"
+    log += ("lowered registry handles=found=6 cached=1 closed=5 failed=0 remaining=0\n"
+            "lowered held after close=closed\nlowered revert=ok\n" + lowered_evidence("lowered after"))
+    if mode == "lowered":
+        log += lowered_evidence("lowered java", threads="17 impersonating=0 errors=0")
+        log += lowered_evidence("lowered java thread", threads="18 impersonating=0 errors=0")
+    log += "reap 1 ms active=0 exit=0\n"
+    for old, new in replace:
+        assert old in log, old
+        log = log.replace(old, new)
+    return code, log
+
+
+class LoweredTest(unittest.TestCase):
+    def setUp(self):
+        suite.results.clear()
+        self.addCleanup(suite.results.clear)
+
+    def rows(self, mode="lowered", replace=(), code=0):
+        with patch.object(suite, "clean", return_value=True):
+            return suite.lowered_rows(mode, *lowered_log(mode, replace, code))
+
+    def failed(self, mode="lowered", replace=(), code=0):
+        return [name for name, status, _ in self.rows(mode, replace, code) if status == "FAIL"]
+
+    def test_complete_lowering_passes_for_both_modes(self):
+        for mode, count in (("lowered", 10), ("lowered-native", 7)):
+            rows = self.rows(mode)
+            self.assertEqual(self.failed(mode), [], rows)
+            self.assertEqual(len([r for r in rows if r[1] == "PASS"]), count, rows)
+            self.assertIn(("lowered strict handles", "MEASURED", "1"), rows)
+
+    def test_handle_counts_are_reported(self):
+        details = {name: detail for name, _, detail in self.rows()}
+        self.assertEqual(details["lowered registry handles"], "found 6 (1 cached roots), closed 5, remaining 0")
+
+    def test_launcher_failure_fails_the_run(self):
+        self.assertIn("lowered run", self.failed(code=1))
+        self.assertIn("lowered run", self.failed(replace=(("active=0 exit=0", "active=0 exit=22"),)))
+
+    def test_primary_token_must_lack_capabilities(self):
+        self.assertIn("lowered token readback", self.failed(replace=(("capabilities=0 noChild", "capabilities=1 noChild"),)))
+
+    def test_downgraded_impersonation_cannot_pass(self):
+        for old, new in (("impersonation level=2", "impersonation level=1"),
+                         ("impersonation noAllAppPkg=1", "impersonation noAllAppPkg=0")):
+            self.assertIn("lowered token readback", self.failed(replace=((old, new),)))
+        before = "lowered before thread=impersonating level=2 capabilities=1"
+        self.assertIn("lowered before", self.failed(replace=((before, "lowered before thread=primary"),)))
+
+    def test_canaries_must_be_readable_before_lowering(self):
+        for name in ("canary", "child canary"):
+            failed = self.failed(replace=((f"lowered before {name}=open", f"lowered before {name}=win2"),))
+            self.assertIn("lowered before", failed, name)
+
+    def test_handle_scan_must_detect_the_held_canary(self):
+        failed = self.failed(replace=(("held key handles=3 readable=1", "held key handles=3 readable=0"),))
+        self.assertIn("lowered before", failed)
+
+    def test_startup_thread_must_run_on_the_primary_token(self):
+        failed = self.failed(replace=(("lowered worker canary=win5", "lowered worker canary=open"),))
+        self.assertIn("lowered startup thread", failed)
+
+    def test_any_reachable_key_after_lowering_fails(self):
+        for prefix in ("after", "java", "java thread"):
+            for name in LOWERED_KEYS:
+                failed = self.failed(replace=((f"lowered {prefix} {name}=win5\n", f"lowered {prefix} {name}=open\n"),))
+                self.assertIn(f"lowered {prefix}", failed, (prefix, name))
+
+    def test_absent_canary_is_not_a_denial(self):
+        failed = self.failed(replace=(("lowered after canary=win5", "lowered after canary=win2"),))
+        self.assertIn("lowered after", failed)
+
+    def test_kept_registry_handles_fail(self):
+        for old, new in (("remaining=0", "remaining=1"), ("failed=0", "failed=1"),
+                         ("held after close=closed", "held after close=open"),
+                         ("found=6 cached=1", "found=7 cached=1"),
+                         ("lowered after key handles=0 readable=0", "lowered after key handles=1 readable=0"),
+                         ("lowered java key handles=0 readable=0", "lowered java key handles=1 readable=1")):
+            failed = self.failed(replace=((old, new),))
+            self.assertTrue({"lowered registry handles", "lowered after", "lowered java"} & set(failed), old)
+
+    def test_capable_tokens_or_impersonating_threads_fail(self):
+        for old, new in (("lowered after token handles=0 capable=0", "lowered after token handles=1 capable=1"),
+                         ("lowered after threads=4 impersonating=0", "lowered after threads=4 impersonating=1"),
+                         ("lowered after threads=4 impersonating=0 errors=0", "lowered after threads=4 impersonating=0 errors=1"),
+                         ("lowered after effective capabilities=0", "lowered after effective capabilities=1"),
+                         ("lowered after thread=primary", "lowered after thread=win5")):
+            self.assertIn("lowered after", self.failed(replace=((old, new),)), old)
+
+    def test_jvm_mode_requires_load_winsock_revert_and_java_evidence(self):
+        for old, new in (("lowered jvm=loaded", "lowered jvm=load failed 5"), ("lowered winsock=0", "lowered winsock=10091")):
+            self.assertIn("lowered JVM load", self.failed(replace=((old, new),)))
+        self.assertIn("lowered revert", self.failed(replace=(("revert=ok", "revert=win5"),)))
+        code, log = lowered_log()
+        log = "".join(line + "\n" for line in log.splitlines() if not line.startswith("lowered java thread "))
+        with patch.object(suite, "clean", return_value=True):
+            rows = suite.lowered_rows("lowered", code, log)
+        self.assertIn(("lowered java thread", "FAIL"), [row[:2] for row in rows])
+
+    def test_lowered_denials_compare_with_the_control(self):
+        before = {**dict.fromkeys(suite.DENIALS, "open"), "registry profile": "open", "HKLM version": "open",
+                  "HKLM code page": "open", "environment": "open", **{k: v for k, v in suite.EXPECTED.items()
+                                                                     if k not in ("environment", "registry profile",
+                                                                                  "HKLM version", "HKLM code page")}}
+        lowered = {**{key: errors[0] for key, errors in suite.DENIALS.items()},
+                   "loopback": "SocketException:Unrecognized Windows Sockets error: 5: socket",
+                   "network": "SocketException:Unrecognized Windows Sockets error: 5: socket",
+                   "child": "CreateProcess error=367, blocked", **suite.EXPECTED,
+                   "registry profile": "win5", "HKLM version": "win5", "HKLM code page": "win5"}
+        with patch.dict(suite.os.environ, RENKAN_CLIPBOARD_FIXTURE="1"):
+            suite.compare_lowered(before, lowered)
+        self.assertEqual({status for _, status, _ in suite.results}, {"PASS"}, suite.results)
+        self.assertTrue(all(name.startswith("lowered ") for name, _, _ in suite.results))
+        for key, value in (("HKLM version", "open"), ("registry profile", "open"), ("secret", "open"),
+                           ("network", "SocketException:Unrecognized Windows Sockets error: 6: socket")):
+            suite.results.clear()
+            with patch.dict(suite.os.environ, RENKAN_CLIPBOARD_FIXTURE="1"):
+                suite.compare_lowered(before, {**lowered, key: value})
+            self.assertEqual(statuses(suite.results, "lowered " + key), ["FAIL"], key)
+
+    def test_job_evidence_labels_lowered_modes(self):
+        for mode, label in (("lowered", "Lowered"), ("lowered-native", "Lowered native")):
+            suite.results.clear()
+            suite.job_evidence(mode, lowered_log(mode)[1])
+            self.assertEqual(suite.results, [(label + " UI limits", "PASS", "UI=255"),
+                                             (label + " token", "PASS", "noAllAppPkg=1")])
+
+
 class TableTest(unittest.TestCase):
     def setUp(self):
         suite.results.clear()

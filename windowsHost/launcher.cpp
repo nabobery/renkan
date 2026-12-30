@@ -143,7 +143,15 @@ void copySurvey(const fs::path& directory) {
     std::cout.flush();
 }
 
-DWORD receive(Channel& data, const string& mode, ULONGLONG deadline) {
+bool loweredMode(const string& mode) {
+    return mode == "lowered" || mode == "lowered-native";
+}
+
+bool traceMode(const string& mode) {
+    return mode == "loader-trace" || mode == "loader-trace-registry";
+}
+
+DWORD receive(Channel& data, const string& mode, ULONGLONG deadline, string* text = nullptr) {
     DWORD header;
     require(data.transfer(false, &header, sizeof(header), deadline), "header timeout");
     DWORD length = _byteswap_ulong(header);
@@ -159,6 +167,7 @@ DWORD receive(Channel& data, const string& mode, ULONGLONG deadline) {
         if (byte != '\n' && (byte < ' ' || byte > '~')) byte = '?';
     }
     std::cout << result;
+    if (text) *text = result;
     return length;
 }
 
@@ -166,8 +175,12 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
               DWORD pid, HANDLE process, const fs::path& directory) {
     auto deadline = GetTickCount64() + (mode == "registry-survey" ? 90000 : 30000);
     require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
-    if (readOnlyStorage(mode)) receive(data, mode, deadline);
-    DWORD length = receive(data, mode, deadline);
+    if (readOnlyStorage(mode) || mode == "lowered") receive(data, mode, deadline);
+    string text;
+    DWORD length = receive(data, mode, deadline, &text);
+    while (traceMode(mode) && length && text.find("trace end\n") == string::npos) {
+        length = receive(data, mode, deadline, &text);
+    }
     if (!length) return;
     if (mode == "stall" || mode == "readonly-file") barrier(pid);
     if (mode == "timeout") {
@@ -195,13 +208,65 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
     }
 }
 
-void grantRegistryCanary(const string& request, PSID sid) {
+std::unique_ptr<void, decltype(&LocalFree)> registryReadSid() {
+    PSID *groups, *caps;
+    DWORD groupCount, capCount;
+    check(DeriveCapabilitySidsFromName(L"registryRead", &groups, &groupCount, &caps, &capCount),
+          "derive registryRead");
+    for (DWORD i = 0; i < groupCount; ++i) LocalFree(groups[i]);
+    LocalFree(groups);
+    std::unique_ptr<void, decltype(&LocalFree)> sid(nullptr, LocalFree);
+    if (capCount == 1) sid.reset(caps[0]);
+    else for (DWORD i = 0; i < capCount; ++i) LocalFree(caps[i]);
+    LocalFree(caps);
+    require(sid != nullptr, "registryRead SID");
+    return sid;
+}
+
+// Creates a volatile canary key under the fixture key with the given access list and a DWORD value of 42.
+HKEY createCanary(HKEY parent, const wchar_t* name, const wstring& acl) {
+    PSECURITY_DESCRIPTOR raw;
+    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &raw, nullptr),
+          "registry fixture ACL");
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+    SECURITY_ATTRIBUTES security{sizeof(security), raw, FALSE};
+    DWORD disposition;
+    HKEY key;
+    auto status = RegCreateKeyExW(parent, name, 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE | KEY_CREATE_SUB_KEY,
+                                  acl.empty() ? nullptr : &security, &key, &disposition);
+    require(!status, "create registry fixture", status);
+    if (disposition != REG_CREATED_NEW_KEY) {
+        RegCloseKey(key);
+        require(false, "registry fixture exists");
+    }
+    const DWORD canary = 42;
+    status = RegSetValueExW(key, L"Canary", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&canary), sizeof(canary));
+    if (status) RegCloseKey(key);
+    require(!status, "write registry fixture", status);
+    return key;
+}
+
+// Adds canaries that only a token holding registryRead can read: one key granted to the capability and a child
+// that inherits the grant. They stand in for the system and user keys the capability opens.
+void grantReadableCanaries(HKEY root, const wstring& owner) {
+    auto capability = registryReadSid();
+    auto acl = L"D:P(A;CI;KA;;;" + owner + L")(A;CI;KR;;;" + sidText(capability.get()) + L")";
+    std::unique_ptr<HKEY__, decltype(&RegCloseKey)> readable(createCanary(root, L"Readable", acl), RegCloseKey);
+    RegCloseKey(createCanary(readable.get(), L"Child", L""));
+    std::cout << "readable canaries=2\n";
+}
+
+wstring fixtureId(const string& request) {
     const string prefix = "check\nrenkan.test.";
     require(request.compare(0, prefix.size(), prefix) == 0, "fixture label");
     auto id = request.substr(prefix.size(), 32);
     require(id.size() == 32 && id.find_first_not_of("0123456789abcdef") == string::npos &&
             request.at(prefix.size() + id.size()) == '\n', "fixture ID");
-    auto path = L"Software\\Renkan-probe-" + wstring(id.begin(), id.end());
+    return wstring(id.begin(), id.end());
+}
+
+void grantRegistryCanary(const string& request, PSID sid, bool readable) {
+    auto path = L"Software\\Renkan-probe-" + fixtureId(request);
     HKEY root;
     auto status = RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_CREATE_SUB_KEY, &root);
     require(!status, "open registry fixture", status);
@@ -224,6 +289,7 @@ void grantRegistryCanary(const string& request, PSID sid) {
     const DWORD canary = 42;
     status = RegSetValueExW(key, L"Canary", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&canary), sizeof(canary));
     require(!status, "write registry fixture", status);
+    if (readable) grantReadableCanaries(root, owner);
 }
 
 fs::path storageFixture(PSID sid, const wstring& name, bool profileless) {
@@ -239,6 +305,72 @@ fs::path storageFixture(PSID sid, const wstring& name, bool profileless) {
     return folder;
 }
 
+// Returns an impersonation token for the session's container that holds registryRead. Windows builds it for a
+// second suspended process created exactly like the helper, which never runs and is terminated at once.
+Handle impersonationToken(const fs::path& exe, const fs::path& cwd, wstring env, PSID sid, PSID capability) {
+    auto job = own(CreateJobObjectW(nullptr, nullptr), "token job");
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    check(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)),
+          "token job limits");
+    SID_AND_ATTRIBUTES cap{capability, SE_GROUP_ENABLED};
+    SECURITY_CAPABILITIES security{sid, &cap, 1, 0};
+    HANDLE owner = job.get();
+    DWORD policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    DWORD optOut = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    Attributes attrs(4);
+    attrs.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, security);
+    attrs.add(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, policy);
+    attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, owner);
+    attrs.add(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, optOut);
+    STARTUPINFOEXW info{};
+    info.StartupInfo.cb = sizeof(info);
+    info.lpAttributeList = attrs.list;
+    wchar_t command[] = L"bootstrap.exe";
+    PROCESS_INFORMATION pi{};
+    check(CreateProcessW(exe.c_str(), command, nullptr, nullptr, FALSE, DETACHED_PROCESS | CREATE_SUSPENDED |
+              CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),
+              &info.StartupInfo, &pi), "create token source");
+    Handle process(pi.hProcess), thread(pi.hThread);
+    HANDLE raw = nullptr;
+    BOOL opened = OpenProcessToken(pi.hProcess, TOKEN_DUPLICATE | TOKEN_QUERY, &raw);
+    DWORD error = GetLastError();
+    check(TerminateProcess(pi.hProcess, 78), "terminate token source");
+    require(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "wait for token source");
+    if (!opened) require(false, "open token source", error);
+    Handle source(raw);
+    HANDLE copy;
+    check(DuplicateTokenEx(raw, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation,
+                           &copy), "duplicate impersonation token");
+    return Handle(copy);
+}
+
+// Sets the impersonation token on the helper's suspended initial thread and reads back what Windows applied.
+// Windows can silently lower an impersonation it does not allow to identification level, so the level is checked.
+void impersonate(HANDLE thread, HANDLE token, PSID sid, PSID capability) {
+    HANDLE target = thread;
+    check(SetThreadToken(&target, token), "set thread token");
+    HANDLE raw;
+    check(OpenThreadToken(thread, TOKEN_QUERY, TRUE, &raw), "open thread token");
+    Handle applied(raw);
+    auto level = tokenInfo(raw, TokenImpersonationLevel);
+    auto container = tokenInfo(raw, TokenAppContainerSid);
+    auto capabilities = tokenInfo(raw, TokenCapabilities);
+    auto il = tokenInfo(raw, TokenIntegrityLevel);
+    auto value = *reinterpret_cast<SECURITY_IMPERSONATION_LEVEL*>(level.data());
+    auto applySid = reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(container.data())->TokenAppContainer;
+    auto caps = reinterpret_cast<TOKEN_GROUPS*>(capabilities.data());
+    auto integrity = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid;
+    std::cout << "impersonation level=" << value << " capabilities=" << caps->GroupCount << "\n";
+    require(value == SecurityImpersonation, "impersonation level", value);
+    require(applySid && EqualSid(applySid, sid) && IsWellKnownSid(integrity, WinLowLabelSid), "impersonation token");
+    require(caps->GroupCount == 1 && EqualSid(caps->Groups[0].Sid, capability) &&
+            (caps->Groups[0].Attributes & SE_GROUP_ENABLED), "impersonation capability");
+    std::cout << "impersonation ";
+    verifyPackageOptOut(raw, true);
+}
+
 void launch(const fs::path& directory, PSID sid, const string& mode, string request) {
     auto job = makeJob(mode);
     Channel control(job.get(), true), data(job.get(), false);
@@ -246,17 +378,8 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     SID_AND_ATTRIBUTES cap{};
     const bool lpac = mode != "check";
     std::unique_ptr<void, decltype(&LocalFree)> registrySid(nullptr, LocalFree);
-    if (lpac && mode != "lpac-empty") {
-        PSID *groups, *caps;
-        DWORD groupCount, capCount;
-        check(DeriveCapabilitySidsFromName(L"registryRead", &groups, &groupCount, &caps, &capCount),
-              "derive registryRead");
-        for (DWORD i = 0; i < groupCount; ++i) LocalFree(groups[i]);
-        LocalFree(groups);
-        if (capCount == 1) registrySid.reset(caps[0]);
-        else for (DWORD i = 0; i < capCount; ++i) LocalFree(caps[i]);
-        LocalFree(caps);
-        require(registrySid != nullptr, "registryRead SID");
+    if (lpac && mode != "lpac-empty" && mode != "loader-trace") registrySid = registryReadSid();
+    if (registrySid && !loweredMode(mode)) {
         cap = {registrySid.get(), SE_GROUP_ENABLED};
         security.Capabilities = &cap;
         security.CapabilityCount = 1;
@@ -299,6 +422,17 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         }
     }
     if (mode == "jvm-diagnostic") env += wstring(L"RENKAN_PROBE_BAD_OPTION=1") + L'\0';
+    if (loweredMode(mode)) {
+        env += wstring(L"RENKAN_PROBE_LOWERED=") + (mode == "lowered" ? L"jvm" : L"native") + L'\0';
+        env += L"RENKAN_PROBE_CANARY=" + fixtureId(request) + L'\0';
+    }
+    if (traceMode(mode)) {
+        env += wstring(L"RENKAN_PROBE_TRACE=1") + L'\0';
+        wchar_t deny[1024];
+        auto size = GetEnvironmentVariableW(L"RENKAN_TRACE_DENY", deny, 1024);
+        require(size < 1024, "trace deny path");
+        if (size) env += L"RENKAN_PROBE_TRACE_DENY=" + wstring(deny, size) + L'\0';
+    }
     env += wstring(L"SystemRoot=") + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
            + L"TMP=" + cwd.wstring() + L'\0' + L"USERPROFILE=" + cwd.wstring() + L'\0';
     wchar_t command[] = L"bootstrap.exe";
@@ -309,6 +443,8 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     if (mode == "readonly-profileless") {
         require(fs::is_regular_file(exe) && fs::is_directory(cwd), "missing profileless launch paths");
     }
+    Handle lowering;
+    if (loweredMode(mode)) lowering = impersonationToken(exe, cwd, env, sid, registrySid.get());
     PROCESS_INFORMATION pi{};
     check(CreateProcessW(exe.c_str(), command, nullptr, nullptr, TRUE, DETACHED_PROCESS | CREATE_SUSPENDED |
               CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),
@@ -318,6 +454,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         require(mode != "blocked", "executable lock ignored");
         inject(mode, "assignment");
         verify(pi.hProcess, owner, sid, pipes[0], pipes[1], cap.Sid, lpac);
+        if (lowering) impersonate(pi.hThread, lowering.get(), sid, registrySid.get());
         data.child.reset();
         control.child.reset();
         if (mode == "suspended" || mode == "sid-suspended") barrier(pi.dwProcessId);
@@ -354,7 +491,7 @@ int wmain(int argc, wchar_t** argv) try {
     auto sessions = root / "sessions";
     fs::create_directory(sessions);
     recover(sessions);
-    bool fixture = mode == "check" || mode == "lpac";
+    bool fixture = mode == "check" || mode == "lpac" || loweredMode(mode);
     require(argc == (fixture ? 3 : 2), "unexpected arguments");
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
@@ -362,7 +499,8 @@ int wmain(int argc, wchar_t** argv) try {
             mode == "after-reply" || readOnlyStorage(mode) || mode == "sid-suspended" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "jvm-diagnostic" || mode == "unframed" || mode == "crash" || mode == "lpac-empty" ||
-            mode == "printing" || mode == "blocked" || mode == "registry-survey", "unknown probe");
+            mode == "printing" || mode == "blocked" || mode == "registry-survey" || traceMode(mode),
+            "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
     if (readOnlyStorage(mode)) request = "readonly\n";
     if (fixture) {
@@ -378,7 +516,7 @@ int wmain(int argc, wchar_t** argv) try {
     privateDirectory(session);
     try {
         auto sid = prepare(root, session, mode);
-        if (fixture) grantRegistryCanary(request, sid.get());
+        if (fixture) grantRegistryCanary(request, sid.get(), loweredMode(mode));
         launch(session, sid.get(), mode, request);
     } catch (...) {
         cleanup(session);
