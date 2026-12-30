@@ -23,13 +23,18 @@ class EvidenceTest(unittest.TestCase):
         })
 
     def test_job_readback_distinguishes_tokens_before_resume(self):
-        for mode, flags in (("check", "LPAC=0 allPackages=1"), ("lpac", "LPAC=1 allPackages=0")):
+        for mode, flags in (("check", "allPackages=1"), ("lpac", "allPackages=0")):
             log = f"job flags=1 UI=255\n{flags}\nresumed\n"
             suite.job_evidence(mode, log)
+            self.assertEqual(suite.results[-1][1:], ("PASS", flags))
             suite.job_evidence("check" if mode == "lpac" else "lpac", log)
             suite.job_evidence(mode, "job flags=1 UI=6\nresumed\n" + flags)
             self.assertEqual([status for _, status, _ in suite.results[-6:]],
                              ["PASS", "PASS", "PASS", "FAIL", "FAIL", "FAIL"])
+
+    def test_missing_group_readback_fails_even_with_the_full_ui_mask(self):
+        suite.job_evidence("lpac", "job flags=9736 UI=255\ngroups S-1-1-0\nrefused: query LPAC 87\n")
+        self.assertEqual(suite.results, [("LPAC UI limits", "PASS", "UI=255"), ("LPAC token", "FAIL", "missing")])
 
     def test_scratch_reports_first_poll_and_final_file_separately(self):
         log = ("write limit exceeded at 1200000 bytes\nwrite limit exceeded at 1600000 bytes\n"

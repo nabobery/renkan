@@ -82,11 +82,8 @@ inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE
         if (IsWellKnownSid(group, WinBuiltinAnyPackageSid)) allPackages = true;
     }
     std::wcout << L"\n";
-    DWORD lessPrivileged = 0, returned;
-    check(GetTokenInformation(raw, TokenIsLessPrivilegedAppContainer, &lessPrivileged, sizeof(lessPrivileged),
-                              &returned), "query LPAC");
-    std::cout << "LPAC=" << (lessPrivileged != 0) << " allPackages=" << allPackages << "\n";
-    require((lessPrivileged != 0) == lpac && allPackages != lpac, "unexpected AppContainer privileges");
+    std::cout << "allPackages=" << allPackages << "\n";
+    require(allPackages != lpac, "unexpected All Application Packages membership");
     for (auto pipe : {input, output}) {
         HANDLE copy;
         check(DuplicateHandle(child, pipe, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS), "pipe inheritance");

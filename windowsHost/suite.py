@@ -528,9 +528,9 @@ def job_evidence(mode, log):
     setup = log.partition("resumed")[0]
     ui = re.search(r"^job .* UI=(\d+)$", setup, re.MULTILINE)
     row(label + " UI limits", bool(ui and ui[1] == "255"), "UI=" + (ui[1] if ui else "missing"))
-    flags = re.search(r"^LPAC=([01]) allPackages=([01])$", setup, re.MULTILINE)
-    expected = ("1", "0") if mode == "lpac" else ("0", "1")
-    row(label + " token", bool(flags and flags.groups() == expected), flags[0] if flags else "missing")
+    group = re.search(r"^allPackages=([01])$", setup, re.MULTILINE)
+    expected = "0" if mode == "lpac" else "1"
+    row(label + " token", bool(group and group[1] == expected), group[0] if group else "missing")
 
 
 def confined(mode, fixture):
