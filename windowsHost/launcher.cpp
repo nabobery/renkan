@@ -41,6 +41,7 @@ struct Channel {
         BYTE* bytes = static_cast<BYTE*>(data);
         while (size) {
             if (GetTickCount64() >= deadline) return false;
+            if (send) require(withinBudget(), "write limit or accounting unavailable");
             OVERLAPPED op{};
             op.hEvent = event.get();
             DWORD done;
@@ -56,7 +57,7 @@ struct Channel {
                 }
                 check(GetOverlappedResult(parent.get(), &op, &done, FALSE), "pipe completion");
             }
-            require(withinBudget(), "write limit or accounting unavailable");
+            if (!send) require(withinBudget(), "write limit or accounting unavailable");
             require(done && done <= size, "short transfer");
             size -= done;
             bytes += done;
@@ -155,7 +156,8 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
             std::cout << "reply acknowledged\n";
         }
         DWORD exitWait = mode == "crash" ? 30000 : 5000;
-        require(WaitForSingleObject(process, exitWait) == WAIT_OBJECT_0, "exit timeout");
+        require(data.wait(process, GetTickCount64() + exitWait), "exit timeout or write limit");
+        require(data.withinBudget(), "write limit or accounting unavailable");
         DWORD status;
         check(GetExitCodeProcess(process, &status), "read exit");
         require(status == (mode == "crash" ? 1u : 0u), "unexpected probe exit", status);
