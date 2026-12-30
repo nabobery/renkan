@@ -3,6 +3,8 @@
 #include <winternl.h>
 #include <tlhelp32.h>
 #include <sddl.h>
+#include <algorithm>
+#include <cstddef>
 #include <map>
 #include <string>
 #include <vector>
@@ -40,6 +42,25 @@ inline LSTATUS guardedCanary(HKEY key, DWORD& value) {
     }
 }
 
+inline BOOL guardedTokenInfo(HANDLE token, TOKEN_INFORMATION_CLASS kind, void* buffer, DWORD size) {
+    __try {
+        DWORD length;
+        return GetTokenInformation(token, kind, buffer, size, &length);
+    } __except (vanished(GetExceptionCode())) {
+        return FALSE;
+    }
+}
+
+// Reads a handle's flags. An unused handle value then fails with ERROR_INVALID_HANDLE instead of raising.
+inline BOOL guardedHandleInformation(HANDLE handle, DWORD& flags) {
+    __try {
+        return GetHandleInformation(handle, &flags);
+    } __except (vanished(GetExceptionCode())) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+}
+
 inline BOOL guardedClose(HANDLE handle) {
     __try {
         return CloseHandle(handle);
@@ -60,40 +81,60 @@ struct HandleSnapshot {
     HandleEntry entries[1];
 };
 
-// Lists this process's handles whose object type has the given name, or returns false if Windows refuses.
-inline bool handles(const wchar_t* type, std::vector<HANDLE>& found) {
+constexpr size_t maxHandleBuffer = 4 * 1024 * 1024;
+
+// Returns the next buffer size for a handle snapshot Windows said needs `needed` bytes, or 0 past the limit.
+inline size_t grownSize(size_t current, ULONG needed) {
+    size_t fit = size_t(needed) + 4096;
+    if (fit > maxHandleBuffer || current >= maxHandleBuffer) return 0;
+    return (std::min)((std::max)(fit, current * 2), maxHandleBuffer);
+}
+
+// Picks the handles of the named type from a ProcessHandleInformation snapshot of `size` bytes. typeOf queries
+// a handle's type like NtQueryObject(ObjectTypeInformation). A handle another thread closed during the scan is
+// skipped. Returns false if the snapshot does not fit its buffer or any other query fails.
+template <class TypeOf>
+bool matchHandles(const BYTE* data, size_t size, const wchar_t* type, TypeOf typeOf, std::vector<HANDLE>& found) {
     found.clear();
-    std::vector<BYTE> buffer(64 * 1024);
-    NTSTATUS status;
-    for (;;) {
-        ULONG needed = 0;
-        status = NtQueryInformationProcess(GetCurrentProcess(), PROCESSINFOCLASS(processHandleInformation),
-                                           buffer.data(), ULONG(buffer.size()), &needed);
-        if (status != lengthMismatch) break;
-        if (needed > 4 * 1024 * 1024) return false;
-        buffer.resize(needed + 4096);
-    }
-    if (status < 0) return false;
-    auto snapshot = reinterpret_cast<HandleSnapshot*>(buffer.data());
+    constexpr size_t header = offsetof(HandleSnapshot, entries);
+    if (size < header) return false;
+    auto snapshot = reinterpret_cast<const HandleSnapshot*>(data);
+    if (snapshot->count > (size - header) / sizeof(HandleEntry)) return false;
     std::map<ULONG, bool> matches;
     for (ULONG_PTR i = 0; i < snapshot->count; ++i) {
         const auto& entry = snapshot->entries[i];
         auto known = matches.find(entry.type);
         if (known == matches.end()) {
             alignas(8) BYTE info[1024];
-            bool match = false;
-            if (guardedType(entry.value, info, sizeof(info)) >= 0) {
-                const auto& name = reinterpret_cast<PUBLIC_OBJECT_TYPE_INFORMATION*>(info)->TypeName;
-                match = name.Length == wcslen(type) * sizeof(wchar_t) &&
-                        wmemcmp(name.Buffer, type, name.Length / sizeof(wchar_t)) == 0;
-            } else {
-                continue;
-            }
+            NTSTATUS status = typeOf(entry.value, info, ULONG(sizeof(info)));
+            if (status == NTSTATUS(invalidHandle)) continue;
+            if (status < 0) return false;
+            const auto& name = reinterpret_cast<PUBLIC_OBJECT_TYPE_INFORMATION*>(info)->TypeName;
+            bool match = name.Length == wcslen(type) * sizeof(wchar_t) &&
+                         wmemcmp(name.Buffer, type, name.Length / sizeof(wchar_t)) == 0;
             known = matches.emplace(entry.type, match).first;
         }
         if (known->second) found.push_back(entry.value);
     }
     return true;
+}
+
+// Lists this process's handles whose object type has the given name, or returns false if Windows refuses.
+inline bool handles(const wchar_t* type, std::vector<HANDLE>& found) {
+    found.clear();
+    std::vector<BYTE> buffer(64 * 1024);
+    NTSTATUS status = lengthMismatch;
+    for (int attempt = 0; attempt < 8 && status == lengthMismatch; ++attempt) {
+        ULONG needed = 0;
+        status = NtQueryInformationProcess(GetCurrentProcess(), PROCESSINFOCLASS(processHandleInformation),
+                                           buffer.data(), ULONG(buffer.size()), &needed);
+        if (status != lengthMismatch) break;
+        auto next = grownSize(buffer.size(), needed);
+        if (!next) return false;
+        buffer.resize(next);
+    }
+    if (status < 0) return false;
+    return matchHandles(buffer.data(), buffer.size(), type, guardedType, found);
 }
 
 inline std::string win(LSTATUS status) {
@@ -198,35 +239,52 @@ inline unsigned effectiveCapabilities() {
     return reinterpret_cast<TOKEN_GROUPS*>(buffer)->GroupCount;
 }
 
-// Counts this process's threads that still impersonate. A thread whose token cannot be checked counts as an error.
-inline std::string threads() {
-    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return "win" + std::to_string(GetLastError());
-    THREADENTRY32 entry{sizeof(entry)};
+struct ThreadScan {
+    DWORD error = 0;
     unsigned count = 0, impersonating = 0, errors = 0;
+};
+
+// Counts this process's threads that still impersonate. A thread whose token cannot be checked counts as an error.
+// error is set when Windows gave no thread snapshot.
+inline ThreadScan threadScan() {
+    ThreadScan scan;
+    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        scan.error = GetLastError();
+        return scan;
+    }
+    THREADENTRY32 entry{sizeof(entry)};
     for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
         if (entry.th32OwnerProcessID != GetCurrentProcessId()) continue;
-        ++count;
+        ++scan.count;
         HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
         if (!thread) {
-            ++errors;
+            ++scan.errors;
             continue;
         }
         HANDLE token;
         // Windows reports a missing token before checking access, so a denial still shows a token is present.
         if (OpenThreadToken(thread, TOKEN_QUERY, TRUE, &token)) {
-            ++impersonating;
+            ++scan.impersonating;
             CloseHandle(token);
         } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-            ++impersonating;
+            ++scan.impersonating;
         } else if (GetLastError() != ERROR_NO_TOKEN) {
-            ++errors;
+            ++scan.errors;
         }
         CloseHandle(thread);
     }
+    DWORD end = GetLastError();
+    if (end != ERROR_NO_MORE_FILES) scan.error = end ? end : ERROR_GEN_FAILURE;
     CloseHandle(snapshot);
-    return std::to_string(count) + " impersonating=" + std::to_string(impersonating) +
-           " errors=" + std::to_string(errors);
+    return scan;
+}
+
+inline std::string threads() {
+    auto scan = threadScan();
+    if (scan.error) return "win" + std::to_string(scan.error);
+    return std::to_string(scan.count) + " impersonating=" + std::to_string(scan.impersonating) +
+           " errors=" + std::to_string(scan.errors);
 }
 
 // Reports whether a handle value still names a registry key in this process's handle table. Using a closed
@@ -240,28 +298,90 @@ inline std::string held(HANDLE value) {
     return "closed";
 }
 
+// The handles of one type in this process. listed is false when Windows refused to list them. matched counts
+// the handles that pass the scan's own test: a readable canary for keys, a capability for tokens.
+struct HandleScan {
+    bool listed = false;
+    size_t count = 0;
+    unsigned matched = 0;
+};
+
 // Tries to read the synthetic canary value through every registry handle this process holds.
-inline std::string heldKeys() {
+inline HandleScan keyScan() {
+    HandleScan scan;
     std::vector<HANDLE> keys;
-    if (!handles(L"Key", keys)) return "unavailable";
-    unsigned readable = 0;
+    if (!handles(L"Key", keys)) return scan;
+    scan.listed = true;
+    scan.count = keys.size();
     for (auto key : keys) {
-        if (!readCanary(static_cast<HKEY>(key))) ++readable;
+        if (!readCanary(static_cast<HKEY>(key))) ++scan.matched;
     }
-    return std::to_string(keys.size()) + " readable=" + std::to_string(readable);
+    return scan;
+}
+
+// Counts token handles that carry any capability. A token whose capabilities cannot be read counts as carrying one.
+inline HandleScan tokenScan() {
+    HandleScan scan;
+    std::vector<HANDLE> tokens;
+    if (!handles(L"Token", tokens)) return scan;
+    scan.listed = true;
+    scan.count = tokens.size();
+    for (auto token : tokens) {
+        alignas(8) BYTE buffer[4096];
+        if (!guardedTokenInfo(token, TokenCapabilities, buffer, sizeof(buffer)) ||
+            reinterpret_cast<TOKEN_GROUPS*>(buffer)->GroupCount) ++scan.matched;
+    }
+    return scan;
+}
+
+inline std::string heldKeys() {
+    auto scan = keyScan();
+    if (!scan.listed) return "unavailable";
+    return std::to_string(scan.count) + " readable=" + std::to_string(scan.matched);
 }
 
 inline std::string tokenHandles() {
-    std::vector<HANDLE> tokens;
-    if (!handles(L"Token", tokens)) return "unavailable";
-    unsigned capable = 0;
-    for (auto token : tokens) {
-        alignas(8) BYTE buffer[4096];
-        DWORD size;
-        if (!GetTokenInformation(token, TokenCapabilities, buffer, sizeof(buffer), &size) ||
-            reinterpret_cast<TOKEN_GROUPS*>(buffer)->GroupCount) ++capable;
-    }
-    return std::to_string(tokens.size()) + " capable=" + std::to_string(capable);
+    auto scan = tokenScan();
+    if (!scan.listed) return "unavailable";
+    return std::to_string(scan.count) + " capable=" + std::to_string(scan.matched);
+}
+
+// What remains reachable on the calling thread and in the process after lowering.
+struct Remaining {
+    bool primary = false;
+    unsigned capabilities = ~0u;
+    HandleScan keys, tokens;
+    ThreadScan threads;
+};
+
+inline Remaining remaining() {
+    return {thread() == "primary", effectiveCapabilities(), keyScan(), tokenScan(), threadScan()};
+}
+
+// The results the helper must have before it may create the VM. winsock is WSAStartup's result, or -1.
+struct Gate {
+    bool reverted = false, closed = false, jvmRequired = false, jvmLoaded = false;
+    int winsock = -1;
+    Remaining after;
+};
+
+// Names every reason the gate refuses, comma separated, or returns an empty string when it permits.
+inline std::string refusals(const Gate& gate) {
+    std::string reasons;
+    auto refuse = [&](bool failed, const char* reason) {
+        if (failed) reasons += (reasons.empty() ? "" : ",") + std::string(reason);
+    };
+    refuse(!gate.reverted, "revert");
+    refuse(!gate.closed, "close");
+    refuse(!gate.after.primary || gate.after.capabilities != 0, "token");
+    const auto& after = gate.after;
+    refuse(!after.keys.listed || after.keys.count, "key handles");
+    refuse(!after.tokens.listed || after.tokens.matched, "token handles");
+    refuse(after.threads.error || after.threads.errors || after.threads.impersonating || !after.threads.count,
+           "threads");
+    refuse(gate.jvmRequired && !gate.jvmLoaded, "jvm");
+    refuse(gate.jvmRequired && gate.winsock != 0, "winsock");
+    return reasons;
 }
 
 // Reports what this thread can reach. Lines start with the prefix and hold name=outcome pairs.
@@ -290,7 +410,8 @@ inline std::string closeKeys(bool& complete) {
     std::vector<HANDLE> keys;
     if (!handles(L"Key", keys)) return "registry handles=unavailable\n";
     long long found = keys.size();
-    for (auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_CLASSES_ROOT, HKEY_USERS, HKEY_CURRENT_CONFIG}) {
+    for (auto root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_CLASSES_ROOT, HKEY_USERS, HKEY_CURRENT_CONFIG,
+                      HKEY_CURRENT_USER_LOCAL_SETTINGS}) {
         RegCloseKey(root);
     }
     if (!handles(L"Key", keys)) return "registry handles=unavailable\n";

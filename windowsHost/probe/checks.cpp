@@ -284,7 +284,7 @@ extern "C" JNIEXPORT jint JNICALL Java_Probe_preferences(JNIEnv* env, jclass, js
 
 extern "C" JNIEXPORT jint JNICALL Java_Probe_inherited(JNIEnv*, jclass, jlong handle) {
     DWORD flags;
-    if (!GetHandleInformation(reinterpret_cast<HANDLE>(handle), &flags) || !(flags & HANDLE_FLAG_INHERIT))
+    if (!lower::guardedHandleInformation(reinterpret_cast<HANDLE>(handle), flags) || !(flags & HANDLE_FLAG_INHERIT))
         return ERROR_INVALID_HANDLE;
     return SetEvent(reinterpret_cast<HANDLE>(handle)) ? ERROR_SUCCESS : GetLastError();
 }

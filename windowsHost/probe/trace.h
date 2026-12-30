@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <sddl.h>
+#include <atomic>
 #include <cstring>
 #include <string>
 
@@ -27,7 +28,7 @@ inline std::wstring* entries;
 inline std::wstring* user;
 inline std::wstring* container;
 inline std::wstring* deny;
-inline unsigned denied;
+inline std::atomic<unsigned> denied{0};
 
 inline std::wstring keyName(HANDLE key) {
     alignas(8) BYTE buffer[2048];

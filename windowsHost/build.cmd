@@ -24,7 +24,7 @@ if not exist "%out%\image\bin\java.exe" (
 "%RENKAN_JDK%\bin\javac" %opts% -encoding UTF-8 -d "%out%\classes" windowsHost\probe\Probe.java || exit /b 1
 "%RENKAN_JDK%\bin\jar" %opts% --create --file "%out%\image\probe.jar" -C "%out%\classes" Probe.class || exit /b 1
 set "flags=/nologo /std:c++17 /EHsc /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE /Fo%out%\"
-cl %flags% windowsHost\test_native.cpp /Fe%out%\test_native.exe || exit /b 1
+cl %flags% windowsHost\test_native.cpp /Fe%out%\test_native.exe /link advapi32.lib ntdll.lib || exit /b 1
 "%out%\test_native.exe" || exit /b 1
 cl %flags% /LD /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\checks.cpp /Fe%out%\image\checks.dll /link /IMPLIB:%out%\checks.lib user32.lib advapi32.lib ntdll.lib || exit /b 1
 cl %flags% /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\bootstrap.cpp /Fe%out%\image\bin\bootstrap.exe /link wer.lib advapi32.lib ntdll.lib || exit /b 1
