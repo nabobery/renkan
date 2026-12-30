@@ -23,7 +23,7 @@ Nothing is closed by force while a lock is held.
 
 ## Consequences
 
-Quitting while the database is still opening no longer waits for an admitted action, which can't end before the open does. A link that reached the writer still finishes before the database closes. A change to the library's organization accepted before closing still waits for the open, because it is saved even when the database opens only during closing. The amendment below says what that wait costs. Queued changes are now waited for before the link rather than after it. They don't depend on the link, so neither order loses one. `LibraryShutdownTest` covers an action admitted while the database never opens, and an edit accepted while it opens beside an admitted action.
+Quitting while the database is still opening no longer waits for an admitted action, which can't end before the open does. A link that reached the writer still finishes before the database closes. A change to the library's organization accepted before closing still waits for the open, because it is attempted even when the database opens only during closing, and closing waits for that write. The amendment below says what that wait costs. Queued changes are now waited for before the link rather than after it. They don't depend on the link, so neither order loses one. `LibraryShutdownTest` covers an action admitted while the database never opens, and an edit accepted while it opens beside an admitted action.
 
 ## Amendment: what holds closing while the library opens
 
