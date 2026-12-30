@@ -168,6 +168,13 @@ inline void removeEntry(HANDLE entry, const wstring& name) {
         std::cout << "session dump found\n";
     }
     require(((attributes(entry) ^ flags) & FILE_ATTRIBUTE_REPARSE_POINT) == 0, "session entry changed");
+    if (flags & FILE_ATTRIBUTE_READONLY) {
+        FILE_DISPOSITION_INFO_EX remove{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                                        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+        check(SetFileInformationByHandle(entry, FileDispositionInfoEx, &remove, sizeof(remove)),
+              "remove read-only session entry");
+        return;
+    }
     FILE_DISPOSITION_INFO remove{TRUE};
     check(SetFileInformationByHandle(entry, FileDispositionInfo, &remove, sizeof(remove)), "remove session entry");
 }
