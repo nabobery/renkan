@@ -38,9 +38,10 @@ compose.desktop {
                 // Per user, so installing needs no administrator. Windows Installer cannot upgrade a per-user install
                 // to a per-machine one or back, so this stays as released. See ADR 0045.
                 perUserInstall = true
-                // Under %LOCALAPPDATA%\Programs, apart from the library in %LOCALAPPDATA%\Renkan. A forward slash, because
-                // jpackage reads Compose's quoted argument file with backslash as an escape, so "Programs\\Renkan" would become ProgramsRenkan.
-                installationPath = "Programs/Renkan"
+                // %LOCALAPPDATA%\RenkanApp, one level deep, because a per-user jpackage MSI cleans up only the folders inside the
+                // app, and Windows Installer validation (ICE64) rejects any other folder it creates in the user profile. Never the
+                // library's %LOCALAPPDATA%\Renkan: uninstalling deletes everything in the install folder.
+                installationPath = "RenkanApp"
                 // No folder choice, so the installer never offers a folder this user cannot write to.
                 dirChooser = false
                 menu = true

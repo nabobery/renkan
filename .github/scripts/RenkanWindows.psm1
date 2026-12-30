@@ -148,7 +148,7 @@ function Get-RenkanDataDirectory { Join-Path $env:LOCALAPPDATA 'Renkan' }
 
 # Where the MSI installs the app for the current user: Compose's windows { installationPath } under the folder that
 # Windows Installer calls LocalAppDataFolder, %LOCALAPPDATA%.
-function Get-RenkanInstallDirectory { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Renkan' }
+function Get-RenkanInstallDirectory { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'RenkanApp' }
 
 # The Start menu group the MSI adds for the current user, from Compose's windows { menuGroup }.
 function Get-RenkanMenuGroup { Join-Path ([Environment]::GetFolderPath('Programs')) 'Renkan' }
