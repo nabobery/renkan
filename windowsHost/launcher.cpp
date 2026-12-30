@@ -144,7 +144,7 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
         if (byte != '\n' && (byte < ' ' || byte > '~')) byte = '?';
     }
     std::cout << result;
-    if (mode == "stall") barrier(pid);
+    if (mode == "stall" || mode == "readonly-file") barrier(pid);
     if (mode == "timeout") {
         require(!data.transfer(false, &header, sizeof(header), GetTickCount64() + 200), "unexpected data");
         std::cout << "cancelled read\n";
@@ -285,7 +285,8 @@ int wmain(int argc, wchar_t** argv) try {
     require(argc == (fixture ? 3 : 2), "unexpected arguments");
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
-            mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "fail-profile" ||
+            mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
+            mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";

@@ -315,6 +315,21 @@ def parent_death(mode, report=True):
             parent.wait(timeout=5)
 
 
+def readonly_file_test():
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        canary = Path(directory) / "parent"
+        canary.write_bytes(b"parent")
+        parent_death("readonly-file")
+        session, = (ROOT / "sessions").iterdir()
+        marker = session / "読" / "previous"
+        readonly = bool(marker.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+        code, log = launch("recover")
+        passed = (readonly and not code and "recovered" in log and not marker.exists()
+                  and clean() and canary.read_bytes() == b"parent")
+        row("read-only file recovery", passed, "read-only marker removed, parent intact" if passed
+            else f"read-only={readonly}, {log[-200:]}")
+
+
 def junction_test():
     directory = ROOT / "junction-canary"
     directory.mkdir()
@@ -464,6 +479,7 @@ def lifecycle():
         code, log = launch("normal")
         row("recover " + mode, not code and "fresh=true" in log
             and not leftovers[0].exists() and not profile.exists() and clean())
+    readonly_file_test()
 
 
 def timing(log):

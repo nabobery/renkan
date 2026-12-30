@@ -107,6 +107,7 @@ public final class Probe {
         record("environment", System.getenv("RENKAN_PARENT") == null ? "clean" : "open");
         Files.writeString(Path.of("previous"), UUID.randomUUID().toString(), StandardOpenOption.CREATE_NEW);
         record("fresh", "true");
+        if (mode.equals("readonly-file")) Files.setAttribute(Path.of("previous"), "dos:readonly", true);
         if (mode.equals("check")) check(in);
         if (mode.equals("crash")) record("crash", "armed");
         if (mode.equals("junction")) win32("junction", junction());
@@ -122,6 +123,8 @@ public final class Probe {
         if (!mode.equals("oversize")) out.write(data);
         out.flush();
         if (mode.equals("crash")) crash();
-        if (mode.equals("oversize") || mode.equals("stall") || mode.equals("scratch")) in.read();
+        if (mode.equals("oversize") || mode.equals("stall") || mode.equals("scratch") || mode.equals("readonly-file")) {
+            in.read();
+        }
     }
 }
