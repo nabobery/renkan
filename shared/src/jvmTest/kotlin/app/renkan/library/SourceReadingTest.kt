@@ -918,6 +918,32 @@ class SourceReadingTest {
     }
 
     @Test
+    fun aLayoutChosenForATitleOutsideTheLibraryShowsInItsReaderWindowUntilSavedAndAfter() = sourceTest {
+        val app = app(multipleReaders = true)
+        val source = app.addSource(secrets)
+        app.addedChapters(source)
+        val added = app.state { it.editions.isNotEmpty() }.editions.single().id
+        val outside = app.gateway.keepForReading(app.gateway.chapters(source, ListedTitle("/other", "Other")), "/1")
+        val handle = assertNotNull(app.library.openReader(outside))
+        val edition = assertNotNull(handle.unlisted.value).id
+        val layout = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        val held = CompletableDeferred<Unit>()
+        try {
+            app.holdChangesRemoving(added, held)
+            app.library.setReadingLayout(edition, layout)
+            assertEquals(layout, handle.unlisted.value?.readingLayout, "The reader window's title did not show the layout at once.")
+            app.library.showStored(null)
+            assertEquals(layout, handle.unlisted.value?.readingLayout, "A listing read before the layout was saved showed the stored one in the reader window.")
+        } finally {
+            held.complete(Unit)
+        }
+        app.state { it.removed.isNotEmpty() && it.activity == null }
+        app.library.showStored(null)
+        assertEquals(layout, handle.unlisted.value?.readingLayout)
+        assertEquals(layout, app.library.openDatabase().read { it.readingLayout(edition) })
+    }
+
+    @Test
     fun aChapterOfARemovedTitleOpensInTheLayoutChosenBeforeItWasRemoved() = sourceTest {
         val app = app()
         val (one) = app.addedChapters(app.addSource(secrets))

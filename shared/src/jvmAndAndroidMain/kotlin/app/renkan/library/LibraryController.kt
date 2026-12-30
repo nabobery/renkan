@@ -684,6 +684,7 @@ class LibraryController internal constructor(
                 null
             }
         }
+        if (multipleReaders) for (owner in outsideReaders()) owner.edition.update { it?.withLayoutRequest() }
         mutableState.update { it.withLayoutRequests() }
     }
 
@@ -1240,7 +1241,7 @@ class LibraryController internal constructor(
         val shown = owner.listing().unlisted
         if (listed == null) {
             owner.outside = edition.id
-            owner.showOutside(edition.withAvailability())
+            owner.showOutside(edition.withAvailability().withLayoutRequest())
         } else {
             showReaders(listed)
             mutableState.update { it.showing(listed) }
@@ -1957,7 +1958,7 @@ class LibraryController internal constructor(
 
     private fun showReaders(listed: Listing) {
         for (owner in outsideReaders()) {
-            owner.edition.value = listed.unlisted[owner.outside]?.withAvailability()
+            owner.edition.value = listed.unlisted[owner.outside]?.withAvailability()?.withLayoutRequest()
         }
     }
 
