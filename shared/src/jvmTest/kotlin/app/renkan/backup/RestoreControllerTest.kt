@@ -3,13 +3,16 @@ package app.renkan.backup
 import androidx.sqlite.SQLiteException
 import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.proto
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
 import app.renkan.library.ReaderHandle
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportGroup
 import app.renkan.library.storage.ImportOutcome
@@ -24,6 +27,7 @@ import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.reader.RealImages
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.Path
@@ -37,6 +41,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -893,6 +898,56 @@ class RestoreControllerTest {
         assertIs<BackupState.Shown>(result.state)
         assertTrue(result.canReview)
         w.current().end()
+    }
+
+    @Test
+    fun outsideTitleShownDuringStageSpaceCheckIsUnavailable() = libraryTest { path ->
+        withTimeout(30_000) {
+            val outside = seedLinkableOutsideTitle(path)
+            val root = Files.createTempDirectory("renkan-outside-reading")
+            val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
+            val f = RestoreFixture(path, reading = reading)
+            try {
+                f.ready()
+                with(f) {
+                    val chapter = assertNotNull(library.outsideDetails(outside, null, 0)).chapters.rows.single()
+                    val file = root.resolve("Outside.cbz")
+                    Files.write(file, TestZip.archive(listOf(TestZip.Entry("1.png", RealImages.stripedPng(800, 1200, band = 1200, first = 1), TestZip.DEFLATED))))
+                    pickArchive = { PathDocuments.describe(file) }
+                    val before = library.state.first { it.loaded && it.categoriesCurrent && it.activity == null }.listingVersion
+                    library.linkFile(chapter, null, before, Agreement())
+                    library.state.first { it.listingVersion > before && it.notice == "Linked 1 chapter." }
+
+                    val w = duringSpaceCheck(RestorePhase.Stage) {
+                        val version = library.state.value.listingVersion
+                        assertNull(library.state.value.unlisted)
+                        // A title outside the library opens without a new listing, so only the edition on show changes.
+                        assertNotNull(library.openReader(chapter.id))
+                        val shown = library.state.first { it.unlisted != null }
+                        assertEquals(outside, shown.unlisted?.id)
+                        assertEquals(version, shown.listingVersion)
+                    }
+                    val result = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
+                    assertEquals(BackupState.Idle(PreviewProblem.Unavailable), result.state)
+                    assertEquals(RestoreStep.Refused, result.step)
+                    assertEquals(listOf(RestorePhase.Stage), usage.map { it.phase })
+                    assertEquals(0, maps)
+                }
+            } finally {
+                f.end()
+                root.toFile().deleteRecursively()
+            }
+        }
+    }
+
+    /** A title from a backup, outside the library, with one chapter that has no pages until a file is linked to it. */
+    private suspend fun seedLinkableOutsideTitle(path: String): EditionId {
+        val title = ImportFixture.title("/outside", source = "0", added = false, chapters = listOf(ImportFixture.chapter("/a")))
+        val counts = mapOf(ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        return withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(listOf(title), counts, categories = emptyList()), ImportFixture.at) }
+            db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.single { reader.chapters(it.id).isNotEmpty() }.id }
+        }
     }
 
     @Test
