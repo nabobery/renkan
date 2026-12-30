@@ -1,19 +1,23 @@
 {
   "gate1": {
+    "attribution": [
+      "responsible",
+      "responsible"
+    ],
     "checks": {
-      "Every host vsock port refused the guest": true,
+      "Every scanned port on CIDs 2, 1 and 0 reset the connection": true,
       "Framed answer to the open": true,
       "Guest has no network interface but loopback": true,
       "Guest root is read-only squashfs": true,
       "Guest sees two block devices and one vsock device only": true,
       "One new VM process per run, owned by launchd": true,
       "Owner and VM gone after each run": true,
-      "Owner configured no network, sharing, console, serial, entropy, balloon, graphics, input, audio or USB": true,
+      "Owner configured no network, sharing, console, entropy, balloon, graphics, input, audio or USB": true,
       "Owner configured two disks and one socket device": true,
       "Owner has only the virtualization entitlement": true,
       "Owner refused the second connection": true,
       "Owner signature is ad hoc with hardened runtime": true,
-      "Root image unchanged": true
+      "Owner, kernel and root unchanged": true
     },
     "configured": {
       "audio": 0,
@@ -23,11 +27,10 @@
       "event": "configured",
       "graphics": 0,
       "keyboards": 0,
-      "machine": "YnBsaXN0MDDRAQJUVVVJRE8QEOZ+kVGq2UKAgLa3F2eLGYUICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
-      "ms": 1798658817194.97,
+      "machine": "YnBsaXN0MDDRAQJUVVVJRE8QEO1uI1fQ+k2qs8nNaAQGTCUICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
+      "ms": 1798661268156.489,
       "network": 0,
       "pointing": 0,
-      "serial": 0,
       "sharing": 0,
       "sockets": 1,
       "storage": 2,
@@ -36,7 +39,7 @@
     "guest": {
       "addressFamilies": 3,
       "block": "vda,vdb",
-      "bootId": "7f7ef79d-ef8f-42e7-828f-a010721dc4fd",
+      "bootId": "ec0d2106-d220-45ea-8989-a2c515db578d",
       "host": "local 3\nerrno 104 Connection reset by peer count 65535\ncid 2 ports 1-65535 open 0\nexit 0",
       "hypervisor": "local 3\nerrno 104 Connection reset by peer count 1024\ncid 0 ports 1-1024 open 0\nexit 0",
       "local": "local 3\nerrno 104 Connection reset by peer count 1024\ncid 1 ports 1-1024 open 0\nexit 0",
@@ -45,21 +48,32 @@
       "pid": 34,
       "release": "6.18.71-renkan",
       "source": 1,
-      "uptime": "0.23 0.27",
+      "uptime": "0.13 0.15",
       "virtio": "virtio0=0x0002 virtio1=0x0002 virtio2=0x0013"
     },
-    "memory": {
-      "footprintBytes": 106087624,
-      "residentBytes": 122224640,
-      "samples": 2
+    "hashes": {
+      "kernel": "576c88519c4f2db614548bd60b742b28beecad72530b0dae452e699016091c75",
+      "owner": "e0cbdbb38b99c6fa301c3f062905b43c365e44a8881085151b2f25fe8fdbf4c4",
+      "root": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9"
     },
-    "ownerCDHash": "9191625ef66d58d286fbef49526c3249b8de8748",
+    "memory": {
+      "firstPairMs": 295.31999956816435,
+      "firstSampleMs": 1.5399996191263199,
+      "footprintBytes": 109102280,
+      "lastPairMs": 491.153999697417,
+      "lastSampleMs": 491.153999697417,
+      "pairedSamples": 31,
+      "residentBytes": 129548288,
+      "runMs": 502.08899984136224,
+      "samples": 78
+    },
+    "ownerCDHash": "770a3f67069877dd97285dec1140a7acc8d2bd26",
     "ownerEvents": [
       {
         "event": "launch",
-        "ms": 1798658817159.158,
-        "parent": 93570,
-        "pid": 93571
+        "ms": 1798661268139.98,
+        "parent": 17910,
+        "pid": 17911
       },
       {
         "audio": 0,
@@ -69,11 +83,10 @@
         "event": "configured",
         "graphics": 0,
         "keyboards": 0,
-        "machine": "YnBsaXN0MDDRAQJUVVVJRE8QEOZ+kVGq2UKAgLa3F2eLGYUICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
-        "ms": 1798658817194.97,
+        "machine": "YnBsaXN0MDDRAQJUVVVJRE8QEO1uI1fQ+k2qs8nNaAQGTCUICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
+        "ms": 1798661268156.489,
         "network": 0,
         "pointing": 0,
-        "serial": 0,
         "sharing": 0,
         "sockets": 1,
         "storage": 2,
@@ -81,33 +94,33 @@
       },
       {
         "event": "started",
-        "ms": 1798658817356.415
+        "ms": 1798661268223.503
       },
       {
         "destinationPort": 5000,
         "event": "connected",
-        "ms": 1798658817435.31,
-        "sourcePort": 2498965697
+        "ms": 1798661268265.967,
+        "sourcePort": 1076351831
       },
       {
         "direction": "guest-closed",
         "event": "first-bytes",
-        "ms": 1798658817551.745
+        "ms": 1798661268349.588
       },
       {
         "direction": "parent-closed",
         "event": "first-bytes",
-        "ms": 1798658817552.698
+        "ms": 1798661268351.038
       },
       {
         "event": "finish",
-        "ms": 1798658817571.658,
+        "ms": 1798661268362.485,
         "reason": "parent-closed",
         "state": 1
       },
       {
         "event": "stopped",
-        "ms": 1798658817573.226
+        "ms": 1798661268363.825
       }
     ]
   },
@@ -115,12 +128,16 @@
     "cases": {
       "cancellation": [
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 4.8310546875,
+          "ownerExit": 0,
+          "ownerGoneMs": 2.3314999999985986,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [
@@ -128,16 +145,22 @@
             "eof",
             "done"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": false,
-          "vmGoneMs": 4.1533203125
+          "vmGoneMs": 0.8089159999986606
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 4.993896484375,
+          "ownerExit": 0,
+          "ownerGoneMs": 2.351500000001394,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [
@@ -145,16 +168,22 @@
             "eof",
             "done"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": false,
-          "vmGoneMs": 2.739990234375
+          "vmGoneMs": 0.8316250000000025
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 49,
           "grandchildParent": "1",
           "grandchildSession": "49",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 4.6416015625,
+          "ownerExit": 0,
+          "ownerGoneMs": 3.0301250000004387,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [
@@ -162,33 +191,22 @@
             "eof",
             "done"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": false,
-          "vmGoneMs": 3.703857421875
+          "vmGoneMs": 1.0777920000002439
         },
         {
-          "grandchild": 49,
-          "grandchildParent": "1",
-          "grandchildSession": "49",
-          "leftoverOwners": [],
-          "newVMs": [],
-          "ownerGoneMs": 3.89697265625,
-          "ownerReason": "parent-closed",
-          "ownerStopped": true,
-          "parentSawEnd": [
-            "cancelled",
-            "eof",
-            "done"
-          ],
-          "scratchLeftByParent": false,
-          "vmGoneMs": 1.401123046875
-        },
-        {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 5.15087890625,
+          "ownerExit": 0,
+          "ownerGoneMs": 1.555417000000503,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [
@@ -196,165 +214,305 @@
             "eof",
             "done"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": false,
-          "vmGoneMs": 2.52490234375
+          "vmGoneMs": 0.7946249999992716
+        },
+        {
+          "attribution": "responsible",
+          "blocked": true,
+          "grandchild": 48,
+          "grandchildParent": "1",
+          "grandchildSession": "48",
+          "grandchildState": "S",
+          "leftoverOwners": [],
+          "newVMs": [],
+          "ownerExit": 0,
+          "ownerGoneMs": 2.3557079999996233,
+          "ownerReason": "parent-closed",
+          "ownerStopped": true,
+          "parentSawEnd": [
+            "cancelled",
+            "eof",
+            "done"
+          ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": false,
+          "scratchLeftByParent": false,
+          "vmGoneMs": 0.8111670000001681
         }
       ],
       "ownerKilled": [
         {
-          "grandchild": 48,
+          "attribution": "responsible",
+          "blocked": true,
+          "grandchild": 49,
           "grandchildParent": "1",
-          "grandchildSession": "48",
+          "grandchildSession": "49",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 0.73095703125,
+          "ownerExit": -9,
+          "ownerGoneMs": 0.7891660000005629,
           "ownerReason": null,
           "ownerStopped": false,
           "parentSawEnd": [
             "done ProtocolError('owner exited while the call was blocked')"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": true,
           "scratchLeftByParent": false,
-          "vmGoneMs": 0.73095703125
+          "vmGoneMs": 0.7905830000005665
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 2.43505859375,
+          "ownerExit": -9,
+          "ownerGoneMs": 0.8907919999998626,
           "ownerReason": null,
           "ownerStopped": false,
           "parentSawEnd": [
             "done ProtocolError('owner exited while the call was blocked')"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": true,
           "scratchLeftByParent": false,
-          "vmGoneMs": 10.477783203125
+          "vmGoneMs": 3.133584000000411
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 0.758056640625,
+          "ownerExit": -9,
+          "ownerGoneMs": 0.9157920000006925,
           "ownerReason": null,
           "ownerStopped": false,
           "parentSawEnd": [
             "done ProtocolError('owner exited while the call was blocked')"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": true,
           "scratchLeftByParent": false,
-          "vmGoneMs": 1.4892578125
+          "vmGoneMs": 0.9180420000003409
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 0.68505859375,
+          "ownerExit": -9,
+          "ownerGoneMs": 0.7684590000014424,
           "ownerReason": null,
           "ownerStopped": false,
           "parentSawEnd": [
             "done ProtocolError('owner exited while the call was blocked')"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": true,
           "scratchLeftByParent": false,
-          "vmGoneMs": 3.666015625
+          "vmGoneMs": 2.384375000000105
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 1.14404296875,
+          "ownerExit": -9,
+          "ownerGoneMs": 0.785457999999295,
           "ownerReason": null,
           "ownerStopped": false,
           "parentSawEnd": [
             "done ProtocolError('owner exited while the call was blocked')"
           ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": true,
           "scratchLeftByParent": false,
-          "vmGoneMs": 3.125
+          "vmGoneMs": 0.7872500000001281
+        }
+      ],
+      "parentExited": [
+        {
+          "attribution": "responsible",
+          "blocked": true,
+          "grandchild": 48,
+          "grandchildParent": "1",
+          "grandchildSession": "48",
+          "grandchildState": "S",
+          "leftoverOwners": [],
+          "newVMs": [],
+          "ownerExit": null,
+          "ownerGoneMs": 2.4026250000002136,
+          "ownerReason": "parent-exited",
+          "ownerStopped": true,
+          "parentSawEnd": [],
+          "runnerRecovered": true,
+          "scratchFileLeftByOwner": false,
+          "scratchLeftByParent": true,
+          "vmGoneMs": 1.6370840000003994
         }
       ],
       "parentKilled": [
         {
-          "grandchild": 49,
-          "grandchildParent": "1",
-          "grandchildSession": "49",
-          "leftoverOwners": [],
-          "newVMs": [],
-          "ownerGoneMs": 7.615234375,
-          "ownerReason": "parent-closed",
-          "ownerStopped": true,
-          "parentSawEnd": [],
-          "scratchLeftByParent": true,
-          "vmGoneMs": 4.372314453125
-        },
-        {
-          "grandchild": 49,
-          "grandchildParent": "1",
-          "grandchildSession": "49",
-          "leftoverOwners": [],
-          "newVMs": [],
-          "ownerGoneMs": 11.830078125,
-          "ownerReason": "parent-closed",
-          "ownerStopped": true,
-          "parentSawEnd": [],
-          "scratchLeftByParent": true,
-          "vmGoneMs": 5.867919921875
-        },
-        {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 6.68115234375,
+          "ownerExit": null,
+          "ownerGoneMs": 3.160457999999977,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [],
+          "runnerRecovered": true,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": true,
-          "vmGoneMs": 2.835205078125
+          "vmGoneMs": 1.6313750000005456
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 9.5947265625,
+          "ownerExit": null,
+          "ownerGoneMs": 3.498750000000328,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [],
+          "runnerRecovered": true,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": true,
-          "vmGoneMs": 4.830078125
+          "vmGoneMs": 1.9819160000000835
         },
         {
+          "attribution": "responsible",
+          "blocked": true,
           "grandchild": 48,
           "grandchildParent": "1",
           "grandchildSession": "48",
+          "grandchildState": "S",
           "leftoverOwners": [],
           "newVMs": [],
-          "ownerGoneMs": 9.864990234375,
+          "ownerExit": null,
+          "ownerGoneMs": 2.3397090000010223,
           "ownerReason": "parent-closed",
           "ownerStopped": true,
           "parentSawEnd": [],
+          "runnerRecovered": true,
+          "scratchFileLeftByOwner": false,
           "scratchLeftByParent": true,
-          "vmGoneMs": 4.22705078125
+          "vmGoneMs": 1.5752090000002994
+        },
+        {
+          "attribution": "responsible",
+          "blocked": true,
+          "grandchild": 48,
+          "grandchildParent": "1",
+          "grandchildSession": "48",
+          "grandchildState": "S",
+          "leftoverOwners": [],
+          "newVMs": [],
+          "ownerExit": null,
+          "ownerGoneMs": 2.372875000000718,
+          "ownerReason": "parent-closed",
+          "ownerStopped": true,
+          "parentSawEnd": [],
+          "runnerRecovered": true,
+          "scratchFileLeftByOwner": false,
+          "scratchLeftByParent": true,
+          "vmGoneMs": 1.6167910000000063
+        },
+        {
+          "attribution": "responsible",
+          "blocked": true,
+          "grandchild": 48,
+          "grandchildParent": "1",
+          "grandchildSession": "48",
+          "grandchildState": "S",
+          "leftoverOwners": [],
+          "newVMs": [],
+          "ownerExit": null,
+          "ownerGoneMs": 2.3457499999999243,
+          "ownerReason": "parent-closed",
+          "ownerStopped": true,
+          "parentSawEnd": [],
+          "runnerRecovered": true,
+          "scratchFileLeftByOwner": false,
+          "scratchLeftByParent": true,
+          "vmGoneMs": 1.5883329999990536
+        }
+      ],
+      "sigterm": [
+        {
+          "attribution": "responsible",
+          "blocked": true,
+          "grandchild": 48,
+          "grandchildParent": "1",
+          "grandchildSession": "48",
+          "grandchildState": "S",
+          "leftoverOwners": [],
+          "newVMs": [],
+          "ownerExit": 0,
+          "ownerGoneMs": 3.6501250000000596,
+          "ownerReason": "signal-15",
+          "ownerStopped": true,
+          "parentSawEnd": [
+            "done ProtocolError('owner exited while the call was blocked')"
+          ],
+          "runnerRecovered": false,
+          "scratchFileLeftByOwner": false,
+          "scratchLeftByParent": false,
+          "vmGoneMs": 0.589000000001505
         }
       ]
     },
     "checks": {
       "Grandchild detached before cancellation": true,
       "Grandchild detached before ownerKilled": true,
+      "Grandchild detached before parentExited": true,
       "Grandchild detached before parentKilled": true,
+      "Grandchild detached before sigterm": true,
       "No owner or VM left after cancellation": true,
       "No owner or VM left after ownerKilled": true,
+      "No owner or VM left after parentExited": true,
       "No owner or VM left after parentKilled": true,
+      "No owner or VM left after sigterm": true,
       "Owner and VM gone within 5 s after cancellation": true,
       "Owner and VM gone within 5 s after ownerKilled": true,
-      "Owner and VM gone within 5 s after parentKilled": true
+      "Owner and VM gone within 5 s after parentExited": true,
+      "Owner and VM gone within 5 s after parentKilled": true,
+      "Owner and VM gone within 5 s after sigterm": true,
+      "Owner unlinked scratch on normal exits": true,
+      "Parent cancelled blocked call": true,
+      "Parent exit without stdin EOF reached kqueue": true,
+      "Parent observed owner SIGKILL": true,
+      "SIGTERM reached owner": true
     }
   },
   "gate3": {
@@ -362,6 +520,7 @@
       "A could not write the root file system or device": true,
       "A saw its own marker (control)": true,
       "A wrote tmp, scratch, hostname, domain name and kernel log": true,
+      "All three scanned ranges reset after A": true,
       "B found no tmp entries": true,
       "B hostname and domain name are the defaults": true,
       "B kernel log has no marker": true,
@@ -369,15 +528,14 @@
       "B scratch is all zeros": true,
       "Boot IDs differ": true,
       "Machine identifiers differ": true,
-      "No host vsock port answered after A": true,
       "Only the KASLR seed differs in the device tree": true,
-      "Root image unchanged": true,
-      "Scratch directories of A and B removed": true
+      "Parent removed scratch directories of A, B and C": true,
+      "Root image unchanged": true
     },
     "control": {
-      "deviceTreeSha256": "382c0036643fe05b2d6545e82d2fdae3f372baf9d312b5435733e612c8c514f7",
-      "domainname": "renkan-fee200fc8ccc636d2355f81e",
-      "hostname": "renkan-fee200fc8ccc636d2355f81e",
+      "deviceTreeSha256": "965d936187a2e7fcc95a08399d22da1b8f0012d8f78415e5ebcb355c1bd8cff3",
+      "domainname": "renkan-2ea8b180ce3f556fac284ef7",
+      "hostname": "renkan-2ea8b180ce3f556fac284ef7",
       "kernelLogHasMarker": true,
       "kernelLogLines": 139,
       "rootHasMarker": false,
@@ -389,13 +547,27 @@
       "/chosen/kaslr-seed"
     ],
     "machineIdentifiers": [
-      "YnBsaXN0MDDRAQJUVVVJRE8QEPwPZw7rZEqOqYAos6NWZ48ICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
-      "YnBsaXN0MDDRAQJUVVVJRE8QEHaDxKeht0UnoRvzbZiWk4YICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw=="
+      "YnBsaXN0MDDRAQJUVVVJRE8QELrSq2S1YUoTtIT0v6hJd5wICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw==",
+      "YnBsaXN0MDDRAQJUVVVJRE8QEIYRPoO2vUL/jnqTRVkYF8MICxAAAAAAAAABAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAIw=="
     ],
-    "marker": "renkan-fee200fc8ccc636d2355f81e",
+    "marker": "renkan-2ea8b180ce3f556fac284ef7",
+    "scratch": {
+      "A": {
+        "parentRemoved": true,
+        "runnerRecovered": false
+      },
+      "B": {
+        "parentRemoved": true,
+        "runnerRecovered": false
+      },
+      "C": {
+        "parentRemoved": true,
+        "runnerRecovered": false
+      }
+    },
     "sourceA": {
-      "bootId": "70773aec-c173-4339-b1a0-03cdfdb3a299",
-      "control": "{\"tmpEntries\":\"[/tmp/marker]\",\"scratchHasMarker\":true,\"scratchNonZeroBytes\":64,\"rootHasMarker\":false,\"hostname\":\"renkan-fee200fc8ccc636d2355f81e\",\"domainname\":\"renkan-fee200fc8ccc636d2355f81e\",\"kernelLogHasMarker\":true,\"kernelLogLines\":139,\"deviceTreeSha256\":\"382c0036643fe05b2d6545e82d2fdae3f372baf9d312b5435733e612c8c514f7\"}",
+      "bootId": "3aeb41ea-4133-44c5-b5e1-fdff5c257055",
+      "control": "{\"tmpEntries\":\"[/tmp/marker]\",\"scratchHasMarker\":true,\"scratchNonZeroBytes\":64,\"rootHasMarker\":false,\"hostname\":\"renkan-2ea8b180ce3f556fac284ef7\",\"domainname\":\"renkan-2ea8b180ce3f556fac284ef7\",\"kernelLogHasMarker\":true,\"kernelLogLines\":139,\"deviceTreeSha256\":\"965d936187a2e7fcc95a08399d22da1b8f0012d8f78415e5ebcb355c1bd8cff3\"}",
       "domainname": "ok",
       "hostname": "ok",
       "kmsg": "ok",
@@ -406,11 +578,11 @@
       "scratch": "ok",
       "source": 1,
       "tmp": "ok",
-      "uptime": "0.34 0.39"
+      "uptime": "0.12 0.15"
     },
     "sourceB": {
-      "bootId": "4fdd9fc8-cb48-4990-b290-a07ef936a93b",
-      "deviceTreeSha256": "0285c443ea6a589e565b2fc117e7d7361375716b5815749816860431699afb06",
+      "bootId": "2c124096-d28b-45ce-93bd-56925649694a",
+      "deviceTreeSha256": "77531cf554cc0db017e0b21ddc320654f32614dbb6b517e9b8a82fb5ea3179a6",
       "domainname": "(none)",
       "hostname": "guest",
       "kernelLogHasMarker": false,
@@ -422,41 +594,80 @@
       "scratchNonZeroBytes": 0,
       "source": 1,
       "tmpEntries": "[]",
-      "uptime": "0.22 0.24"
+      "uptime": "0.13 0.15"
+    },
+    "sourceC": {
+      "addressFamilies": 3,
+      "block": "vda,vdb",
+      "bootId": "3abd2b2e-11b0-4dd7-bf78-0ea667dcf41a",
+      "host": "local 3\nerrno 104 Connection reset by peer count 65535\ncid 2 ports 1-65535 open 0\nexit 0",
+      "hypervisor": "local 3\nerrno 104 Connection reset by peer count 1024\ncid 0 ports 1-1024 open 0\nexit 0",
+      "local": "local 3\nerrno 104 Connection reset by peer count 1024\ncid 1 ports 1-1024 open 0\nexit 0",
+      "mounts": "/dev/root / squashfs ro,relatime,errors=continue 0 0\ndev /dev devtmpfs rw,nosuid,noexec,relatime,size=125896k,nr_inodes=31474,mode=755 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nsysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev,relatime,size=32768k 0 0\n",
+      "net": "lo",
+      "pid": 34,
+      "release": "6.18.71-renkan",
+      "source": 1,
+      "uptime": "0.13 0.15",
+      "virtio": "virtio0=0x0002 virtio1=0x0002 virtio2=0x0013"
     }
   },
   "gate4": {
     "checks": {
+      "All three scanned ranges reset": true,
       "Guest has no network interface but loopback": true,
-      "Guest reached no host vsock port": true,
       "Receiver accepted an open-documents event from the host open process": true,
-      "Receiver registration removed": true
+      "Receiver registration removed": true,
+      "Scanned current owner, kernel and root": true
     },
     "customEventPreflight": {
       "meaning": "-1744 is errAEEventWouldRequireUserConsent; not sent",
       "sent": false,
       "status": -1744
     },
-    "guestScan": "local 3\nerrno 104 Connection reset by peer count 65535\ncid 2 ports 1-65535 open 0\nexit 0",
-    "openPid": 94133,
-    "received": "'aevt' 'odoc' sender=94133 direct=file://<work>/document.probe\n",
+    "guestScan": {
+      "addressFamilies": 3,
+      "block": "vda,vdb",
+      "bootId": "98ac7868-f590-4c7b-9fd1-c9da029f5966",
+      "host": "local 3\nerrno 104 Connection reset by peer count 65535\ncid 2 ports 1-65535 open 0\nexit 0",
+      "hypervisor": "local 3\nerrno 104 Connection reset by peer count 1024\ncid 0 ports 1-1024 open 0\nexit 0",
+      "local": "local 3\nerrno 104 Connection reset by peer count 1024\ncid 1 ports 1-1024 open 0\nexit 0",
+      "mounts": "/dev/root / squashfs ro,relatime,errors=continue 0 0\ndev /dev devtmpfs rw,nosuid,noexec,relatime,size=125896k,nr_inodes=31474,mode=755 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nsysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev,relatime,size=32768k 0 0\n",
+      "net": "lo",
+      "pid": 35,
+      "release": "6.18.71-renkan",
+      "source": 1,
+      "uptime": "0.15 0.18",
+      "virtio": "virtio0=0x0002 virtio1=0x0002 virtio2=0x0013"
+    },
+    "hashes": {
+      "kernel": "576c88519c4f2db614548bd60b742b28beecad72530b0dae452e699016091c75",
+      "owner": "e0cbdbb38b99c6fa301c3f062905b43c365e44a8881085151b2f25fe8fdbf4c4",
+      "root": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9"
+    },
+    "openPid": 18205,
+    "received": "'aevt' 'odoc' sender=18205 direct=file://<work>/document.probe\n",
     "senderOutput": "permission -1744\n"
   },
   "gate5": {
     "checks": {
       "DMG growth at most 100 MiB": true,
+      "Resealed: app keeps Compose runtime and JVM entitlements": true,
       "Resealed: app passes a deep strict signature check": true,
       "Resealed: bundled guest assets are the reproducible builds": true,
       "Resealed: bundled owner has the hardened runtime": true,
       "Resealed: bundled owner is executable": true,
       "Resealed: bundled owner is the binary the runner signed": true,
       "Resealed: bundled owner keeps only the virtualization entitlement": true,
-      "Resealed: owner copied out of the DMG boots a guest and answers": true
+      "Resealed: copied app started with a temporary library": true,
+      "Resealed: owner copied out of the DMG boots a guest and answers": true,
+      "Resealed: owner sealed as nested code under Helpers": true
     },
     "composeResourceModeBeforeFix": "rw-r--r--",
-    "growthMiB": 23.94,
+    "growthMiB": 24.94,
     "observations": {
       "Compose copies the owner with its executable bit": false,
+      "Compose packageDmg keeps app runtime and JVM entitlements": false,
       "Compose packageDmg keeps the owner's entitlement": false,
       "Compose packageDmg keeps the owner's hardened runtime": false,
       "Owner from Compose's DMG boots a guest": false
@@ -464,23 +675,25 @@
     "packaged": {
       "app": {
         "adhoc": true,
-        "cdhash": "ea1821d9143bdeabb125011f7414eee85c34f361",
+        "cdhash": "9d0b85c3ef47f87bf051e89782d82d8ca0d48a7e",
+        "entitlements": {},
         "identifier": "app.renkan",
         "runtime": false
       },
       "appVerify": 0,
       "assets": {
         "Image": "576c88519c4f2db614548bd60b742b28beecad72530b0dae452e699016091c75",
-        "root.img": "32ec424fc594f4b9bf4afbb94eae99cee6b9280df4fe3926b6f74aed367bbf8c"
+        "root.img": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9"
       },
       "bootError": "Error Domain=VZErrorDomain Code=2 \"The process doesn\u2019t have the \u201ccom.apple.security.virtualization\u201d entitlement.\" UserInfo={NSLocalizedFailure=Invalid virtual machine configuration., NSLocalizedFailureReason=The process doesn\u2019t have the \u201ccom.apple.security.virtualization\u201d entitlement.}",
       "boots": false,
       "entitlements": {},
       "mode": "0o755",
+      "nestedCode": false,
       "signature": {
         "adhoc": true,
-        "cdhash": "e470aed3f524e2ac4d44df77e0169af9553e967b",
-        "identifier": "renkan-vm-owner-55554944381185e78529392f886b50d1ed073fdb",
+        "cdhash": "5e2ba8ab839af3d963e33e1d0090b9fa94eb4bb4",
+        "identifier": "renkan-vm-owner-555549444b75e9e6fb2738ed9c49fdc764f7d56b",
         "runtime": false
       }
     },
@@ -490,38 +703,56 @@
       "dmgAssess": "<package>/quarantined.dmg: rejected\nsource=no usable signature",
       "dmgAssessExit": 3,
       "launched": false,
-      "ownerAssess": "<package>/mnt/Renkan.app/Contents/app/resources/vm/renkan-vm-owner: rejected",
+      "ownerAssess": "<package>/mnt/Renkan.app/Contents/Helpers/renkan-vm-owner: rejected",
       "ownerAssessExit": 3
+    },
+    "releaseImage": {
+      "adhoc": true,
+      "cdhash": "50b8b9edabae57fbc77181c7dddff346ad9a235d",
+      "entitlements": {
+        "com.apple.security.cs.allow-jit": true,
+        "com.apple.security.cs.allow-unsigned-executable-memory": true,
+        "com.apple.security.cs.disable-library-validation": true
+      },
+      "identifier": "app.renkan",
+      "runtime": true
     },
     "resealed": {
       "app": {
         "adhoc": true,
-        "cdhash": "6ee3abdaef8c8269379ca351faef94b02f9aba99",
+        "cdhash": "694700cb06d85e85a503d608792bce09139eae1a",
+        "entitlements": {
+          "com.apple.security.cs.allow-jit": true,
+          "com.apple.security.cs.allow-unsigned-executable-memory": true,
+          "com.apple.security.cs.disable-library-validation": true
+        },
         "identifier": "app.renkan",
-        "runtime": false
+        "runtime": true
       },
+      "appStarted": true,
       "appVerify": 0,
       "assets": {
         "Image": "576c88519c4f2db614548bd60b742b28beecad72530b0dae452e699016091c75",
-        "root.img": "32ec424fc594f4b9bf4afbb94eae99cee6b9280df4fe3926b6f74aed367bbf8c"
+        "root.img": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9"
       },
-      "bootError": null,
+      "attribution": "responsible",
       "boots": true,
       "entitlements": {
         "com.apple.security.virtualization": true
       },
       "mode": "0o755",
+      "nestedCode": true,
       "signature": {
         "adhoc": true,
-        "cdhash": "9191625ef66d58d286fbef49526c3249b8de8748",
+        "cdhash": "770a3f67069877dd97285dec1140a7acc8d2bd26",
         "identifier": "app.renkan.test.vmowner",
         "runtime": true
       }
     },
     "sizes": {
-      "baseline": 78735616,
-      "probe": 103841692,
-      "resealed": 104875677
+      "baseline": 78732574,
+      "probe": 103851428,
+      "resealed": 104888846
     }
   },
   "gate6startup": {
@@ -529,145 +760,217 @@
       "Median first framed response within 1.5 s": true
     },
     "idle": {
-      "ownerFootprint": 3555928,
-      "ownerResident": 10289152,
-      "vmFootprint": 97075848,
-      "vmResident": 13336576
+      "ownerFootprint": 12010072,
+      "ownerResident": 12402688,
+      "vmFootprint": 96846472,
+      "vmResident": 64880640
     },
     "loadAverageAfter": [
-      11.27099609375,
-      8.4619140625,
-      7.99609375
+      5.736328125,
+      7.21337890625,
+      7.2265625
     ],
     "loadAverageBefore": [
-      10.82763671875,
-      8.23046875,
-      7.90771484375
+      5.53955078125,
+      7.2001953125,
+      7.22216796875
     ],
-    "medianAnswerMs": 562.7794189453125,
-    "medianHelloMs": 512.8997802734375,
-    "peakFootprintBytes": 112788704,
-    "peakResidentBytes": 132251648,
+    "medianAnswerMs": 233.21484375,
+    "medianHelloMs": 220.0723876953125,
+    "observedMaxFootprintBytes": 109249736,
+    "observedMaxResidentBytes": 130269184,
     "trials": [
       {
-        "answerMs": 428.378173828125,
-        "connectedMs": 221.92724609375,
-        "footprintBytes": 111199480,
-        "helloMs": 404.47705078125,
-        "ownerExecMs": 16.208251953125,
-        "residentBytes": 132251648,
-        "samples": 4,
-        "vmStartedMs": 128.701171875
+        "answerMs": 315.811279296875,
+        "connectedMs": 184.63720703125,
+        "firstPairMs": 47.055999748408794,
+        "firstSampleMs": 3.2919999212026596,
+        "footprintBytes": 109200608,
+        "helloMs": 305.852294921875,
+        "lastPairMs": 315.53300004452467,
+        "lastSampleMs": 315.53300004452467,
+        "ownerExecMs": 12.279052734375,
+        "pairedSamples": 40,
+        "residentBytes": 130269184,
+        "runMs": 327.1409999579191,
+        "samples": 47,
+        "vmStartedMs": 115.76806640625
       },
       {
-        "answerMs": 414.093017578125,
-        "connectedMs": 213.751953125,
-        "footprintBytes": 110806264,
-        "helloMs": 390.81591796875,
-        "ownerExecMs": 14.302001953125,
-        "residentBytes": 131891200,
-        "samples": 13,
-        "vmStartedMs": 148.35498046875
+        "answerMs": 236.2900390625,
+        "connectedMs": 113.31201171875,
+        "firstPairMs": 22.357000038027763,
+        "firstSampleMs": 1.5819999389350414,
+        "footprintBytes": 108610784,
+        "helloMs": 217.990966796875,
+        "lastPairMs": 232.90499998256564,
+        "lastSampleMs": 239.73699985072017,
+        "ownerExecMs": 6.721923828125,
+        "pairedSamples": 32,
+        "residentBytes": 129646592,
+        "runMs": 247.7259999141097,
+        "samples": 37,
+        "vmStartedMs": 72.511962890625
       },
       {
-        "answerMs": 661.024169921875,
-        "connectedMs": 256.003173828125,
-        "footprintBytes": 109741256,
-        "helloMs": 583.134033203125,
-        "ownerExecMs": 8.419189453125,
-        "residentBytes": 100122624,
-        "samples": 15,
-        "vmStartedMs": 108.299072265625
+        "answerMs": 218.5751953125,
+        "connectedMs": 121.5390625,
+        "firstPairMs": 22.54900010302663,
+        "firstSampleMs": 1.6459999606013298,
+        "footprintBytes": 109003976,
+        "helloMs": 207.39306640625,
+        "lastPairMs": 217.2240000218153,
+        "lastSampleMs": 217.2240000218153,
+        "ownerExecMs": 7.162109375,
+        "pairedSamples": 29,
+        "residentBytes": 130138112,
+        "runMs": 229.94200000539422,
+        "samples": 33,
+        "vmStartedMs": 72.886962890625
       },
       {
-        "answerMs": 402.781982421875,
-        "connectedMs": 203.44580078125,
-        "footprintBytes": 109954248,
-        "helloMs": 377.059814453125,
-        "ownerExecMs": 15.160888671875,
-        "residentBytes": 109199360,
-        "samples": 4,
-        "vmStartedMs": 118.71484375
+        "answerMs": 257.722900390625,
+        "connectedMs": 118.47802734375,
+        "firstPairMs": 23.748999927192926,
+        "firstSampleMs": 1.176999881863594,
+        "footprintBytes": 108446944,
+        "helloMs": 241.583740234375,
+        "lastPairMs": 255.16399974003434,
+        "lastSampleMs": 255.16399974003434,
+        "ownerExecMs": 6.0810546875,
+        "pairedSamples": 38,
+        "residentBytes": 129548288,
+        "runMs": 268.8759998418391,
+        "samples": 42,
+        "vmStartedMs": 69.784912109375
       },
       {
-        "answerMs": 1195.84375,
-        "connectedMs": 378.716796875,
-        "footprintBytes": 109724872,
-        "helloMs": 983.588623046875,
-        "ownerExecMs": 15.769775390625,
-        "residentBytes": 98598912,
+        "answerMs": 234.264892578125,
+        "connectedMs": 135.313720703125,
+        "firstPairMs": 33.72299997135997,
+        "firstSampleMs": 2.3869997821748257,
+        "footprintBytes": 108119264,
+        "helloMs": 224.465087890625,
+        "lastPairMs": 232.0479997433722,
+        "lastSampleMs": 232.0479997433722,
+        "ownerExecMs": 10.64990234375,
+        "pairedSamples": 30,
+        "residentBytes": 127205376,
+        "runMs": 246.24399980530143,
+        "samples": 36,
+        "vmStartedMs": 88.099853515625
+      },
+      {
+        "answerMs": 244.256103515625,
+        "connectedMs": 150.284912109375,
+        "firstPairMs": 35.143000073730946,
+        "firstSampleMs": 2.80599994584918,
+        "footprintBytes": 109249736,
+        "helloMs": 232.825927734375,
+        "lastPairMs": 244.78799989446998,
+        "lastSampleMs": 244.78799989446998,
+        "ownerExecMs": 9.68994140625,
+        "pairedSamples": 31,
+        "residentBytes": 122142720,
+        "runMs": 255.13500021770597,
+        "samples": 37,
+        "vmStartedMs": 102.66796875
+      },
+      {
+        "answerMs": 232.164794921875,
+        "connectedMs": 138.960693359375,
+        "firstPairMs": 47.46899986639619,
+        "firstSampleMs": 6.014000158756971,
+        "footprintBytes": 108086496,
+        "helloMs": 222.15380859375,
+        "lastPairMs": 230.01299984753132,
+        "lastSampleMs": 230.01299984753132,
+        "ownerExecMs": 12.23583984375,
+        "pairedSamples": 28,
+        "residentBytes": 122404864,
+        "runMs": 243.51599998772144,
         "samples": 35,
-        "vmStartedMs": 233.298828125
+        "vmStartedMs": 91.064697265625
       },
       {
-        "answerMs": 594.619873046875,
-        "connectedMs": 404.469970703125,
-        "footprintBytes": 109561056,
-        "helloMs": 552.2568359375,
-        "ownerExecMs": 12.6708984375,
-        "residentBytes": 109428736,
-        "samples": 7,
-        "vmStartedMs": 156.660888671875
+        "answerMs": 225.101806640625,
+        "connectedMs": 120.44189453125,
+        "firstPairMs": 29.083000030368567,
+        "firstSampleMs": 1.1809999123215675,
+        "footprintBytes": 107660512,
+        "helloMs": 211.40576171875,
+        "lastPairMs": 220.59000004082918,
+        "lastSampleMs": 228.14100002869964,
+        "ownerExecMs": 6.40380859375,
+        "pairedSamples": 30,
+        "residentBytes": 110985216,
+        "runMs": 240.43399980291724,
+        "samples": 36,
+        "vmStartedMs": 70.221923828125
       },
       {
-        "answerMs": 798.361083984375,
-        "connectedMs": 491.89990234375,
-        "footprintBytes": 110314744,
-        "helloMs": 780.372802734375,
-        "ownerExecMs": 12.14990234375,
-        "residentBytes": 111542272,
-        "samples": 4,
-        "vmStartedMs": 228.8818359375
+        "answerMs": 225.62890625,
+        "connectedMs": 129.72607421875,
+        "firstPairMs": 33.91900006681681,
+        "firstSampleMs": 4.370999988168478,
+        "footprintBytes": 106775776,
+        "helloMs": 214.81396484375,
+        "lastPairMs": 219.95300007984042,
+        "lastSampleMs": 227.48199990019202,
+        "ownerExecMs": 10.244873046875,
+        "pairedSamples": 30,
+        "residentBytes": 117669888,
+        "runMs": 236.78999999538064,
+        "samples": 37,
+        "vmStartedMs": 83.446044921875
       },
       {
-        "answerMs": 607.859130859375,
-        "connectedMs": 248.1650390625,
-        "footprintBytes": 110691552,
-        "helloMs": 560.4521484375,
-        "ownerExecMs": 9.330078125,
-        "residentBytes": 89014272,
-        "samples": 6,
-        "vmStartedMs": 147.97998046875
+        "answerMs": 244.094970703125,
+        "connectedMs": 145.5078125,
+        "firstPairMs": 42.77099994942546,
+        "firstSampleMs": 2.0190002396702766,
+        "footprintBytes": 109003976,
+        "helloMs": 231.848876953125,
+        "lastPairMs": 246.88700027763844,
+        "lastSampleMs": 246.88700027763844,
+        "ownerExecMs": 12.64892578125,
+        "pairedSamples": 30,
+        "residentBytes": 125222912,
+        "runMs": 260.46300027519464,
+        "samples": 37,
+        "vmStartedMs": 105.594970703125
       },
       {
-        "answerMs": 447.037109375,
-        "connectedMs": 216.549072265625,
-        "footprintBytes": 110593248,
-        "helloMs": 425.8359375,
-        "ownerExecMs": 11.467041015625,
-        "residentBytes": 131678208,
-        "samples": 4,
-        "vmStartedMs": 121.486083984375
+        "answerMs": 224.880126953125,
+        "connectedMs": 123.916015625,
+        "firstPairMs": 32.3399999178946,
+        "firstSampleMs": 3.140999935567379,
+        "footprintBytes": 107824352,
+        "helloMs": 214.46923828125,
+        "lastPairMs": 221.72100003808737,
+        "lastSampleMs": 229.26100017502904,
+        "ownerExecMs": 8.343017578125,
+        "pairedSamples": 30,
+        "residentBytes": 118390784,
+        "runMs": 236.10200034454465,
+        "samples": 35,
+        "vmStartedMs": 77.6591796875
       },
       {
-        "answerMs": 540.98193359375,
-        "connectedMs": 178.9248046875,
-        "footprintBytes": 112788704,
-        "helloMs": 473.542724609375,
-        "ownerExecMs": 8.89794921875,
-        "residentBytes": 116097024,
-        "samples": 32,
-        "vmStartedMs": 113.91796875
-      },
-      {
-        "answerMs": 357.947265625,
-        "connectedMs": 199.671142578125,
-        "footprintBytes": 109036768,
-        "helloMs": 339.09326171875,
-        "ownerExecMs": 9.72314453125,
-        "residentBytes": 130154496,
-        "samples": 2,
-        "vmStartedMs": 137.629150390625
-      },
-      {
-        "answerMs": 584.576904296875,
-        "connectedMs": 365.655029296875,
-        "footprintBytes": 109249784,
-        "helloMs": 567.90478515625,
-        "ownerExecMs": 13.09912109375,
-        "residentBytes": 115523584,
-        "samples": 2,
-        "vmStartedMs": 171.06396484375
+        "answerMs": 223.011962890625,
+        "connectedMs": 130.300048828125,
+        "firstPairMs": 30.098999850451946,
+        "firstSampleMs": 1.5730001032352448,
+        "footprintBytes": 109118688,
+        "helloMs": 213.842041015625,
+        "lastPairMs": 222.72800002247095,
+        "lastSampleMs": 222.72800002247095,
+        "ownerExecMs": 7.485107421875,
+        "pairedSamples": 30,
+        "residentBytes": 130203648,
+        "runMs": 233.7210001423955,
+        "samples": 35,
+        "vmStartedMs": 82.10595703125
       }
     ]
   },
@@ -680,15 +983,15 @@
     },
     "root.img": {
       "bytes": 23117824,
-      "first": "32ec424fc594f4b9bf4afbb94eae99cee6b9280df4fe3926b6f74aed367bbf8c",
+      "first": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9",
       "identical": true,
-      "second": "32ec424fc594f4b9bf4afbb94eae99cee6b9280df4fe3926b6f74aed367bbf8c"
+      "second": "a2fbf4dddba9d473bdb9b8432444f584e3249ffb7db5fa3184f6c0dee02bf8e9"
     }
   },
   "host": "macOS 26.5.2 (25F84), arm64, Xcode 26.2",
   "owner": {
     "adhoc": true,
-    "cdhash": "9191625ef66d58d286fbef49526c3249b8de8748",
+    "cdhash": "770a3f67069877dd97285dec1140a7acc8d2bd26",
     "identifier": "app.renkan.test.vmowner",
     "runtime": true
   }
