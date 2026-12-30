@@ -32,6 +32,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -100,6 +101,7 @@ import app.renkan.source.explanation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
@@ -655,6 +657,90 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun aNewSetOfRefusedSitesIsAnnouncedOnceEvenFarDownTheChapterList() {
+        val website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!))
+        val source = ready.copy(server = "", website = website)
+        val chapters = (1..50).map { RemoteChapterListing("/$it", "Chapter $it") }
+        val browsing = Browsing(source.id, opened = OpenedTitle(seed, chapters), connection = source.connection)
+        test(SourcesState(loaded = true, sources = listOf(source), browsing = browsing)) { sources ->
+            val list = onNode(hasScrollToNodeAction())
+            list.performScrollToNode(hasText("Chapter 50"))
+            onAllNodes(polite).assertCountEquals(0)
+            fun refuse(vararg sites: String) {
+                val refused = website.copy(asked = sites.map { SiteOrigin.of("https://$it.example")!! })
+                sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
+            }
+            fun announcement(message: String): Int {
+                onAllNodes(polite).assertCountEquals(1)
+                return onNode(polite and hasContentDescription(message)).assertIsDisplayed().fetchSemanticsNode().id
+            }
+            val one = "It asked for 1 site you haven't allowed."
+            refuse("images")
+            onNodeWithText("Chapter 50").assertIsDisplayed()
+            onNodeWithText("Sites…").assertDoesNotExist()
+            val first = announcement(one)
+            sources.state.update { it.copy(browsing = browsing.copy(opened = browsing.opened!!.copy(added = true))) }
+            assertEquals(first, announcement(one))
+            list.performScrollToIndex(0)
+            onNodeWithText(one).assertIsDisplayed()
+            onNodeWithText("Sites…").assertIsDisplayed()
+            assertEquals(first, announcement(one))
+            list.performScrollToNode(hasText("Chapter 50"))
+            assertEquals(first, announcement(one))
+
+            refuse("mirror")
+            assertNotEquals(first, announcement(one))
+            refuse("mirror", "images")
+            val two = "It asked for 2 sites you haven't allowed."
+            val both = announcement(two)
+            refuse("images", "mirror")
+            assertEquals(both, announcement(two))
+            sources.state.update { it.copy(notice = SourceProblem.OriginNotApproved.explanation()) }
+            onNodeWithText("Dismiss").assertIsDisplayed()
+            assertEquals(both, announcement(two))
+            onNodeWithText("Dismiss").performClick()
+            assertEquals(both, announcement(two))
+            refuse()
+            onAllNodes(polite).assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aPinnedApprovalProblemAlreadyAnnouncesTheRefusalEvenAfterRetry() {
+        val website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!))
+        val source = ready.copy(server = "", website = website)
+        val problem = SourceProblem.OriginNotApproved
+        val browsing = Browsing(source.id, opened = OpenedTitle(seed, problem = problem), connection = source.connection)
+        test(SourcesState(loaded = true, sources = listOf(source), browsing = browsing)) { sources ->
+            val approval = onNode(polite and hasText(problem.explanation()))
+            val first = approval.assertIsDisplayed().fetchSemanticsNode().id
+            val refused = website.copy(asked = listOf(SiteOrigin.of("https://images.example")!!))
+            sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
+            onNodeWithText("Sites…").assertIsDisplayed()
+            onAllNodes(polite).assertCountEquals(1)
+            assertEquals(first, approval.fetchSemanticsNode().id)
+            sources.state.update { it.copy(notice = problem.explanation()) }
+            onNodeWithText("Dismiss").assertIsDisplayed()
+            onAllNodes(polite).assertCountEquals(1)
+            assertEquals(first, approval.fetchSemanticsNode().id)
+            assertEquals(listOf(problem.explanation()), approval.fetchSemanticsNode().config[SemanticsProperties.Text].map { it.text })
+            onNodeWithText("Dismiss").performClick()
+            assertEquals(first, approval.fetchSemanticsNode().id)
+            sources.state.update { it.copy(browsing = browsing.copy(opened = OpenedTitle(seed, loading = true))) }
+            onNodeWithText("Sites…").assertIsDisplayed()
+            onAllNodes(polite).assertCountEquals(0)
+            sources.state.update { it.copy(browsing = browsing) }
+            onNodeWithText(problem.explanation()).assertIsDisplayed()
+            onAllNodes(polite).assertCountEquals(0)
+
+            val another = refused.copy(asked = refused.asked + SiteOrigin.of("https://mirror.example")!!)
+            sources.state.update { it.copy(sources = listOf(source.copy(website = another))) }
+            onAllNodes(polite).assertCountEquals(1)
+            onNode(polite and hasContentDescription("It asked for 2 sites you haven't allowed.")).assertIsDisplayed()
+        }
+    }
+
+    @Test
     fun refusedSitesScrollAwayWhileTheTitleNoticeStaysPinnedAndAnnounced() {
         val website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!))
         val source = ready.copy(server = "", website = website)
@@ -664,8 +750,9 @@ class SourcesScreenTest {
             val refused = website.copy(asked = listOf(SiteOrigin.of("https://images.example")!!))
             sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
             val message = "It asked for 1 site you haven't allowed."
-            onAllNodes(polite).assertCountEquals(1)
-            onNode(polite and hasText(message)).assertDoesNotExist()
+            onAllNodes(polite).assertCountEquals(2)
+            val announcement = onNode(polite and hasContentDescription(message))
+            val first = announcement.assertIsDisplayed().fetchSemanticsNode().id
             val sites = onNodeWithText(message).assertIsDisplayed()
             assertTrue(sites.getUnclippedBoundsInRoot().bottom <= onNodeWithText("Home").getUnclippedBoundsInRoot().top)
 
@@ -686,7 +773,8 @@ class SourcesScreenTest {
             onNode(polite and hasText(readFailure)).assertIsDisplayed()
             onNodeWithText("Dismiss").performClick()
             list.performScrollToIndex(0)
-            onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(0)
+            onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(1)
+            assertEquals(first, announcement.fetchSemanticsNode().id)
             sites.assertIsDisplayed()
             onNodeWithText("Sites…").assertIsDisplayed()
         }

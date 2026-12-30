@@ -79,6 +79,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -93,6 +94,7 @@ import app.renkan.discovery.SourceResults
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.SavedSearch
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
@@ -219,6 +221,7 @@ internal fun SourceList(
     state: SourcesState,
     sources: Sources,
     modifier: Modifier = Modifier,
+    announcement: (@Composable () -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
     Scaffold(
@@ -233,6 +236,7 @@ internal fun SourceList(
             horizontalAlignment = Alignment.CenterHorizontally,
             content = content,
         )
+        if (announcement != null) Box(Modifier.padding(innerPadding)) { announcement() }
     }
 }
 
@@ -647,16 +651,32 @@ private val TitleStatus.label: String
         TitleStatus.OnHiatus -> "On hiatus"
     }
 
+private class PinnedApproval(val sites: Set<SiteOrigin>)
+
 @Composable
-private fun TitleMessages(notice: String?, problem: SourceProblem?, source: ConfiguredSource?, unavailable: String?, sources: Sources) {
+private fun TitleMessages(
+    notice: String?,
+    problem: SourceProblem?,
+    source: ConfiguredSource?,
+    unavailable: String?,
+    sources: Sources,
+    skipApproval: Boolean,
+) {
+    val approvalNotice = notice == SourceProblem.OriginNotApproved.explanation()
+    val approvalProblem = source != null && problem == SourceProblem.OriginNotApproved
     Column(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
             .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
-            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            .semantics(mergeDescendants = !skipApproval) { if (!skipApproval) liveRegion = LiveRegionMode.Polite },
     ) {
         if (notice != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(notice, Modifier.weight(1f))
+                Text(
+                    notice,
+                    Modifier.weight(1f).semantics(mergeDescendants = approvalNotice && approvalProblem) {
+                        if (skipApproval && !approvalNotice) liveRegion = LiveRegionMode.Polite
+                    },
+                )
                 TextButton(onClick = sources::dismissNotice, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
             }
         }
@@ -665,7 +685,7 @@ private fun TitleMessages(notice: String?, problem: SourceProblem?, source: Conf
             return@Column
         }
         if (problem != null) {
-            SourceMessage(problem, source, sources, "listing chapters", announce = false, showSites = false)
+            SourceMessage(problem, source, sources, "listing chapters", announce = skipApproval && !approvalProblem, showSites = false)
         }
     }
 }
@@ -691,16 +711,33 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         linking = choice != null
     }
     val problem = opened.problem.takeUnless { opened.loading }
-    // The pinned title messages announce the notice together with any current failure.
+    val refused = source?.website?.let(::refusedSites)
+    val asked = source?.website?.asked.orEmpty().toSet()
+    // The site list and the failure arrive separately. A pinned failure covers only its first set,
+    // and that set keeps its original announcement even if a retry replaces the failure.
+    val approval = problem == SourceProblem.OriginNotApproved || state.notice == SourceProblem.OriginNotApproved.explanation()
+    val pinned = if (approval && asked.isNotEmpty()) remember { PinnedApproval(asked) } else null
+    val announcedBy = remember(asked) { pinned?.takeIf { it.sites == asked } }
     val listState = state.copy(notice = null)
-    SourceList(name, if (browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, listState, sources, modifier) {
+    val backLabel = if (browsing?.titleOnly == true) "Back to the search" else "Back to the list"
+    SourceList(name, backLabel, onBack, listState, sources, modifier, announcement = {
+        if (announcedBy == null && refused != null) key(asked) {
+            Spacer(Modifier.size(1.dp).semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = refused
+            })
+        }
+    }) {
         if (state.notice != null || source == null || problem != null) {
             stickyHeader(key = "messages") {
-                TitleMessages(state.notice, problem, source, configured?.standing?.explanation(), sources)
+                TitleMessages(
+                    state.notice, problem, source, configured?.standing?.explanation(), sources,
+                    skipApproval = pinned != null && pinned !== announcedBy,
+                )
             }
         }
         if (source == null) return@SourceList
-        source.website?.let(::refusedSites)?.let { refused ->
+        if (refused != null) {
             item(key = "refused-sites") {
                 Column(Modifier.repositoryContent()) {
                     Text(refused, style = MaterialTheme.typography.bodyMedium)
