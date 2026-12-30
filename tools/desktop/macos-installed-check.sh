@@ -263,7 +263,7 @@ wait_settled() {
     done
     expect_held offline/owner.lock
     expect_held library.lock
-    echo "$report"
+    echo "Preliminary, from a copy taken while Renkan runs: $report"
     rm -f "$copy"
 }
 
