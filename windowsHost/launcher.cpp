@@ -279,6 +279,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         }
         env += L"RENKAN_PROBE_AC=" + storage.wstring() + L'\0';
     }
+    if (mode == "jvm-diagnostic") env += wstring(L"RENKAN_PROBE_BAD_OPTION=1") + L'\0';
     env += wstring(L"SystemRoot=") + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
            + L"TMP=" + cwd.wstring() + L'\0' + L"USERPROFILE=" + cwd.wstring() + L'\0';
     wchar_t command[] = L"bootstrap.exe";
@@ -340,7 +341,8 @@ int wmain(int argc, wchar_t** argv) try {
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
             mode == "after-reply" || readOnlyStorage(mode) || mode == "sid-suspended" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
-            mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
+            mode == "jvm-diagnostic" || mode == "unframed" || mode == "crash" || mode == "lpac-empty" ||
+            mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
     if (readOnlyStorage(mode)) request = "readonly\n";
     if (fixture) {

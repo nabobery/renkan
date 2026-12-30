@@ -102,6 +102,12 @@ public final class Probe {
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         var out = new DataOutputStream(new FileOutputStream(FileDescriptor.out));
         String mode = in.readLine();
+        if (mode.equals("unframed")) {
+            System.err.print("oops");
+            System.err.flush();
+            in.read();
+            return;
+        }
         Path cwd = Path.of("").toAbsolutePath().normalize();
         try (var runtime = Files.newInputStream(Path.of(System.getProperty("java.home"), "lib", "modules"))) {
             if (runtime.read() < 0) throw new EOFException();

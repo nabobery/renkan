@@ -522,6 +522,15 @@ def crash_and_lifecycle():
 
 def lifecycle():
     junction_test()
+    code, log = launch("jvm-diagnostic")
+    dropped = re.search(r"^JVM diagnostics dropped=([1-9]\d*)$", log, re.MULTILINE)
+    framed = (not code and dropped and "jvm=create failed -6" in log.splitlines()
+              and "RenkanInvalidOption" not in log and "active=0 exit=0" in log and clean())
+    row("framed JVM refusal", framed, f"JNI_EINVAL, {dropped[0]}" if framed else log[-400:])
+    code, log = launch("unframed")
+    refused = (code == 1 and f"refused length {int.from_bytes(b'oops', 'big')}" in log.splitlines()
+               and "refused: oversized frame" in log and clean())
+    row("unframed stderr", refused, "refused before allocation" if refused else log[-400:])
     code, log = launch("printing")
     safe = not code and "print=A????B\n" in log and "\033" not in log
     row("safe frame output", safe, "" if safe else repr(log[-300:]))

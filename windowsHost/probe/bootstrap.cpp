@@ -103,11 +103,12 @@ int main() {
     decltype(&JNI_CreateJavaVM) create;
     memcpy(&create, &symbol, sizeof(create));
     if (!create) return 13;
+    bool badOption = GetEnvironmentVariableW(L"RENKAN_PROBE_BAD_OPTION", nullptr, 0) != 0;
     const char* settings[] = {
         "-Djava.class.path=..\\image\\probe.jar", "-Djava.awt.headless=true", "-Duser.home=.", "-Djava.io.tmpdir=.",
         "-Xmx64m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-HeapDumpOnOutOfMemoryError",
         "-XX:-CreateCoredumpOnCrash", "-XX:-UsePerfData", "-XX:+DisableAttachMechanism",
-        readonly ? "-XX:+ErrorFileToStderr" : "-XX:ErrorFile=./hs_err_pid%p.log"
+        badOption ? "-XX:RenkanInvalidOption=1" : readonly ? "-XX:+ErrorFileToStderr" : "-XX:ErrorFile=./hs_err_pid%p.log"
     };
     JavaVMOption options[std::size(settings)]{};
     for (size_t i = 0; i < std::size(settings); ++i) options[i].optionString = const_cast<char*>(settings[i]);
@@ -116,7 +117,7 @@ int main() {
     JNIEnv* env;
     jint status = create(&vm, reinterpret_cast<void**>(&env), &args);
     if (status != JNI_OK) {
-        if (readonly) return frame("jvm=create failed " + std::to_string(status) + "\n") ? 0 : 19;
+        if (readonly || badOption) return frame("jvm=create failed " + std::to_string(status) + "\n") ? 0 : 19;
         return 14;
     }
     jclass probe = env->FindClass("Probe");
