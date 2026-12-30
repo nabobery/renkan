@@ -67,13 +67,31 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
 
     data object NotificationsRequested : Switch("notifications_requested", default = false)
 
+    /** Where the desktop opens a reader window, as the last one was placed, or null until one was. See ADR 0046. */
+    data object ReaderWindowBounds : DeviceSetting<WindowBounds?>("reader_window_bounds", default = null) {
+        override fun encode(value: WindowBounds?) = value?.run { "$x,$y,$width,$height" }.orEmpty()
+
+        override fun decode(stored: String): WindowBounds? {
+            val parts = stored.split(',').map { it.toIntOrNull() ?: return null }
+            if (parts.size != 4 || parts[2] <= 0 || parts[3] <= 0) return null
+            return WindowBounds(parts[0], parts[1], parts[2], parts[3]).takeIf { encode(it) == stored }
+        }
+    }
+
     internal companion object {
         val all: List<DeviceSetting<*>>
             get() = listOf(
                 UnmeteredOnly, DownloadsPaused, DownloadRetention,
                 RefreshSchedule, RefreshUnmeteredOnly, RefreshBatteryNotLow,
-                SetupCompleted, NotificationsRequested,
+                SetupCompleted, NotificationsRequested, ReaderWindowBounds,
             )
+    }
+}
+
+/** A window's place on the desktop in the window system's units: its top left corner at ([x], [y]), [width] wide and [height] tall. */
+data class WindowBounds(val x: Int, val y: Int, val width: Int, val height: Int) {
+    init {
+        require(width > 0 && height > 0) { "A window needs a positive size." }
     }
 }
 
