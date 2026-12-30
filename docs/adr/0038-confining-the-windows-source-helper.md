@@ -111,6 +111,8 @@ In that run the `readonly` JVM answered. Both working and temporary directory wr
 
 [Hosted CI run 52711912546](https://github.com/nabobery/renkan/actions/runs/52711912546) at `b38e9a9c` reported `AC DACL=protected` before resume. With that list on the profile's `AC` folder, the JVM answered and the working directory, temporary directory and `AC` writes were all denied. The unprotected `readonly` run in the same job again wrote to `AC`. The profileless launch was again refused with error 2. The denial covers only the three paths the probe tried, under the runner's administrator account. That run did not test subfolder writes or recovery after launcher death with the protected DACL.
 
+[Hosted CI run 52716664559](https://github.com/nabobery/renkan/actions/runs/52716664559) at `f54f9e9e` repeated those results. Windows had created four `AC` subfolders: `INetCache`, `INetCookies`, `INetHistory` and `Temp`. Each inherited the protected list, none granted the container access, and the probe's write in each was denied. Recovery after launcher death removed the session, the profile and its `AC` folder, both for the protected folder and for a registered `.sid` session. A rejected JVM option returned `JNI_EINVAL`, with one diagnostic dropped and the response still framed.
+
 The hosted CI job summary and `windows-host-results` artifact contain the same table. Match the commit and runner image to the run before comparing results. Only the report is uploaded.
 
 | Hosted CI check | What to look for |
