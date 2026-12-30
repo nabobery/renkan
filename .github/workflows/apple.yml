@@ -70,6 +70,24 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
           validate-wrappers: true
 
+      # ~/.konan holds the Kotlin/Native compiler, its LLVM and the compiled caches of every
+      # library the test binary and the framework link. Building those caches is most of a cold
+      # link. The library versions in the catalog decide what it holds.
+      - name: Name the Kotlin/Native cache
+        id: konan
+        run: |
+          kotlin=$(sed -n 's/^kotlin = "\(.*\)"$/\1/p' gradle/libs.versions.toml)
+          [ -n "$kotlin" ] || { echo "::error::No kotlin version in gradle/libs.versions.toml"; exit 1; }
+          echo "prefix=konan-$RUNNER_OS-$RUNNER_ARCH-$kotlin-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Kotlin/Native cache
+        id: konan-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.konan
+          key: ${{ steps.konan.outputs.prefix }}${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: ${{ steps.konan.outputs.prefix }}
+
       - name: Create an iPhone simulator
         id: simulator
         run: |
@@ -93,6 +111,13 @@ jobs:
           xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath iosApp/build
           CODE_SIGNING_ALLOWED=NO build
+
+      - name: Save the Kotlin/Native cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.konan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.konan
+          key: ${{ steps.konan-cache.outputs.cache-primary-key }}
 
       - name: Launch the app on the simulator
         env:
