@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <werapi.h>
 #include <jni.h>
+#include "frame.h"
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -16,11 +17,11 @@ static jint JNICALL discardDiagnostic(FILE*, const char*, va_list) {
 }
 
 static bool frame(const std::string& report) {
-    DWORD length = _byteswap_ulong(static_cast<DWORD>(report.size()));
-    DWORD sent;
-    HANDLE pipe = GetStdHandle(STD_OUTPUT_HANDLE);
-    return WriteFile(pipe, &length, sizeof(length), &sent, nullptr) && sent == sizeof(length) &&
-           WriteFile(pipe, report.data(), DWORD(report.size()), &sent, nullptr) && sent == report.size();
+    return writeFrame(report, [](std::string_view bytes) {
+        DWORD sent;
+        return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), DWORD(bytes.size()), &sent, nullptr)
+               && sent == bytes.size();
+    });
 }
 
 static std::string tryWrite(const std::filesystem::path& path) {

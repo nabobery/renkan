@@ -5,6 +5,7 @@
 #include <userenv.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include "ac_access.h"
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -202,7 +203,7 @@ struct AcFolders {
     wstring paths;
     unsigned count = 0;
 
-    void inspect(HANDLE parent, PSID container, PSID user, const wstring& prefix = L"", unsigned depth = 0) {
+    void inspect(HANDLE parent, const wstring& container, PSID user, const wstring& prefix = L"", unsigned depth = 0) {
         entryNames(parent, [&](const wstring& name, DWORD flags) {
             if (!(flags & FILE_ATTRIBUTE_DIRECTORY)) return;
             require(depth < 16 && count < 64 && paths.size() + prefix.size() + name.size() < 8192,
@@ -234,7 +235,7 @@ struct AcFolders {
                 if (ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
                 require(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE, "unsupported AC child ACE");
                 auto sid = &ace->SidStart;
-                if (EqualSid(sid, container) && ace->Mask) containerAllow = true;
+                if (ace->Mask && containerTrustee(sidText(sid), container)) containerAllow = true;
                 if (!(ace->Header.AceFlags & INHERITED_ACE) || (ace->Header.AceFlags & INHERIT_ONLY_ACE) ||
                     ace->Mask != FILE_ALL_ACCESS) continue;
                 if (IsWellKnownSid(sid, WinLocalSystemSid)) systemFull = true;
@@ -283,7 +284,7 @@ inline bool protectProfileStorage(const fs::path& storage, const wstring& name, 
                 "unexpected AC ACE");
     }
     auto user = tokenInfo(GetCurrentProcessToken(), TokenUser);
-    folders.inspect(directory.get(), container, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
+    folders.inspect(directory.get(), sidText(container), reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
     std::cout << "AC children=" << folders.count << "\n";
     return true;
 }
