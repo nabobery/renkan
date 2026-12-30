@@ -256,7 +256,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     try {
         require(mode != "blocked", "executable lock ignored");
         inject(mode, "assignment");
-        verify(pi.hProcess, owner, sid, pipes[0], pipes[1], cap.Sid);
+        verify(pi.hProcess, owner, sid, pipes[0], pipes[1], cap.Sid, lpac);
         data.child.reset();
         control.child.reset();
         if (mode == "suspended") barrier(pi.dwProcessId);

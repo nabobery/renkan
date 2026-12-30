@@ -25,10 +25,13 @@ inline Handle makeJob(const string& mode) {
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION cpu{};
     cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
     cpu.CpuRate = 2000;
-    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD};
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{
+        JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD | JOB_OBJECT_UILIMIT_GLOBALATOMS |
+        JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+        JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS};
     check(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)), "job limits");
     check(SetInformationJobObject(job.get(), JobObjectCpuRateControlInformation, &cpu, sizeof(cpu)), "CPU limit");
-    check(SetInformationJobObject(job.get(), JobObjectBasicUIRestrictions, &ui, sizeof(ui)), "clipboard limits");
+    check(SetInformationJobObject(job.get(), JobObjectBasicUIRestrictions, &ui, sizeof(ui)), "UI limits");
     auto actual = query<decltype(limits)>(job.get(), JobObjectExtendedLimitInformation);
     auto rate = query<decltype(cpu)>(job.get(), JobObjectCpuRateControlInformation);
     auto restrictions = query<decltype(ui)>(job.get(), JobObjectBasicUIRestrictions);
@@ -42,7 +45,7 @@ inline Handle makeJob(const string& mode) {
     return job;
 }
 
-inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE output, PSID capability) {
+inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE output, PSID capability, bool lpac) {
     BOOL member;
     check(IsProcessInJob(child, job, &member), "job membership");
     require(member && active(job) == 1, "job assignment");
@@ -71,9 +74,19 @@ inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE
     std::wcout << L"token " << sidText(sid) << L" integrity=" << sidText(level)
                << L" capabilities=" << caps->GroupCount << L" noChild=" << policy.NoChildProcessCreation << L"\n";
     auto list = reinterpret_cast<TOKEN_GROUPS*>(groups.data());
+    bool allPackages = false;
     std::wcout << L"groups";
-    for (DWORD i = 0; i < list->GroupCount; ++i) std::wcout << L" " << sidText(list->Groups[i].Sid);
+    for (DWORD i = 0; i < list->GroupCount; ++i) {
+        auto group = list->Groups[i].Sid;
+        std::wcout << L" " << sidText(group);
+        if (IsWellKnownSid(group, WinBuiltinAnyPackageSid)) allPackages = true;
+    }
     std::wcout << L"\n";
+    DWORD lessPrivileged = 0, returned;
+    check(GetTokenInformation(raw, TokenIsLessPrivilegedAppContainer, &lessPrivileged, sizeof(lessPrivileged),
+                              &returned), "query LPAC");
+    std::cout << "LPAC=" << (lessPrivileged != 0) << " allPackages=" << allPackages << "\n";
+    require((lessPrivileged != 0) == lpac && allPackages != lpac, "unexpected AppContainer privileges");
     for (auto pipe : {input, output}) {
         HANDLE copy;
         check(DuplicateHandle(child, pipe, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS), "pipe inheritance");
