@@ -284,7 +284,9 @@ function Get-RenkanInstallations {
 }
 
 # Fails unless the only Renkan installed is $Package, both to Windows Installer and in Installed apps, and it is
-# installed for the current user in its install folder, with its Installed apps entry under HKCU.
+# installed for the current user in its install folder. Windows Installer keeps the Installed apps entry of every MSI
+# under HKLM, a per-user one included, and shows a per-user one only to the user who installed it, so the assignment
+# type, not the entry's hive, says the product is installed for the current user.
 function Assert-OnlyInstalled($Package) {
     $installed = Get-RenkanInstallations
     $installed.Products | ForEach-Object {
@@ -311,7 +313,6 @@ function Assert-OnlyInstalled($Package) {
     if ($installed.Entries[0].Version -ne $Package.Version) {
         throw "The Installed apps entry has version $($installed.Entries[0].Version), not $($Package.Version)"
     }
-    if ($installed.Entries[0].Hive -ne 'HKCU') { throw "The Installed apps entry is under $($installed.Entries[0].Hive), not HKCU" }
 }
 
 function Assert-NothingInstalled {
