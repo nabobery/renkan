@@ -100,11 +100,11 @@ jobs:
           fail() {
             local message=$1 output=${2-}
             if [ -n "$output" ]; then
-              output=${output//'%'/%25}
-              output=${output//$'\r'/%0D}
-              output=${output//$'\n'/%0A}
-              message="$message:%0A$output"
+              message="$message:"$'\n'"$output"
             fi
+            message=${message//'%'/%25}
+            message=${message//$'\r'/%0D}
+            message=${message//$'\n'/%0A}
             echo "::error::$message"
             exit 1
           }
@@ -126,7 +126,9 @@ jobs:
           }
 
           app=desktopApp/build/compose/binaries/main/app/Renkan.app
-          built=$(lipo -archs "$app/Contents/MacOS/Renkan" 2>&1) || fail "lipo could not read the launcher's architectures" "$built"
+          lipo_errors=$(mktemp)
+          built=$(lipo -archs "$app/Contents/MacOS/Renkan" 2>"$lipo_errors") \
+            || fail "lipo could not read the launcher's architectures" "$(cat "$lipo_errors")"
           if [ "$built" != "$ARCH" ]; then
             fail "The launcher is built for $built, not $ARCH"
           fi
