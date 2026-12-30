@@ -353,7 +353,7 @@ internal fun CopyOutcome.text() = when (this) {
             "gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
     CopyOutcome.CapacityUnavailable -> "The latest copy waits until other work ends and free space can be checked."
     CopyOutcome.TooLarge -> "The library is larger than a copy can hold on this device."
-    CopyOutcome.Full -> "The latest copy failed because the folder's disk is too full."
+    CopyOutcome.Full -> "There was not enough disk space for the latest copy."
     CopyOutcome.LostAccess -> "The latest copy failed because Renkan can no longer use the folder. Choose another one with Change folder."
     CopyOutcome.Invalid -> "The latest copy didn't read back as written, so it doesn't count."
     CopyOutcome.Failed -> "The latest copy failed."
