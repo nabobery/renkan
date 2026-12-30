@@ -114,6 +114,7 @@ public final class Probe {
         record("environment", System.getenv("RENKAN_PARENT") == null ? "clean" : "open");
         Files.writeString(Path.of("previous"), UUID.randomUUID().toString(), StandardOpenOption.CREATE_NEW);
         record("fresh", "true");
+        if (mode.equals("normal")) record("marker bytes", Long.toString(Files.size(Path.of("previous"))));
         if (mode.equals("readonly-file")) Files.setAttribute(Path.of("previous"), "dos:readonly", true);
         if (mode.equals("check")) check(in);
         if (mode.equals("crash")) record("crash", "armed");

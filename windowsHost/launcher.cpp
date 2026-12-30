@@ -161,6 +161,11 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
         DWORD status;
         check(GetExitCodeProcess(process, &status), "read exit");
         require(status == (mode == "crash" ? 1u : 0u), "unexpected probe exit", status);
+        if (mode == "normal") {
+            auto info = query<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>(
+                data.job, JobObjectBasicAndIoAccountingInformation);
+            std::cout << "response bytes=" << length << "\nWriteTransferCount=" << info.IoInfo.WriteTransferCount << "\n";
+        }
         if (mode == "crash") verifyCrash(directory, pid);
     }
 }
