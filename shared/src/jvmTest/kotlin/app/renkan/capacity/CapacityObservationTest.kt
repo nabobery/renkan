@@ -173,6 +173,35 @@ class CapacityObservationTest {
     }
 
     @Test
+    fun listingSamplesStopAtTheFirstCommit() {
+        val extension = CapacityDesktopChild.sqliteExtension() ?: return
+        val driver = TimingDriver(extension)
+        val profile = SqliteProfile()
+        driver.reset(profile)
+        driver.open(":memory:").use { db ->
+            fun execute(sql: String) = db.prepare(sql).use { it.step() }
+            fun listMembers() {
+                execute("BEGIN DEFERRED")
+                execute("SELECT * FROM series s, series e ORDER BY s.rowid, e.rowid")
+                execute("COMMIT")
+            }
+            execute("BEGIN IMMEDIATE")
+            execute("CREATE TABLE series (id INTEGER)")
+            execute("COMMIT")
+            listMembers()
+            assertTrue(profile.complete)
+            val count = profile.listing.count
+            val maximum = profile.listing.maxBytes
+            assertTrue(count > 0 && maximum > 0)
+
+            execute("CREATE TABLE payload AS SELECT zeroblob(131072)")
+            listMembers()
+            assertEquals(count, profile.listing.count)
+            assertEquals(maximum, profile.listing.maxBytes)
+        }
+    }
+
+    @Test
     fun aReopenedConnectionCannotSupplyMissingListingSamples() {
         val extension = CapacityDesktopChild.sqliteExtension() ?: return
         val driver = TimingDriver(extension)

@@ -188,9 +188,15 @@ class SummarizeTest(unittest.TestCase):
             "statements": {"chapter": {"prepares": 1000, "steps": 2000,
                                        "prepareNanos": 12500000, "stepNanos": 20700000}},
         }
-        report = "\n".join(self.lines([run]))
-        self.assertIn("123456", report)
-        self.assertIn("654321", report)
+        second = normal_heap_run(2)
+        second["sqliteProfile"] = dict(run["sqliteProfile"], writeCacheBytes=222222, listingCacheBytes=333333)
+        report = "\n".join(self.lines([run, second]))
+        sections = report.split("#### ")[1:]
+        self.assertEqual(2, len(sections))
+        self.assertIn(", run 1,", sections[0])
+        self.assertIn("write 123456 (16 samples), listing 654321 (3 samples)", sections[0])
+        self.assertIn(", run 2,", sections[1])
+        self.assertIn("write 222222 (16 samples), listing 333333 (3 samples)", sections[1])
         self.assertIn("| chapter | 1000 | 2000 | 12.5 | 20.7 |", report)
         self.assertNotIn("passingRuns", report)
         with self.assertRaisesRegex(SystemExit, "separately"):

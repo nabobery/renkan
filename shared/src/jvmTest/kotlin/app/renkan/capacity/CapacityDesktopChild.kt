@@ -74,8 +74,10 @@ object CapacityDesktopChild {
     private const val DATABASE = "library.db"
     private const val WORK = "work"
 
+    internal val sqliteProfiling = System.getenv("RENKAN_CAPACITY_SQLITE")?.toBooleanStrict() == true
+
     internal fun sqliteExtension(): String? {
-        if (System.getenv("RENKAN_CAPACITY_SQLITE")?.toBooleanStrict() != true) return null
+        if (!sqliteProfiling) return null
         val file = Path.of("build/capacity/librenkan_cache.so").toAbsolutePath()
         check(Files.isRegularFile(file)) { "Build the SQLite cache extension first" }
         return file.toString()
