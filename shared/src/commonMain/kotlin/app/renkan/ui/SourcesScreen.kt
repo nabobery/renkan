@@ -83,7 +83,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -651,20 +650,22 @@ private val TitleStatus.label: String
     }
 
 private data class SiteAnnouncements(
-    val sites: Set<SiteOrigin> = emptySet(),
+    val lastAnnounced: Set<SiteOrigin> = emptySet(),
     val pinnedMessageCoveredSites: Boolean = false,
-    val announceCount: Boolean = false,
+    val titleStatus: String? = null,
 ) {
     // A failure can arrive before its sites. Once it covers a set, allowing those sites
     // must not let the same pinned message swallow the next refusal.
-    fun update(asked: Set<SiteOrigin>, pinned: Boolean): SiteAnnouncements {
+    fun update(asked: Set<SiteOrigin>, message: String?, pinned: Boolean): SiteAnnouncements {
+        val newSite = !lastAnnounced.containsAll(asked)
         return SiteAnnouncements(
-            sites = asked,
+            lastAnnounced = if (newSite) asked else lastAnnounced,
             pinnedMessageCoveredSites = pinned && (pinnedMessageCoveredSites || asked.isNotEmpty()),
-            announceCount = when {
-                asked == sites -> announceCount
-                asked.isEmpty() -> false
-                else -> !pinned || pinnedMessageCoveredSites
+            titleStatus = when {
+                asked == lastAnnounced -> titleStatus
+                !newSite || message == null || (pinned && !pinnedMessageCoveredSites) -> null
+                message == titleStatus -> "The requested sites changed. $message"
+                else -> message
             },
         )
     }
@@ -673,14 +674,19 @@ private data class SiteAnnouncements(
 @Composable
 private fun TitleMessages(
     notice: String?,
-    problem: SourceProblem?,
+    opened: OpenedTitle,
     source: ConfiguredSource?,
     unavailable: String?,
     sources: Sources,
 ) {
+    val problem = opened.problem.takeUnless { opened.loading }
     val approvalNotice = notice == SourceProblem.OriginNotApproved.explanation()
-    val approvalProblem = source != null && problem == SourceProblem.OriginNotApproved
+    val approvalProblem = source != null && opened.problem == SourceProblem.OriginNotApproved
     val separateNotice = approvalNotice || approvalProblem
+    val duplicateApproval = approvalNotice && approvalProblem
+    // Retrying can replace the opened title with a loading snapshot that has no problem.
+    var noticeCovered by remember(notice) { mutableStateOf(false) }
+    if (duplicateApproval) SideEffect { noticeCovered = true }
     Column(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
             .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
@@ -691,8 +697,10 @@ private fun TitleMessages(
         if (notice != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val message = when {
-                    approvalNotice && approvalProblem -> Modifier.clearAndSetSemantics {}
-                    separateNotice -> Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                    duplicateApproval && !opened.loading -> Modifier.clearAndSetSemantics {}
+                    separateNotice -> Modifier.semantics(mergeDescendants = true) {
+                        if (!noticeCovered && !duplicateApproval) liveRegion = LiveRegionMode.Polite
+                    }
                     else -> Modifier
                 }
                 Text(notice, Modifier.weight(1f).then(message))
@@ -749,31 +757,28 @@ private fun SourceTitleContent(
     val asked = source?.website?.asked.orEmpty().toSet()
     val approval = problem == SourceProblem.OriginNotApproved || state.notice == SourceProblem.OriginNotApproved.explanation()
     var previous by remember { mutableStateOf(SiteAnnouncements()) }
-    val announcements = previous.update(asked, approval)
+    val announcements = previous.update(asked, refused, approval)
     SideEffect { previous = announcements }
-    val titleStatus = refused.takeIf { announcements.announceCount }
     val listState = state.copy(notice = null)
     val backLabel = if (browsing?.titleOnly == true) "Back to the search" else "Back to the list"
     SourceList({
-        key(asked.takeIf { titleStatus != null }) {
-            val status = if (titleStatus == null) Modifier else Modifier.semantics {
+        RepositoryTitle(name, Modifier.semantics {
+            announcements.titleStatus?.let {
                 liveRegion = LiveRegionMode.Polite
-                stateDescription = titleStatus
+                stateDescription = it
             }
-            RepositoryTitle(name, status)
-        }
+        })
     }, backLabel, onBack, listState, sources, modifier) {
         if (state.notice != null || source == null || problem != null) {
             stickyHeader(key = "messages") {
-                TitleMessages(state.notice, problem, source, configured?.standing?.explanation(), sources)
+                TitleMessages(state.notice, opened, source, configured?.standing?.explanation(), sources)
             }
         }
         if (source == null) return@SourceList
         if (refused != null) {
             item(key = "refused-sites") {
                 Column(Modifier.repositoryContent()) {
-                    val message = if (titleStatus == null) Modifier else Modifier.clearAndSetSemantics { testTag = "refused-sites" }
-                    Text(refused, message, style = MaterialTheme.typography.bodyMedium)
+                    Text(refused, style = MaterialTheme.typography.bodyMedium)
                     SitesButton(source, sources)
                 }
             }
