@@ -28,7 +28,7 @@ The broker keeps the credentials. The helper sees response bodies, which may con
 
 ### Writable storage
 
-First try to run the helper with no writable storage. The goal is a kernel-enforced limit of zero that a standard user can apply. The JVM answered without a write grant from the launcher, but Windows gave the helper write access to the profile's `AC` folder. On the hosted runner the helper needed a registered profile to start. Test whether it can start with writes to that folder denied.
+First try to run the helper with no writable storage. The goal is a kernel-enforced limit of zero that a standard user can apply. The JVM answered without a write grant from the launcher, but Windows gave the helper write access to the profile's `AC` folder. On the hosted runner the helper needed a registered profile to start. With a protected access list on that folder that gives the helper no access, the JVM still answered and every write it tried was denied. The next step is to measure this on a physical machine as a standard user, and with the helper's real workload.
 
 Only if the JVM needs temporary space, measure the allocated size of all writable trees and enforce a bound throughout the helper's lifetime, including shutdown. The prototype does not implement this fallback. The 2 MiB test workload set the observed 1 MiB overshoot. It establishes no safe tolerance. The job's cumulative `WriteTransferCount` includes pipe writes, so it cannot serve as a storage limit. A single response under [ADR 0043](./0043-desktop-helper-process-and-protocol.md) can carry 64 MiB over the helper's output pipe, far above the prototype's 1 MiB cutoff.
 
@@ -105,7 +105,7 @@ In that run the `readonly` JVM answered. Both working and temporary directory wr
 
 [Hosted CI run 52709994023](https://github.com/nabobery/renkan/actions/runs/52709994023) at `5e17c17f` found `noAllAppPkg=0` in the ordinary AppContainer and `noAllAppPkg=1` in LPAC. It repeated the working, temporary and profile folder results and the 146-byte job count. The only failure was the profileless launch. With a derived SID and no registered profile, `CreateProcessW` returned `ERROR_FILE_NOT_FOUND` (2) before the bootstrap could run. The registered profile was required for this launch on that runner. The AC folder lookup runs separately and supplies only a fixture path in the environment.
 
-The protected AC test measures whether the JVM still answers and whether the helper can write to the folder. A successful write rules out this DACL as a storage bound. A denial covers the tested path alone. The hosted result is pending.
+[Hosted CI run 52711912546](https://github.com/nabobery/renkan/actions/runs/52711912546) at `b38e9a9c` reported `AC DACL=protected` before resume. With that list on the profile's `AC` folder, the JVM answered and the working directory, temporary directory and `AC` writes were all denied. The unprotected `readonly` run in the same job again wrote to `AC`. The profileless launch was again refused with error 2. The denial covers only the three paths the probe tried, under the runner's administrator account.
 
 The hosted CI job summary and `windows-host-results` artifact contain the same table. Match the commit and runner image to the run before comparing results. Only the report is uploaded.
 
