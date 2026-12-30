@@ -59,12 +59,19 @@ internal fun treeLabel(tree: String): String = try {
     val uri = Uri.parse(tree)
     val id = DocumentsContract.getTreeDocumentId(uri)
     if (uri.scheme == ContentResolver.SCHEME_CONTENT && uri.authority == "com.android.externalstorage.documents" && ':' in id) {
-        id.substringAfter(':').ifBlank { "Top folder of the device's storage" }
+        storageTreeLabel(id)
     } else {
         OTHER_PROVIDER
     }
 } catch (_: IllegalArgumentException) {
     OTHER_PROVIDER
+}
+
+internal fun storageTreeLabel(id: String): String {
+    val volume = id.substringBefore(':')
+    val path = id.substringAfter(':')
+    if (volume == "primary") return path.ifBlank { "Top folder of the device's storage" }
+    return if (path.isBlank()) "Top folder of $volume" else "$path on $volume"
 }
 
 private const val OTHER_PROVIDER = "A folder from another app"

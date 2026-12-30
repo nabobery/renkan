@@ -14,6 +14,14 @@ class AndroidTreeSpaceTest {
     private val removable = "abcd-1234"
 
     @Test
+    fun folderLabelsDistinguishRemovableStorageFromTheDevice() {
+        assertEquals("Backups", storageTreeLabel("primary:Backups"))
+        assertEquals("Top folder of the device's storage", storageTreeLabel("primary:"))
+        assertEquals("Backups on 1A2B-3C4D", storageTreeLabel("1A2B-3C4D:Backups"))
+        assertEquals("Top folder of 1A2B-3C4D", storageTreeLabel("1A2B-3C4D:"))
+    }
+
+    @Test
     fun onlyTheSelectedVolumeIsMeasuredAndEachCheckIsFresh() {
         var bytes = 150L
         val volumes = listOf(

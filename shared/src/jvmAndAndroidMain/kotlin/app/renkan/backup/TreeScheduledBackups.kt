@@ -305,10 +305,16 @@ internal class TreeScheduledBackups(
         mutableState.update { state ->
             if (epoch != current || !state.scheduled) return@update state
             val read = retention.getOrElse {
-                return@update state.copy(schedule = state.schedule?.copy(latest = reported?.outcome ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed)
-                    .noticed(state)
+                return@update state.copy(
+                    schedule = state.schedule?.copy(latest = reported?.outcome ?: CopyOutcome.Failed),
+                    problem = state.problem ?: ScheduleProblem.SettingsUnreadable,
+                ).noticed(state)
             } ?: return@update state
-            state.copy(schedule = describe(read), manualCleanup = read.room.cleanup()).noticed(state)
+            state.copy(
+                schedule = describe(read),
+                manualCleanup = read.room.cleanup(),
+                problem = state.problem.takeUnless { it == ScheduleProblem.SettingsUnreadable },
+            ).noticed(state)
         }
     }
 
@@ -347,15 +353,38 @@ internal class TreeScheduledBackups(
     }
 
     override fun chooseFolder() = background {
-        val ticket = changes.withLock { if (running) null else ++choosing } ?: return@background
+        val ticket = changes.withLock {
+            if (running && !state.value.needsFolderAccess) return@background
+            ++choosing
+        }
         val tree = pick() ?: return@background
         changes.withLock {
-            if (ticket != choosing || running) return@background
+            if (ticket != choosing) return@background
+            if (running) {
+                if (state.value.needsFolderAccess) restoreAccess(tree)
+                return@background
+            }
             mutableState.update { it.copy(working = true, problem = null) }
             val room = schedule.folderRoom(tree)
             chosen = tree
             mutableState.update { it.copy(folder = label(tree), manualCleanup = room.cleanup(), working = false) }
         }
+    }
+
+    private suspend fun restoreAccess(tree: String) {
+        mutableState.update { it.copy(working = true, problem = null) }
+        try {
+            access.update { settings ->
+                requireNotNull(settings)
+                require(settings.getProperty("tree") == tree && owner(settings)?.unfinished == true)
+                settings
+            }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return refuse(ScheduleProblem.RestoreAccessFailed)
+        }
+        mutableState.update { it.copy(working = false) }
+        wake.trySend(Unit)
     }
 
     override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean, encrypted: Boolean) = background {
@@ -512,7 +541,7 @@ internal class TreeScheduledBackups(
         val settings = withContext(Dispatchers.IO) { access.journal.read() }
         val current = settings?.let { owner(it) ?: return ScheduleProblem.SettingsFailed }
         if (current?.unfinished == true) {
-            schedule.onForeground(library.openDatabase())
+            report(epoch, schedule.onForeground(library.openDatabase()))
             if (schedule.status()?.unfinished == true) return ScheduleProblem.CopyUnfinished
         }
         val name = current?.secretId?.let(::keyName)

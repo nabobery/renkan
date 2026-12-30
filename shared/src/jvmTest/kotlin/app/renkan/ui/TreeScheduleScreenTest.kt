@@ -16,6 +16,7 @@ import app.renkan.backup.Moment
 import app.renkan.backup.RecoveryState
 import app.renkan.backup.ScheduleCopies
 import app.renkan.backup.ScheduleControl
+import app.renkan.backup.ScheduleProblem
 import app.renkan.backup.ScheduleState
 import app.renkan.backup.ScheduledBackups
 import kotlin.test.Test
@@ -28,6 +29,8 @@ class TreeScheduleScreenTest {
     private class OnlyCoreControls(val fake: BackupExportScreenTest.FakeSchedule = BackupExportScreenTest.FakeSchedule()) : ScheduledBackups by fake {
         override val offered = emptySet<ScheduleControl>()
         override val state = fake.state
+        var picks = 0
+        override fun chooseFolder() { picks++ }
         var calls = 0
         val recovered = mutableListOf<FoundCopy>()
         override fun recover(copy: FoundCopy) { recovered += copy }
@@ -68,6 +71,22 @@ class TreeScheduleScreenTest {
         waitForIdle()
         onNodeWithText("Turn the schedule off, then set it up again with a folder.", substring = true).assertExists()
         onNodeWithText("Change folder", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun anInterruptedCopyOffersTheSameFolderBeforeTurningOff() = runComposeUiTest {
+        backups.state.value = running.copy(
+            schedule = daily.copy(latest = CopyOutcome.LostAccess, unfinished = true),
+            problem = ScheduleProblem.CopyUnfinished,
+        )
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("Restore folder access before turning off the schedule.").assertExists()
+        onNodeWithText("A copy is still being checked.", substring = true).assertDoesNotExist()
+        onNodeWithText("Choose the same folder", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Turn the schedule off, then set it up again", substring = true).assertDoesNotExist()
+        onNodeWithText("Restore folder access").performScrollTo().performClick()
+        assertEquals(1, backups.picks)
+        assertEquals(0, backups.calls)
     }
 
     @Test

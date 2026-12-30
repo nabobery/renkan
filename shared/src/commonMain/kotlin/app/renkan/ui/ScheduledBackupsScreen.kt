@@ -104,7 +104,11 @@ internal fun ScheduledBackupsScreen(
             state.recoverySecret?.let { RecoverySecretShown(it, backups::secretSaved) }
             state.problem?.let { problem ->
                 Text(
-                    problem.text(),
+                    if (problem == ScheduleProblem.CopyUnfinished && state.needsFolderAccess) {
+                        "Restore folder access before turning off the schedule."
+                    } else {
+                        problem.text()
+                    },
                     Modifier.repositoryContent().announceWhen(state.recovery == RecoveryState.Idle),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
@@ -173,6 +177,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             else -> Line("Last saved ${last.text}.")
         }
         val result = when {
+            state.needsFolderAccess -> "Renkan lost access to this folder. Choose the same folder so Renkan can check the unfinished copy."
             manual && schedule.latest == CopyOutcome.CleanupIncomplete -> "Some files couldn't be removed."
             folderFull -> "The latest copy wasn't saved because this folder had too many files."
             state.manualCleanup == ManualCleanup.Blocked && schedule.latest == CopyOutcome.TooLarge && schedule.limit == null ->
@@ -193,7 +198,13 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
         if (crowded || manual && schedule.latest == CopyOutcome.CleanupIncomplete) {
             Explanation(MOVE_OLD_COPIES)
         }
-        if (schedule.unfinished) Line("An unfinished copy is checked before the next one.")
+        if (state.needsFolderAccess) {
+            OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
+                Text("Restore folder access")
+            }
+        } else if (schedule.unfinished) {
+            Line("An unfinished copy is checked before the next one.")
+        }
         if (state.backingUp) Line("Making a copy now…")
         if (ScheduleControl.BackUpNow in offered) {
             Button(onClick = backups::backUpNow, enabled = !state.working && !state.backingUp, modifier = Modifier.repositoryContent()) {
@@ -439,6 +450,8 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.KeptOutOfRange -> "Keep from $FEWEST_KEPT_COPIES to $MOST_KEPT_COPIES copies."
     ScheduleProblem.NoFolder -> "Choose a folder first."
     ScheduleProblem.FolderUnusable -> "Renkan can't write copies to that folder. Choose another one."
+    ScheduleProblem.RestoreAccessFailed -> "Renkan couldn't restore access. Select the original backup folder and allow access."
+    ScheduleProblem.SettingsUnreadable -> "The schedule's settings could not be read."
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."
     ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try again later."
     ScheduleProblem.SameFolder -> "That is already the schedule's folder."

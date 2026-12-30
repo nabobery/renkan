@@ -35,6 +35,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -737,6 +738,58 @@ class TreeScheduledBackupsTest {
     }
 
     @Test
+    fun onlyTheOriginalFolderCanRestoreAccessToAnInterruptedCopy() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        val journal = TreeJournal(Path.of("$path.backup-tree"))
+        try {
+            opened.setUp(encrypted = true)
+            visible.value = true
+            settled(backups) { it.schedule?.lastSuccess != null }
+            visible.value = false
+            val secret = keys.saved.toMap()
+            val pending = checkNotNull(opened.library.backupTrees).operations.withLock {
+                val records = checkNotNull(journal.read())
+                // Reopen the saved document as if verification had been interrupted.
+                for ((field, saved) in mapOf("attempt" to "id", "time" to "time", "expected" to "digest", "document" to "owned")) {
+                    records[field] = checkNotNull(records.remove("$saved.1"))
+                }
+                records.remove("success")
+                journal.save(records)
+                grants.reads.clear()
+                grants.writes.clear()
+                records
+            }
+            backups.turnOff()
+            val blocked = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+            assertEquals(CopyOutcome.LostAccess, blocked.schedule?.latest)
+            assertTrue(blocked.schedule!!.unfinished)
+            backups.chooseFolder()
+            trees.answer(1, "content://other/backups")
+            settled(backups) { !it.working && it.problem == ScheduleProblem.RestoreAccessFailed }
+            assertTrue(grants.writes.isEmpty())
+            assertEquals(pending["attempt"], journal.read()?.get("attempt"))
+
+            backups.chooseFolder()
+            trees.answer(2, tree)
+            settled(backups) { it.problem == null && !it.working }
+            assertEquals(setOf(tree), grants.writes)
+            assertEquals(pending["attempt"], journal.read()?.get("attempt"))
+            visible.value = true
+            val checked = settled(backups) { it.schedule?.unfinished == false }
+            assertEquals(0L, checked.schedule?.lastSuccess?.epochMillis)
+            assertEquals(pending["schedule"], journal.read()?.get("schedule"))
+            assertEquals(secret, keys.saved)
+            assertEquals(1, documents.created)
+            backups.turnOff()
+            settled(backups) { !it.scheduled }
+            assertTrue(keys.saved.isEmpty())
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
     fun theTimerKeepsRunningAfterAFailedTurnOff() = libraryTest { path ->
         val records = Path.of("$path.backup-tree")
         val journal = BreakingJournal(records)
@@ -755,7 +808,7 @@ class TreeScheduledBackupsTest {
             assertTrue(failed.scheduled)
             now += day
             backups.foreground()
-            settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }
+            assertEquals(ScheduleProblem.SettingsFailed, settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }.problem)
             backups.keep(2)
             settled(backups) { it.problem == null }
 
@@ -781,12 +834,13 @@ class TreeScheduledBackupsTest {
             Files.writeString(records, "broken=true\n")
             visible.value = true
             withTimeout(10_000) { failedRead.await() }
+            assertEquals(ScheduleProblem.SettingsUnreadable, backups.state.value.problem)
 
             // Only foreground's refresh can read this change while the timer is held, after sending its wake.
             saved.setProperty("keep", "3")
             Files.newOutputStream(records).use { saved.store(it, null) }
             backups.foreground()
-            settled(backups) { it.schedule?.kept == 3 }
+            assertNull(settled(backups) { it.schedule?.kept == 3 }.problem)
             assertEquals(0, documents.created)
             resumeTimer.complete(Unit)
             settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }

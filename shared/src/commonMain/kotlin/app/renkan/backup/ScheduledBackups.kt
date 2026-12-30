@@ -28,7 +28,7 @@ interface ScheduledBackups {
     /** The controls this device offers beyond setup, retention, turning off and recovery. A call to one left out changes nothing. */
     val offered: Set<ScheduleControl> get() = ScheduleControl.entries.toSet()
 
-    /** Asks for the folder a new schedule writes to. Ignored while a schedule is on. */
+    /** Chooses a folder for a new schedule or renews access to the original folder for an interrupted Android copy. */
     fun chooseFolder()
 
     /**
@@ -124,7 +124,10 @@ data class ScheduleState(
     val encryptionAvailable: Boolean = false,
     val recoverySecret: RecoverySecretText? = null,
     val manualCleanup: ManualCleanup? = null,
-)
+) {
+    internal val needsFolderAccess: Boolean
+        get() = manualCleanup != null && schedule?.unfinished == true && schedule.latest == CopyOutcome.LostAccess
+}
 
 /**
  * The folder's file count relative to the limit for new backups, independent of the last verified save. [Unknown] when
@@ -220,6 +223,8 @@ enum class ScheduleProblem {
 
     /** The folder can't be used: it is missing, can't be written to, or holds the app's own files. */
     FolderUnusable,
+    RestoreAccessFailed,
+    SettingsUnreadable,
 
     /** The schedule's settings could not be read, saved or started. */
     SettingsFailed,
