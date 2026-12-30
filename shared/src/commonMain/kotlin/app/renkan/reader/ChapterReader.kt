@@ -90,6 +90,14 @@ interface ChapterReader {
 
     /** Takes back the offer of [goToClaimedPlace] for the rest of the chapter. */
     fun declineClaimedPlace() {}
+
+    /**
+     * Whether nothing of the view can be seen, as while its window is minimized. A hidden reader
+     * keeps no decoded pixels and decodes nothing until it shows again, and keeps its place,
+     * progress and what it already checked. Hiding ends any gesture under way: movement not yet
+     * settled is not saved, and the person must reach the end again after it shows.
+     */
+    fun setHidden(hidden: Boolean) {}
 }
 
 /** What turning a page did. */

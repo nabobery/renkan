@@ -74,13 +74,18 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     /** Counts changes to the bands any session's view needs, which a visible band waiting for room watches. */
     private val viewChanges = MutableStateFlow(0L)
 
+    /** [session] keeps a band. Called with its lock held, never once it closed or while it is hidden. */
     internal fun holdsBands(session: ReaderSession) {
         holding += session
     }
 
-    internal fun closed(session: ReaderSession) {
+    /** [session] closed or hid, and keeps no band. Called with its lock held. */
+    internal fun withdraw(session: ReaderSession) {
         holding -= session
     }
+
+    /** Whether any set here lists [session]. */
+    internal fun lists(session: ReaderSession): Boolean = session in holding
 
     /** The bands a session's view needs changed, so bands may now lie outside its view. */
     internal fun viewChanged() {

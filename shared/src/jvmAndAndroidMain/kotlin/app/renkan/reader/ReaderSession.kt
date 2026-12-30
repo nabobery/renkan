@@ -159,7 +159,11 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * even while a cancelled one finishes a decode. In a column, a frame drawn while the person still
  * scrolls completes nothing: [settle] completes the chapter from the latest such frame, so a release
  * needs no frame after it, unless the view left the end, was laid out again or lost its bands since.
- * Closing first saves neither that place nor the completion.
+ * Closing first saves neither that place nor the completion. Hiding the view, as while its window
+ * is minimized, gives back every band and stops its pages' work and the checks until it shows
+ * again. It ends the gesture under way as closing does, the person's arrival at the end with it, so
+ * only input after the view shows again saves a place or completes the chapter, and work that ends
+ * after the view hid is no evidence.
  * Nothing is asked of a chapter's source only to complete it, so there the checks read just the
  * pages that failed before a [retry]. Of a download they also read the pages in its files, once the
  * files were looked up again, and a complete download completes as a file does. While the person
@@ -299,6 +303,15 @@ class ReaderSession internal constructor(
     /** Visible bands of this session waiting for room. While any wait in any session, bands decoded ahead of the view are not kept. */
     private var visibleWaiting = 0
 
+    /** Nothing of the view can be seen, as while its window is minimized, so no page is read or decoded and no band kept. */
+    private var hidden = false
+
+    /** Counts the times the view was hidden. What work started before the latest time finds is no evidence. */
+    private var hides = 0
+
+    /** The person gave input since the view last showed again, so [settle] may save or complete. */
+    private var inputSinceShown = true
+
     /** The bands every page needs for what is visible now, set by [refresh], which visible bands waiting for room watch. */
     private val visibleBands = MutableStateFlow(Demand<Set<VisibleBand>>(emptySet()))
 
@@ -354,8 +367,9 @@ class ReaderSession internal constructor(
 
     override fun scrollBy(delta: Float): Float {
         val moved = synchronized(lock) {
-            if (mode != ReadingMode.Continuous) return 0f
+            if (hidden || mode != ReadingMode.Continuous) return 0f
             val layout = layout() ?: return 0f
+            inputSinceShown = true
             val to = (scroll + delta).coerceIn(0.0, layout.maxScroll)
             val by = to - scroll
             val endThreshold = layout.maxScroll - EDGE
@@ -391,7 +405,8 @@ class ReaderSession internal constructor(
     override fun settle() {
         val update = synchronized(lock) {
             val chapter = chapter
-            if (!saving || closed || chapter == null) return
+            // A release that comes after the view hid and showed again ends a gesture that hiding already ended.
+            if (!saving || closed || hidden || !inputSinceShown || chapter == null) return
             val held = heldFrame
             unsettled = false
             heldFrame = null
@@ -428,9 +443,10 @@ class ReaderSession internal constructor(
 
     override fun turn(forward: Boolean): PageTurn {
         val (turn, update) = synchronized(lock) {
-            if (closed || mode == ReadingMode.Continuous) return PageTurn.None
+            if (closed || hidden || mode == ReadingMode.Continuous) return PageTurn.None
             val chapter = chapter ?: return PageTurn.None
             val paged = pagedLayout() ?: return PageTurn.None
+            inputSinceShown = true
             val next = if (forward) screen + 1 else screen - 1
             when {
                 next in 0..paged.lastScreen -> {
@@ -462,7 +478,7 @@ class ReaderSession internal constructor(
 
     override fun drawn(frame: Long) {
         val update = synchronized(lock) {
-            if (closed || !saving || frame != this.frame) return
+            if (closed || hidden || !saving || frame != this.frame) return
             // A jump never completes the chapter, whatever its pages show.
             if (jumpedToClaim) return
             val chapter = chapter ?: return
@@ -532,6 +548,30 @@ class ReaderSession internal constructor(
         synchronized(lock) {
             if (closed) return
             claimedOffer = null
+        }
+        refresh()
+    }
+
+    /**
+     * Hiding gives back every band and stops every page's work and the checks, and ends the gesture
+     * under way: movement not yet settled, the person's arrival at the end and any frame that drew it
+     * are dropped, and input, releases and frames are ignored until the view shows again. After that,
+     * only new input saves a place or completes the chapter. Work that ends after the view hid adds
+     * no evidence. Showing again reads and decodes the pages around the place from the start.
+     */
+    override fun setHidden(hidden: Boolean) {
+        synchronized(lock) {
+            if (closed || this.hidden == hidden) return
+            this.hidden = hidden
+            if (hidden) {
+                hides++
+                leaveTheEnd()
+                moved = false
+                unsettled = false
+                inputSinceShown = false
+                resources.withdraw(this)
+                takePagesOffTheView()
+            }
         }
         refresh()
     }
@@ -662,6 +702,10 @@ class ReaderSession internal constructor(
     /** Whether this session recorded the chapter as read to its end. */
     internal val savedAsRead: Boolean get() = synchronized(lock) { savedCompleted }
 
+    /** The pages, counted from 0, with every check and decode their completion needs, in their current attempts. */
+    internal val confirmedPages: List<Int>
+        get() = synchronized(lock) { completion?.let { completion -> chapter?.revision?.pages?.indices?.filter { completion.isConfirmed(it) } }.orEmpty() }
+
     /** Whether the latest settled place failed to save and waits to be sent again. */
     internal val placeNotSaved: Boolean get() = synchronized(lock) { failedSave != null }
 
@@ -700,7 +744,7 @@ class ReaderSession internal constructor(
                 false
             } else {
                 closed = true
-                resources.closed(this)
+                resources.withdraw(this)
                 takePagesOffTheView()
                 true
             }
@@ -1075,6 +1119,7 @@ class ReaderSession internal constructor(
                 }
             }
             for ((index, placement) in arrangement.near) {
+                if (hidden) break
                 val reference = chapter.revision.pages[index]
                 if (!chapter.canRead(reference) || index in failures || (replacingPages && index !in pages)) continue
                 val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index), placement.shape) }
@@ -1089,7 +1134,7 @@ class ReaderSession internal constructor(
             val shown = visible.map { index -> visiblePage(index, arrangement.near.getValue(index), chapter) }
             val last = chapter.revision.pages.lastIndex
             // A page of the column before the last whose edge rounds to no row of the view draws nothing in it, though its bands and checks still count.
-            endShown = !replacingPages && arrangement.atEnd && visible.lastOrNull() == last && shown.last().drawsItsLastBandInside(viewWidth, viewHeight) &&
+            endShown = !hidden && !replacingPages && arrangement.atEnd && visible.lastOrNull() == last && shown.last().drawsItsLastBandInside(viewWidth, viewHeight) &&
                 shown.all {
                     it.isDrawnInside(viewWidth, viewHeight) || (mode == ReadingMode.Continuous && it !== shown.last() && it.drawsNoRowsInside(viewHeight))
                 } && visible.all { index ->
@@ -1178,16 +1223,17 @@ class ReaderSession internal constructor(
         val withKept = !checked
         val lookAgain = origin is ChapterOrigin.Download && withKept
         // Of a source, a page is checked once for each retry, also when its own work ends during a check of others.
-        if (checks != null || (checked && origin == ChapterOrigin.Files) || completion.failedPages.isNotEmpty()) return
+        if (hidden || checks != null || (checked && origin == ChapterOrigin.Files) || completion.failedPages.isNotEmpty()) return
         if (!lookAgain && pagesToCheck(chapter, completion).isEmpty()) return
         checked = true
+        val hidesAtStart = hides
         checks = pageWork.launch {
             try {
                 if (lookAgain) lookUpKeptPages(origin as ChapterOrigin.Download)
                 checking.withLock {
                     for (index in synchronized(lock) { pagesToCheck(chapter, completion, withKept) }) {
                         val attempt = synchronized(lock) { completion.attempt(index).takeUnless { completion.isConfirmed(index) } } ?: continue
-                        val readable = checkPage(chapter, index, attempt)
+                        val readable = checkPage(chapter, index, attempt, hidesAtStart)
                         synchronized(lock) { retried -= index }
                         if (!readable) break
                     }
@@ -1207,7 +1253,7 @@ class ReaderSession internal constructor(
     private fun lookUpBeforeTheReadMark(chapter: LoadedChapter) {
         val origin = chapter.origin as? ChapterOrigin.Download ?: return
         val completion = completion ?: return
-        if (!saving || !arrived || checked || checks != null || completion.completed || completion.failedPages.isEmpty() || origin.kept.complete) return
+        if (hidden || !saving || !arrived || checked || checks != null || completion.completed || completion.failedPages.isEmpty() || origin.kept.complete) return
         checked = true
         checks = pageWork.launch {
             try {
@@ -1234,15 +1280,17 @@ class ReaderSession internal constructor(
     /**
      * Reads page [index] and decodes the rows that failed in it before, or its first band, in
      * [attempt]. Returns false when the page failed, unless it failed only because it does not fit
-     * beside the bands the view needs, which fewer pixels on show may change.
+     * beside the bands the view needs, which fewer pixels on show may change. What it finds counts
+     * only while the view was not hidden since [hidesAtStart].
      */
-    private suspend fun checkPage(chapter: LoadedChapter, index: Int, attempt: Int): Boolean {
+    private suspend fun checkPage(chapter: LoadedChapter, index: Int, attempt: Int, hidesAtStart: Int): Boolean {
         val reference = chapter.revision.pages[index]
         var verified: VerifiedPage? = null
         try {
             val page = resources.readPage(chapter.pages, reference).also { verified = it }
             checkRecordedSize(reference, page)
             val (bands, wanted, reshaped) = synchronized(lock) {
+                if (hides != hidesAtStart) return true
                 val reshaped = takeVerifiedShape(index, attempt, page.image) ?: return true
                 val bands = bandsFor(page.image.shownWidth, page.image.shownHeight, PageShape(viewWidth, viewHeight, 1))
                 val outstanding = completion!!.outstandingRows(index)
@@ -1263,7 +1311,7 @@ class ReaderSession internal constructor(
                         decoded?.dispose?.invoke()
                         reservation.release()
                     }
-                    synchronized(lock) { completion!!.onDecoded(index, attempt, rows) }
+                    synchronized(lock) { if (hides == hidesAtStart) completion!!.onDecoded(index, attempt, rows) }
                 }
             }
             return true
@@ -1271,7 +1319,7 @@ class ReaderSession internal constructor(
             throw failure
         } catch (failure: Exception) {
             synchronized(lock) {
-                if (completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = describePage(failure)
+                if (hides == hidesAtStart && completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = describePage(failure)
             }
             refresh()
             return failure is BudgetExceededException
@@ -1476,6 +1524,9 @@ class ReaderSession internal constructor(
     ) {
         private val wanted = MutableStateFlow(Demand<List<Wanted>>(emptyList()))
 
+        /** Made under lock after the view last hid, and stopped when it hides again, so what this work finds counts only while this holds. */
+        private val hidesAtStart = hides
+
         /** Some of the page is in view. */
         private val onShow = MutableStateFlow(false)
         private var bands: Bands? = null
@@ -1608,7 +1659,7 @@ class ReaderSession internal constructor(
                     val problem = describePage(failure)
                     reading = false
                     this.failure = problem.message
-                    if (completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = problem
+                    if (hides == hidesAtStart && completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = problem
                     shown.values.toList().also { shown.clear() }
                 }
                 showThenDispose(detached)
@@ -1685,10 +1736,12 @@ class ReaderSession internal constructor(
                 } else {
                     val shownBand = ShownBand(band.key, bands, result, reservation.keep(bytes))
                     val stored = synchronized(lock) {
-                        completion!!.onDecoded(index, attempt, rows)
+                        // A decode that ends after the view hid is no evidence, and nothing is kept for a view no one sees.
+                        val unhidden = hides == hidesAtStart && !hidden
+                        if (unhidden) completion!!.onDecoded(index, attempt, rows)
                         val current = wanted.value.needs.firstOrNull { it.key == band.key }
                         val roomToKeep = current?.visible == true || (visibleWaiting == 0 && !resources.tileBytes.isContended)
-                        val keep = !closed && this.bands?.sample == bands.sample && current != null && roomToKeep
+                        val keep = unhidden && !closed && this.bands?.sample == bands.sample && current != null && roomToKeep
                         if (keep) shown.put(band.key, shownBand)?.dispose()
                         if (keep) resources.holdsBands(this@ReaderSession)
                         keep

@@ -987,6 +987,24 @@ class ReaderWindowsTest {
     }
 
     @Test
+    fun minimizingAReaderWindowGivesBackItsPixelsUntilItIsRestored() = windowedLibrary { library, windows, chapter ->
+        runComposeUiTest {
+            setContent { ReaderWindows(library, windows, onQuit = {}) { window, content -> Box(Modifier.size(400.dp, 600.dp).testTag(window.id)) { content() } } }
+            library.openChapter(chapter)
+            waitUntil(timeoutMillis = 10_000) { library.readers.value.singleOrNull()?.reader?.value != null }
+            val handle = library.readers.value.single()
+            val reader = assertNotNull(handle.reader.value)
+            val id = windows.idOf(handle)
+            fun tiles() = (reader.view.value as? ReaderView.Showing)?.pages?.sumOf { it.tiles.size } ?: 0
+            waitUntil(timeoutMillis = 10_000) { tiles() > 0 }
+            windows.minimized(id, true)
+            waitUntil(timeoutMillis = 10_000) { tiles() == 0 }
+            windows.minimized(id, false)
+            waitUntil(timeoutMillis = 10_000) { tiles() > 0 }
+        }
+    }
+
+    @Test
     fun aReaderWindowKeepsTheWelcomeFromCoveringTheLibraryWindow() = windowedLibrary { library, windows, chapter ->
         val setup = SetupController(library::openDatabase, CoroutineScope(Dispatchers.Default))
         val notifications = SetupNotifications(

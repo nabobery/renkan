@@ -822,6 +822,149 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun aMinimizedViewGivesBackEveryBandAndShowsTheSamePlaceAgainOnceRestoredWithoutSaving() = runBlocking {
+        val resources = resources()
+        val saves = Saves()
+        val first = session(listOf(page(0, 400, 400)), resources = resources)
+        val second = session(listOf(page(0, 400, 1200), page(1, 400, 1200)), start = PageAnchor(PageId("p0"), 0.25), resources = resources, saves = saves)
+        try {
+            first.setViewport(400, 400)
+            first.rendered(400)
+            // The first view shows its whole page and has nothing around it, so it holds the same pixels from now on.
+            val firstHolds = resources.tileBytes.inUse
+            second.setViewport(400, 400)
+            val before = second.rendered(400)
+
+            second.setHidden(true)
+            val hidden = second.showing { shown -> shown.pages.all { it.tiles.isEmpty() } }
+            // Decodes in progress end without a signal, so poll until their pixels are back.
+            withTimeout(5_000) { while (resources.tileBytes.inUse != firstHolds || resources.decoders.inUse > 0) delay(5) }
+            assertTrue(!resources.lists(second), "A minimized view is still listed in the shared resources.")
+            assertEquals(before.pages.map { it.number to it.top }, hidden.pages.map { it.number to it.top })
+
+            second.setHidden(false)
+            val after = second.rendered(400)
+            assertEquals(before.pages.map { it.number to it.top }, after.pages.map { it.number to it.top })
+            assertEquals(0, saves.attempts.get(), "Minimizing or restoring saved a place.")
+        } finally {
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun aBandDecodedAcrossAMinimizeIsNeitherKeptNorEvidenceOfItsPage() = runBlocking {
+        val gate = CountDownLatch(1)
+        val imaging = FakeImaging(pageGates = mapOf("0.png" to gate))
+        val resources = resources()
+        val session = session(listOf(page(0, 400, 400)), imaging = imaging, resources = resources)
+        try {
+            session.setViewport(400, 400)
+            withTimeout(5_000) { imaging.decodingPage.getValue("0.png").await() }
+            session.setHidden(true)
+            gate.countDown()
+            // The late band is disposed without a signal, so poll until it is.
+            withTimeout(5_000) { while (imaging.produced.get() == 0 || imaging.produced.get() != imaging.disposed.get() || resources.decoders.inUse > 0) delay(5) }
+            assertEquals(emptyList(), session.confirmedPages, "A band decoded across the minimize counted for its page.")
+            assertTrue(!resources.lists(session), "A band decoded across the minimize listed the view again.")
+            assertEquals(0, resources.tileBytes.inUse)
+
+            session.setHidden(false)
+            session.rendered(400)
+            // Evidence is recorded without a signal, so poll until it is.
+            withTimeout(5_000) { while (session.confirmedPages != listOf(0)) delay(5) }
+        } finally {
+            gate.countDown()
+            session.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun aDragAtTheEndThatAMinimizeInterruptsSavesNothingAndOnlyFreshInputAfterRestoreCompletesTheChapter() = runBlocking {
+        val saves = Saves()
+        val session = session(listOf(page(0, 400, 400), page(1, 400, 400)), saves = saves, atEnd = true)
+        try {
+            session.setViewport(400, 400)
+            session.rendered(400)
+            // The person drags back and forward to the end, and a frame draws the end while the drag is held.
+            assertTrue(session.scrollBy(-100f) < 0f)
+            session.rendered(400)
+            assertTrue(session.scrollBy(100f) > 0f)
+            session.drawn(session.rendered(400).frame)
+
+            session.setHidden(true)
+            assertEquals(0f, session.scrollBy(-50f), "A minimized view moved.")
+            session.settle()
+            session.setHidden(false)
+            session.rendered(400)
+            // The release of the drag that began before the minimize comes late.
+            session.settle()
+            assertTrue(!session.drawFramesUntil(500) { saves.attempts.get() > 0 }, "The interrupted drag saved a place or a completion: ${saves.updates}")
+
+            session.scrollBy(1f)
+            session.settle()
+            assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "Moving forward at the end after the restore did not complete the chapter.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun turnsAndFramesWhileMinimizedDoNothing() = runBlocking {
+        val saves = Saves()
+        val session = session(listOf(page(0, 400, 400), page(1, 400, 400)), saves = saves, mode = ReadingMode.SinglePage)
+        try {
+            session.setViewport(400, 400)
+            session.rendered(400)
+            session.setHidden(true)
+            assertEquals(PageTurn.None, session.turn(forward = true), "A minimized view turned.")
+            session.setHidden(false)
+            assertEquals(1, session.rendered(400).pages.single().number)
+            assertTrue(!session.drawFramesUntil(300) { saves.attempts.get() > 0 }, "A turn while minimized was saved.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun aCheckAtTheEndThatAMinimizeStopsCountsNothingAndRunsAgainOnceThePersonReturns() = runBlocking {
+        val gate = CountDownLatch(1)
+        val imaging = FakeImaging(pageGates = mapOf("1.png" to gate))
+        val saves = Saves()
+        val resources = resources()
+        val session = session((0 until 4).map { page(it, 400, 400) }, imaging = imaging, resources = resources, saves = saves, atEnd = true)
+        try {
+            session.setViewport(400, 400)
+            session.rendered(400)
+            session.scrollBy(1f)
+            session.settle()
+            assertTrue(session.drawFramesUntil { imaging.decodingPage.getValue("1.png").isCompleted }, "The checks did not reach the second page.")
+
+            session.setHidden(true)
+            val confirmed = session.confirmedPages
+            assertTrue(1 !in confirmed)
+            gate.countDown()
+            // The check's decode ends without a signal, so poll until its pixels are back.
+            withTimeout(5_000) { while (resources.decoders.inUse > 0 || resources.tileBytes.inUse > 0) delay(5) }
+            assertEquals(confirmed, session.confirmedPages, "A check that ended after the minimize, or a later one, counted for its page.")
+            assertEquals(0, saves.completions)
+
+            session.setHidden(false)
+            session.rendered(400)
+            assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "Restoring the view completed the chapter.")
+            session.scrollBy(1f)
+            session.settle()
+            assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "Returning to the end after the restore did not complete the chapter.")
+        } finally {
+            gate.countDown()
+            session.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
     fun decodingReservesTheBytesTheDecoderWorksWithUntilTheBandIsReady() = runBlocking {
         val resources = resources(ReaderLimits.Desktop)
         val reservedWhileDecoding = Collections.synchronizedList(mutableListOf<Pair<Long, Long>>())
