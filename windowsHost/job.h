@@ -45,12 +45,16 @@ inline Handle makeJob(const string& mode) {
     return job;
 }
 
-inline void verifyPackageOptOut(HANDLE token, bool lpac) {
+// Reads whether the token carries WIN://NOALLAPPPKG and requires it to match lpac. Each line starts with prefix.
+// Where Windows does not report token attributes the result is printed as unavailable, and the launch fails
+// only when attributes are required: the primary token falls back on the All Application Packages canary.
+inline void verifyPackageOptOut(HANDLE token, bool lpac, const char* prefix = "", bool attributesRequired = false) {
     DWORD size = 0;
     BOOL success = GetTokenInformation(token, TokenSecurityAttributes, nullptr, 0, &size);
     DWORD error = success ? ERROR_SUCCESS : GetLastError();
     if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED) {
-        std::cout << "token attribute error=" << error << "\nnoAllAppPkg=unavailable\n";
+        std::cout << prefix << "token attribute error=" << error << "\n" << prefix << "noAllAppPkg=unavailable\n";
+        require(!attributesRequired, "token attributes unavailable", error);
         return;
     }
     require(error == ERROR_INSUFFICIENT_BUFFER && size && size <= 65536, "token attribute length", error);
@@ -78,7 +82,7 @@ inline void verifyPackageOptOut(HANDLE token, bool lpac) {
             break;
         }
     }
-    std::cout << "noAllAppPkg=" << found << "\n";
+    std::cout << prefix << "noAllAppPkg=" << found << "\n";
     require(found == lpac, "unexpected All Application Packages opt-out");
 }
 

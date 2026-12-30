@@ -336,13 +336,13 @@ Handle impersonationToken(const fs::path& exe, const fs::path& cwd, wstring env,
     HANDLE raw = nullptr;
     BOOL opened = OpenProcessToken(pi.hProcess, TOKEN_DUPLICATE | TOKEN_QUERY, &raw);
     DWORD error = GetLastError();
+    Handle source(opened ? raw : nullptr);
     check(TerminateProcess(pi.hProcess, 78), "terminate token source");
     require(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "wait for token source");
     if (!opened) require(false, "open token source", error);
-    Handle source(raw);
     HANDLE copy;
-    check(DuplicateTokenEx(raw, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation,
-                           &copy), "duplicate impersonation token");
+    check(DuplicateTokenEx(source.get(), TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation,
+                           TokenImpersonation, &copy), "duplicate impersonation token");
     return Handle(copy);
 }
 
@@ -355,6 +355,7 @@ void impersonate(HANDLE thread, HANDLE token, PSID sid, PSID capability) {
     check(OpenThreadToken(thread, TOKEN_QUERY, TRUE, &raw), "open thread token");
     Handle applied(raw);
     auto level = tokenInfo(raw, TokenImpersonationLevel);
+    auto app = tokenInfo(raw, TokenIsAppContainer);
     auto container = tokenInfo(raw, TokenAppContainerSid);
     auto capabilities = tokenInfo(raw, TokenCapabilities);
     auto il = tokenInfo(raw, TokenIntegrityLevel);
@@ -364,11 +365,11 @@ void impersonate(HANDLE thread, HANDLE token, PSID sid, PSID capability) {
     auto integrity = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid;
     std::cout << "impersonation level=" << value << " capabilities=" << caps->GroupCount << "\n";
     require(value == SecurityImpersonation, "impersonation level", value);
-    require(applySid && EqualSid(applySid, sid) && IsWellKnownSid(integrity, WinLowLabelSid), "impersonation token");
+    require(*reinterpret_cast<DWORD*>(app.data()) && applySid && EqualSid(applySid, sid) &&
+            IsWellKnownSid(integrity, WinLowLabelSid), "impersonation token");
     require(caps->GroupCount == 1 && EqualSid(caps->Groups[0].Sid, capability) &&
             (caps->Groups[0].Attributes & SE_GROUP_ENABLED), "impersonation capability");
-    std::cout << "impersonation ";
-    verifyPackageOptOut(raw, true);
+    verifyPackageOptOut(raw, true, "impersonation ", true);
 }
 
 void launch(const fs::path& directory, PSID sid, const string& mode, string request) {
@@ -454,7 +455,10 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         require(mode != "blocked", "executable lock ignored");
         inject(mode, "assignment");
         verify(pi.hProcess, owner, sid, pipes[0], pipes[1], cap.Sid, lpac);
-        if (lowering) impersonate(pi.hThread, lowering.get(), sid, registrySid.get());
+        if (lowering) {
+            impersonate(pi.hThread, lowering.get(), sid, registrySid.get());
+            lowering.reset();
+        }
         data.child.reset();
         control.child.reset();
         if (mode == "suspended" || mode == "sid-suspended") barrier(pi.dwProcessId);
