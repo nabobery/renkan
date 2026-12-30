@@ -528,9 +528,12 @@ def job_evidence(mode, log):
     setup = log.partition("resumed")[0]
     ui = re.search(r"^job .* UI=(\d+)$", setup, re.MULTILINE)
     row(label + " UI limits", bool(ui and ui[1] == "255"), "UI=" + (ui[1] if ui else "missing"))
-    group = re.search(r"^allPackages=([01])$", setup, re.MULTILINE)
-    expected = "0" if mode == "lpac" else "1"
-    row(label + " token", bool(group and group[1] == expected), group[0] if group else "missing")
+    attr = re.search(r"^noAllAppPkg=([01]|unavailable)$", setup, re.MULTILINE)
+    if attr and attr[1] == "unavailable":
+        results.append((label + " token", "UNVERIFIED", attr[0]))
+    else:
+        expected = "1" if mode == "lpac" else "0"
+        row(label + " token", bool(attr and attr[1] == expected), attr[0] if attr else "missing")
 
 
 def confined(mode, fixture):

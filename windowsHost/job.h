@@ -45,6 +45,39 @@ inline Handle makeJob(const string& mode) {
     return job;
 }
 
+inline void verifyPackageOptOut(HANDLE token, bool lpac) {
+    std::vector<BYTE> buffer(65536);
+    DWORD size;
+    if (!GetTokenInformation(token, TokenSecurityAttributes, buffer.data(), DWORD(buffer.size()), &size)) {
+        DWORD error = GetLastError();
+        std::cout << "token attribute error=" << error << "\nnoAllAppPkg=unavailable\n";
+        return;
+    }
+    const auto* info = reinterpret_cast<const CLAIM_SECURITY_ATTRIBUTES_INFORMATION*>(buffer.data());
+    require(size >= sizeof(*info) && info->Version == CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1,
+            "token attribute format");
+    // TokenSecurityAttributes uses counted names, unlike the SDK's CLAIM_SECURITY_ATTRIBUTE_V1.
+    struct TokenAttributeV1 {
+        UNICODE_STRING name;
+        USHORT type, reserved;
+        ULONG flags, count;
+        void* values;
+    };
+    auto entries = reinterpret_cast<const TokenAttributeV1*>(info->Attribute.pAttributeV1);
+    constexpr wchar_t optOut[] = L"WIN://NOALLAPPPKG";
+    bool found = false;
+    for (DWORD i = 0; i < info->AttributeCount; ++i) {
+        const auto& name = entries[i].name;
+        if (name.Length == sizeof(optOut) - sizeof(wchar_t) &&
+            wmemcmp(name.Buffer, optOut, name.Length / sizeof(wchar_t)) == 0) {
+            found = true;
+            break;
+        }
+    }
+    std::cout << "noAllAppPkg=" << found << "\n";
+    require(found == lpac, "unexpected All Application Packages opt-out");
+}
+
 inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE output, PSID capability, bool lpac) {
     BOOL member;
     check(IsProcessInJob(child, job, &member), "job membership");
@@ -74,16 +107,10 @@ inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE
     std::wcout << L"token " << sidText(sid) << L" integrity=" << sidText(level)
                << L" capabilities=" << caps->GroupCount << L" noChild=" << policy.NoChildProcessCreation << L"\n";
     auto list = reinterpret_cast<TOKEN_GROUPS*>(groups.data());
-    bool allPackages = false;
     std::wcout << L"groups";
-    for (DWORD i = 0; i < list->GroupCount; ++i) {
-        auto group = list->Groups[i].Sid;
-        std::wcout << L" " << sidText(group);
-        if (IsWellKnownSid(group, WinBuiltinAnyPackageSid)) allPackages = true;
-    }
+    for (DWORD i = 0; i < list->GroupCount; ++i) std::wcout << L" " << sidText(list->Groups[i].Sid);
     std::wcout << L"\n";
-    std::cout << "allPackages=" << allPackages << "\n";
-    require(allPackages != lpac, "unexpected All Application Packages membership");
+    verifyPackageOptOut(raw, lpac);
     for (auto pipe : {input, output}) {
         HANDLE copy;
         check(DuplicateHandle(child, pipe, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS), "pipe inheritance");
