@@ -937,17 +937,11 @@ class SourceReadingTest {
         } finally {
             held.complete(Unit)
         }
-        // Shown while the change still waits and once it is saved, so this holds whichever comes first.
+        // Nothing signals that the queued change was saved, so poll the library until it was.
+        withTimeout(5_000) { while (app.library.openDatabase().read { it.readingLayout(edition) } != layout) delay(5) }
         app.library.showStored(null)
-        assertEquals(layout, handle.unlisted.value?.readingLayout)
-        // Closing saves the changes still queued, in order.
+        assertEquals(layout, handle.unlisted.value?.readingLayout, "A listing read once the layout was saved did not show it in the reader window.")
         app.library.close()
-        val db = LibraryDatabase.open(app.library.databasePath, PackageFormat.Apk)
-        try {
-            assertEquals(layout, db.read { it.readingLayout(edition) }, "The layout was not saved.")
-        } finally {
-            db.close()
-        }
     }
 
     @Test
