@@ -4,10 +4,10 @@
 
 template<class Write>
 bool writeFrame(std::string_view report, Write write) {
-    std::string header(4, '\0');
-    header[0] = static_cast<char>(report.size() >> 24);
-    header[1] = static_cast<char>(report.size() >> 16);
-    header[2] = static_cast<char>(report.size() >> 8);
-    header[3] = static_cast<char>(report.size() & 0xff);
-    return write(header) && write(report);
+    if (report.empty() || report.size() > 8192) return false;
+    std::string bytes(4, '\0');
+    bytes[2] = static_cast<char>(report.size() >> 8);
+    bytes[3] = static_cast<char>(report.size() & 0xff);
+    bytes.append(report);
+    return write(bytes);
 }
