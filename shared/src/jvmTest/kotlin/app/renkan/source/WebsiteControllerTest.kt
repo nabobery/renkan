@@ -357,8 +357,7 @@ class WebsiteControllerTest {
     fun removingASiteEndsWhatTheSourceDoes() = websiteTest {
         val before = setUp()
         sources.removeSite(before.id, site)
-        val after = source { it.website!!.sites.isEmpty() }
-        assertTrue(after.connection > before.connection)
+        source { it.website!!.sites.isEmpty() && it.connection > before.connection }
         withTimeout(20_000) { runner.started.first().ending.await() }
     }
 
@@ -463,9 +462,8 @@ class WebsiteControllerTest {
         sources.browse(source.id)
         listed()
         sources.signOut(source.id)
-        val after = source { !it.website!!.signedIn }
+        source { !it.website!!.signedIn && it.connection > source.connection }
         assertNull(sources.state.value.browsing)
-        assertTrue(after.connection > source.connection)
         assertEquals(emptyMap(), secrets.kept.toMap())
     }
 
