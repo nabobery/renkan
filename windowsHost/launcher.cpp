@@ -302,7 +302,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         verify(pi.hProcess, owner, sid, pipes[0], pipes[1], cap.Sid, lpac);
         data.child.reset();
         control.child.reset();
-        if (mode == "suspended") barrier(pi.dwProcessId);
+        if (mode == "suspended" || mode == "sid-suspended") barrier(pi.dwProcessId);
         require(ResumeThread(pi.hThread) == 1, "resume");
         std::cout << "resumed\n";
         exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess, directory);
@@ -339,7 +339,7 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
-            mode == "after-reply" || readOnlyStorage(mode) || mode == "fail-profile" ||
+            mode == "after-reply" || readOnlyStorage(mode) || mode == "sid-suspended" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
             mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
@@ -352,7 +352,7 @@ int wmain(int argc, wchar_t** argv) try {
         request.assign(bytes, size_t(stream.gcount()));
     }
     auto name = uniqueName();
-    if (mode == "readonly-profileless") name += L".sid";
+    if (mode == "readonly-profileless" || mode == "sid-suspended") name += L".sid";
     auto session = sessions / name;
     privateDirectory(session);
     try {

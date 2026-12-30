@@ -7,7 +7,7 @@ from unittest.mock import patch
 import hosted
 import suite
 
-WRITES = "working write=denied\ntemp write=denied\nAC write=wrote\n"
+WRITES = "working write=denied\nTEMP second name write=denied\nAC write=wrote\n"
 ANSWER = "jvm=answered\nruntime=open\nuser.home=true\njava.io.tmpdir=true\nErrorFileToStderr=true\n"
 EXIT = "reap 1 ms active=0 exit=0\n"
 
@@ -81,11 +81,11 @@ class HostedTest(unittest.TestCase):
 
     def test_writable_profile_is_a_measurement(self):
         report = self.storage_report(WRITES + ANSWER + EXIT, 0)
-        self.assertIn("| read-only storage | MEASURED | JVM answered, working=denied, temp=denied, AC=wrote |", report)
+        self.assertIn("| read-only storage | MEASURED | JVM answered, working=denied, TEMP (same directory)=denied, AC=wrote |", report)
 
     def test_denied_writes_and_explicit_startup_failure_are_a_measurement(self):
         report = self.storage_report(WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT, 0)
-        self.assertIn("| read-only storage | MEASURED | JVM create failed -1, working=denied, temp=denied, AC=denied |",
+        self.assertIn("| read-only storage | MEASURED | JVM create failed -1, working=denied, TEMP (same directory)=denied, AC=denied |",
                       report)
 
     def test_missing_or_ambiguous_storage_evidence_fails(self):
@@ -121,12 +121,12 @@ class HostedTest(unittest.TestCase):
         self.assertIn("| profileless storage | FAIL |", report)
 
     def test_profileless_reports_absence_separately_from_access_denied(self):
-        for folder, write in (("absent", "win3"), ("absent", "denied"), ("present", "denied"), ("present", "wrote")):
+        for folder, write in (("absent", "win3"), ("absent", "denied"), ("present", "denied")):
             with self.subTest(folder=folder, write=write):
                 suite.results.clear()
                 log = "profile=derived\n" + WRITES.replace("wrote", write) + ANSWER + EXIT + f"AC folder={folder}\n"
                 report = self.storage_report(log, 0, mode="readonly-profileless")
-                self.assertIn(f"| profileless storage | MEASURED | JVM answered, working=denied, temp=denied, "
+                self.assertIn(f"| profileless storage | MEASURED | JVM answered, working=denied, TEMP (same directory)=denied, "
                               f"AC folder={folder}, AC write={write} |", report)
 
     def test_profileless_requires_a_derived_sid_and_consistent_folder_evidence(self):
@@ -144,14 +144,36 @@ class HostedTest(unittest.TestCase):
         report = self.storage_report(log, 0, mode="readonly-profileless")
         self.assertIn("AC folder=absent, AC write=win3, expected path (lookup HRESULT -2147024894)", report)
 
-    def test_protected_ac_reports_either_write_result_after_dacl_readback(self):
-        for outcome in ("denied", "wrote"):
-            with self.subTest(outcome=outcome):
+    def test_profileless_present_folder_requires_removal(self):
+        log = "profile=derived\nAC folder=present\n" + WRITES.replace("wrote", "denied") + ANSWER + EXIT
+        with patch.object(suite, "clean", side_effect=[False, True]):
+            self.assertIn("| profileless storage | FAIL |", self.storage_report(log, 1, mode="readonly-profileless"))
+
+    def test_only_registered_unprotected_ac_can_be_writable(self):
+        for mode, setup, label in (("readonly-profileless", "profile=derived\nAC folder=present\n", "profileless"),
+                                   ("readonly-ac-denied", "AC DACL=protected\nresumed\n", "protected AC")):
+            with self.subTest(mode=mode):
                 suite.results.clear()
-                log = "AC DACL=protected\nresumed\n" + WRITES.replace("wrote", outcome) + ANSWER + EXIT
-                report = self.storage_report(log, 0, mode="readonly-ac-denied")
-                self.assertIn("| protected AC storage | MEASURED | JVM answered, working=denied, temp=denied, "
-                              f"AC={outcome} |", report)
+                report = self.storage_report(setup + WRITES + ANSWER + EXIT, 1, mode=mode)
+                self.assertIn(f"| {label} storage | FAIL |", report)
+                self.assertIn("AC", report)
+                self.assertIn("wrote", report)
+
+    def test_working_and_second_name_must_both_be_denied(self):
+        for mode, setup in (("readonly", ""), ("readonly-profileless", "profile=derived\nAC folder=present\n"),
+                            ("readonly-ac-denied", "AC DACL=protected\nresumed\n")):
+            for key in ("working", "TEMP second name"):
+                with self.subTest(mode=mode, key=key):
+                    suite.results.clear()
+                    writes = WRITES.replace("wrote", "denied").replace(key + " write=denied", key + " write=wrote")
+                    self.assertIn("storage | FAIL |", self.storage_report(setup + writes + ANSWER + EXIT, 1, mode=mode))
+
+    def test_only_setting_access_denied_is_unverified(self):
+        for error in ("read AC DACL 5", "unexpected AC ACE 0", "unexpected AC directory 0", "set AC DACL 87"):
+            with self.subTest(error=error):
+                suite.results.clear()
+                report = self.storage_report(f"AC DACL error={error}\n", 1, mode="readonly-ac-denied")
+                self.assertIn("| protected AC storage | FAIL |", report)
 
     def test_protected_ac_reports_jvm_creation_failure(self):
         log = "AC DACL=protected\nresumed\n" + WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT

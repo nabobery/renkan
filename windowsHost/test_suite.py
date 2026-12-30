@@ -37,7 +37,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(suite.results, [("LPAC UI limits", "PASS", "UI=255"), ("LPAC token", "FAIL", "missing")])
 
     def test_unavailable_attribute_still_requires_the_shared_file_comparison(self):
-        suite.job_evidence("lpac", "job flags=9736 UI=255\nnoAllAppPkg=unavailable\nresumed\n")
+        suite.job_evidence("lpac", "job flags=9736 UI=255\ntoken attribute error=87\nnoAllAppPkg=unavailable\nresumed\n")
         self.assertEqual(suite.results[-1], ("LPAC token", "UNVERIFIED", "noAllAppPkg=unavailable"))
         self.assertEqual(suite.table(), 0)
         for ordinary, lpac, expected in (("open", "denied", "PASS"), ("denied", "denied", "FAIL"),
@@ -45,6 +45,11 @@ class EvidenceTest(unittest.TestCase):
             suite.results.clear()
             suite.compare({"packages": "open"}, {"packages": ordinary}, {"packages": lpac})
             self.assertEqual([status for key, status, _ in suite.results if key == "packages"], [expected])
+
+    def test_attribute_query_failure_is_not_a_rejected_information_class(self):
+        for error in ("", "token attribute error=5\n", "token attribute error=122\n"):
+            suite.job_evidence("lpac", f"job flags=9736 UI=255\n{error}noAllAppPkg=unavailable\nresumed\n")
+            self.assertEqual(suite.results[-1][1], "FAIL")
 
     def test_scratch_reports_first_poll_and_final_file_separately(self):
         log = ("write limit exceeded at 1200000 bytes\nwrite limit exceeded at 1600000 bytes\n"

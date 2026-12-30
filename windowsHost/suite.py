@@ -300,7 +300,7 @@ def parent_death(mode, report=True):
                         assert ended == 0
                         if report:
                             row(mode, ended == 0, f"only member exited in {elapsed:.1f} ms")
-                        return
+                        return buffer.decode(errors="replace").splitlines()
                 elif parent.poll() is not None:
                     break
                 else:
@@ -308,11 +308,34 @@ def parent_death(mode, report=True):
                         parent.wait(timeout=0.01)
                     except sp.TimeoutExpired:
                         pass
-            raise RuntimeError("no barrier for " + mode)
+            lines = buffer.decode(errors="replace").splitlines()
+            if (mode == "ac-resumed" and "AC DACL error=set AC DACL 5" in lines
+                    and "resumed" not in lines and parent.wait(timeout=5) == 0 and clean()):
+                return lines
+            raise RuntimeError(f"no barrier for {mode}: {lines[-3:]}")
         finally:
             if parent.poll() is None:
                 parent.kill()
             parent.wait(timeout=5)
+
+
+def profile_recovery(mode):
+    lines = parent_death(mode, report=False)
+    label = "protected AC recovery" if mode == "ac-resumed" else ".sid profile recovery"
+    if mode == "ac-resumed" and "AC DACL error=set AC DACL 5" in lines:
+        results.append((label, "UNVERIFIED", "set AC DACL 5"))
+        return
+    session, = (ROOT / "sessions").iterdir()
+    package = Path(os.environ["LOCALAPPDATA"]) / "Packages" / session.name
+    ready = profiles() == {session.name} and (package / "AC").is_dir()
+    if mode == "ac-resumed":
+        ready = ready and "AC DACL=protected" in lines and "resumed" in lines
+    else:
+        ready = ready and session.name.endswith(".sid") and "resumed" not in lines
+    code, log = launch("recover")
+    passed = (ready and not code and "recovered" in log and not session.exists()
+              and not package.exists() and clean())
+    row(label, passed, "session, profile and AC removed" if passed else f"ready={ready}, {log[-200:]}")
 
 
 def readonly_file_test():
@@ -539,6 +562,8 @@ def lifecycle():
         row("recover " + mode, not code and "fresh=true" in log
             and not leftovers[0].exists() and not profile.exists() and clean())
     readonly_file_test()
+    profile_recovery("ac-resumed")
+    profile_recovery("sid-suspended")
 
 
 def timing(log):
