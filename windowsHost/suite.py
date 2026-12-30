@@ -294,13 +294,15 @@ def lowered_reach(report, prefix):
         problems.append("key handles " + get("key handles"))
     if not re.fullmatch(r"\d+ capable=0", get("token handles")):
         problems.append("token handles " + get("token handles"))
-    if not re.fullmatch(r"\d+ impersonating=0 errors=0", get("threads")):
+    if not re.fullmatch(r"[1-9]\d* impersonating=0 errors=0", get("threads")):
         problems.append("threads " + get("threads"))
     return problems
 
 
 def lowered_rows(mode, code, log):
     report = parse(log.encode())
+    setup = log.partition("resumed\n")[0]
+    readback = parse(setup.encode())
     rows = []
 
     def check(name, passed, detail):
@@ -308,20 +310,20 @@ def lowered_rows(mode, code, log):
 
     check("lowered run" if mode == "lowered" else "lowered-native run",
           not code and "active=0 exit=0" in log and clean(), timing(log) if not code else log[-300:])
-    primary = re.search(r"^token \S+ integrity=\S+ capabilities=(\d+) ", log, re.MULTILINE)
-    impersonation = report.get("impersonation level")
-    readback = (primary and primary[1] == "0" and impersonation == "2 capabilities=1"
-                and report.get("impersonation noAllAppPkg") == "1")
-    check("lowered token readback", bool(readback),
+    primary = re.search(r"^token \S+ integrity=\S+ capabilities=(\d+) ", setup, re.MULTILINE)
+    impersonation = readback.get("impersonation level")
+    applied = (primary and primary[1] == "0" and impersonation == "2 capabilities=1"
+               and readback.get("impersonation noAllAppPkg") == "1")
+    check("lowered token readback", bool(applied),
           f"primary capabilities={primary[1] if primary else 'missing'}, impersonation level={impersonation}")
     held = re.fullmatch(r"\d+ readable=([1-9]\d*)", report.get("lowered held key handles", ""))
+    closed_before = [name for name in LOWERED_KEYS if report.get(f"lowered before {name}") != "open"]
     before = (report.get("lowered before thread") == "impersonating level=2 capabilities=1"
-              and report.get("lowered before canary") == report.get("lowered before child canary") == "open"
-              and report.get("lowered held open") == "open" and held)
+              and not closed_before and report.get("lowered held open") == "open" and held)
     check("lowered before", bool(before),
-          f"thread {report.get('lowered before thread')}, canaries {report.get('lowered before canary')}/"
-          f"{report.get('lowered before child canary')}, held {report.get('lowered held open')}, "
-          f"scan {report.get('lowered held key handles')}")
+          f"thread {report.get('lowered before thread')}, "
+          + (f"{len(LOWERED_KEYS)} keys open" if not closed_before else "not open: " + ", ".join(closed_before))
+          + f", held {report.get('lowered held open')}, scan {report.get('lowered held key handles')}")
     worker = lowered_reach(report, "worker")
     worker = [problem for problem in worker if not problem.startswith(("key handles", "threads"))]
     check("lowered startup thread", not worker, "primary token, all keys denied" if not worker else ", ".join(worker))
