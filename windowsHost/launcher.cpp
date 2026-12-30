@@ -270,14 +270,16 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     fs::path storage;
     if (readOnlyStorage(mode)) {
         storage = storageFixture(sid, directory.filename().wstring(), mode == "readonly-profileless");
+        env += L"RENKAN_PROBE_AC=" + storage.wstring() + L'\0';
         if (protectedStorage(mode)) {
-            if (!protectProfileStorage(storage, directory.filename().wstring())) {
+            AcFolders folders;
+            if (!protectProfileStorage(storage, directory.filename().wstring(), sid, folders)) {
                 std::cout << "AC DACL error=set AC DACL " << ERROR_ACCESS_DENIED << "\n";
                 return;
             }
+            if (folders.count) env += L"RENKAN_PROBE_AC_CHILDREN=" + folders.paths + L'\0';
             std::cout << "AC DACL=protected\n";
         }
-        env += L"RENKAN_PROBE_AC=" + storage.wstring() + L'\0';
     }
     if (mode == "jvm-diagnostic") env += wstring(L"RENKAN_PROBE_BAD_OPTION=1") + L'\0';
     env += wstring(L"SystemRoot=") + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'

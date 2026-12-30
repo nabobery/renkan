@@ -137,23 +137,30 @@ inline Handle openChild(HANDLE directory, wstring name, DWORD rights) {
 }
 
 template<class Visit>
-void children(HANDLE directory, Visit visit) {
+void entryNames(HANDLE directory, Visit visit) {
     std::vector<BYTE> buffer(8192);
-    while (GetFileInformationByHandleEx(directory, FileIdBothDirectoryInfo, buffer.data(), DWORD(buffer.size()))) {
+    auto kind = FileIdBothDirectoryRestartInfo;
+    while (GetFileInformationByHandleEx(directory, kind, buffer.data(), DWORD(buffer.size()))) {
+        kind = FileIdBothDirectoryInfo;
         auto* item = reinterpret_cast<FILE_ID_BOTH_DIR_INFO*>(buffer.data());
         for (;;) {
             wstring name(item->FileName, item->FileNameLength / sizeof(wchar_t));
-            if (name != L"." && name != L"..") {
-                DWORD rights = DELETE;
-                if (item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) rights |= FILE_LIST_DIRECTORY;
-                auto child = openChild(directory, name, rights);
-                visit(child.get(), name);
-            }
+            if (name != L"." && name != L"..") visit(name, item->FileAttributes);
             if (!item->NextEntryOffset) break;
             item = reinterpret_cast<FILE_ID_BOTH_DIR_INFO*>(reinterpret_cast<BYTE*>(item) + item->NextEntryOffset);
         }
     }
     check(GetLastError() == ERROR_NO_MORE_FILES, "enumerate session");
+}
+
+template<class Visit>
+void children(HANDLE directory, Visit visit) {
+    entryNames(directory, [&](const wstring& name, DWORD flags) {
+        DWORD rights = DELETE;
+        if (flags & FILE_ATTRIBUTE_DIRECTORY) rights |= FILE_LIST_DIRECTORY;
+        auto child = openChild(directory, name, rights);
+        visit(child.get(), name);
+    });
 }
 
 inline bool isDumpName(const wstring& name) {
@@ -191,7 +198,57 @@ inline fs::path packageDirectory(const wstring& name) {
     return fs::path(local) / "Packages" / name;
 }
 
-inline bool protectProfileStorage(const fs::path& storage, const wstring& name) {
+struct AcFolders {
+    wstring paths;
+    unsigned count = 0;
+
+    void inspect(HANDLE parent, PSID container, PSID user, const wstring& prefix = L"", unsigned depth = 0) {
+        entryNames(parent, [&](const wstring& name, DWORD flags) {
+            if (!(flags & FILE_ATTRIBUTE_DIRECTORY)) return;
+            require(depth < 16 && count < 64 && paths.size() + prefix.size() + name.size() < 8192,
+                    "AC inventory limit");
+            auto folder = openChild(parent, name, READ_CONTROL | FILE_LIST_DIRECTORY);
+            require((attributes(folder.get()) & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ==
+                    FILE_ATTRIBUTE_DIRECTORY, "unsafe AC subfolder");
+            auto relative = prefix + name;
+            string label;
+            for (auto ch : relative) {
+                require(ch >= 32 && ch <= 126 && ch != L'|', "unsupported AC folder name");
+                label += static_cast<char>(ch);
+            }
+            PACL acl;
+            PSECURITY_DESCRIPTOR raw;
+            auto status = GetSecurityInfo(folder.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                          nullptr, nullptr, &acl, nullptr, &raw);
+            require(status == ERROR_SUCCESS, "read AC child DACL", status);
+            std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+            SECURITY_DESCRIPTOR_CONTROL control;
+            DWORD revision;
+            check(GetSecurityDescriptorControl(raw, &control, &revision), "read AC child protection");
+            bool inherited = !(control & SE_DACL_PROTECTED) && acl && acl->AceCount == 2;
+            bool systemFull = false, userFull = false, containerAllow = !acl;
+            for (DWORD i = 0; acl && i < acl->AceCount; ++i) {
+                void* entry;
+                check(GetAce(acl, i, &entry), "read AC child ACE");
+                auto ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+                if (ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
+                require(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE, "unsupported AC child ACE");
+                auto sid = &ace->SidStart;
+                if (EqualSid(sid, container) && ace->Mask) containerAllow = true;
+                if (!(ace->Header.AceFlags & INHERITED_ACE) || (ace->Header.AceFlags & INHERIT_ONLY_ACE) ||
+                    ace->Mask != FILE_ALL_ACCESS) continue;
+                if (IsWellKnownSid(sid, WinLocalSystemSid)) systemFull = true;
+                if (EqualSid(sid, user)) userFull = true;
+            }
+            std::cout << "AC child " << count++ << "=" << label << " inherited="
+                      << (inherited && systemFull && userFull) << " containerAllow=" << containerAllow << "\n";
+            paths += relative + L'|';
+            inspect(folder.get(), container, user, relative + L'\\', depth + 1);
+        });
+    }
+};
+
+inline bool protectProfileStorage(const fs::path& storage, const wstring& name, PSID container, AcFolders& folders) {
     std::error_code error;
     bool matches = fs::equivalent(storage, packageDirectory(name) / "AC", error);
     require(matches, "unexpected AC directory", DWORD(error.value()));
@@ -225,6 +282,9 @@ inline bool protectProfileStorage(const fs::path& storage, const wstring& name) 
         require(static_cast<ACE_HEADER*>(found)->AceSize == size && std::memcmp(wanted, found, size) == 0,
                 "unexpected AC ACE");
     }
+    auto user = tokenInfo(GetCurrentProcessToken(), TokenUser);
+    folders.inspect(directory.get(), container, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
+    std::cout << "AC children=" << folders.count << "\n";
     return true;
 }
 

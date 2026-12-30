@@ -43,9 +43,22 @@ static bool measureStorage(const std::filesystem::path& profile) {
     wchar_t temp[MAX_PATH];
     auto size = GetEnvironmentVariableW(L"TEMP", temp, MAX_PATH);
     if (!size || size >= MAX_PATH) return false;
-    return frame("working write=" + tryWrite(cwd / "previous") +
-                 "\nTEMP second name write=" + tryWrite(std::filesystem::path(temp) / "temp-marker") +
-                 "\nAC write=" + tryWrite(profile / "profile-marker") + "\n");
+    std::string report = "working write=" + tryWrite(cwd / "previous") +
+                         "\nTEMP second name write=" + tryWrite(std::filesystem::path(temp) / "temp-marker") +
+                         "\nAC write=" + tryWrite(profile / "profile-marker") + "\n";
+    wchar_t paths[8193];
+    DWORD length = GetEnvironmentVariableW(L"RENKAN_PROBE_AC_CHILDREN", paths, 8193);
+    if (length >= 8193) return false;
+    std::wstring folders(paths, length);
+    unsigned index = 0;
+    for (size_t start = 0; start < folders.size();) {
+        auto end = folders.find(L'|', start);
+        if (end == std::wstring::npos || end == start || index >= 64) return false;
+        auto file = profile / folders.substr(start, end - start) / "profile-marker";
+        report += "AC child write " + std::to_string(index++) + "=" + tryWrite(file) + "\n";
+        start = end + 1;
+    }
+    return frame(report);
 }
 
 static void diagnose(const std::filesystem::path& jvm, DWORD error) {
