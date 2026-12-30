@@ -92,6 +92,8 @@ jobs:
           if ($first.Version -ne $env:FIRST_VERSION) { throw "The first MSI has version $($first.Version), not $env:FIRST_VERSION" }
           if ($upgrade.Version -ne $env:UPGRADE_VERSION) { throw "The upgrade MSI has version $($upgrade.Version), not $env:UPGRADE_VERSION" }
           if ($first.ProductCode -eq $upgrade.ProductCode) { throw 'Both MSIs have the same product code, so Windows Installer cannot upgrade one to the other' }
+          Assert-PerUserPackage $first
+          Assert-PerUserPackage $upgrade
 
           $revision = git rev-parse HEAD
           $built = if ($env:PULL_REQUEST_HEAD) { "``$revision``, the merge of pull request head ``$env:PULL_REQUEST_HEAD``" } else { "``$revision``" }
@@ -108,7 +110,7 @@ jobs:
             "| First | $($first.Version) | ``$($first.Sha256)`` | ``$($first.ProductCode)`` |"
             "| Upgrade | $($upgrade.Version) | ``$($upgrade.Sha256)`` | ``$($upgrade.ProductCode)`` |"
             ''
-            "Both carry upgrade code ``$($first.UpgradeCode)``."
+            "Both carry upgrade code ``$($first.UpgradeCode)`` and manufacturer $($first.Manufacturer), set no ``ALLUSERS`` and install for the current user without elevation (Word Count $($first.WordCount) and $($upgrade.WordCount))."
             ''
           ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           $first, $upgrade | Format-List | Out-String | Write-Host
@@ -121,6 +123,7 @@ jobs:
           Assert-NothingInstalled
           Invoke-Msiexec '/i' (Join-Path $work 'first.msi') (Join-Path $work 'install-first.log')
           Assert-OnlyInstalled (Get-RenkanPackage (Join-Path $work 'first.msi'))
+          Assert-InstalledForUser
 
       - name: Launch the first version on a new library and quit
         shell: powershell
@@ -154,13 +157,14 @@ jobs:
           $work = Get-RenkanWork
           Invoke-Msiexec '/i' (Join-Path $work 'upgrade.msi') (Join-Path $work 'install-upgrade.log')
           Assert-OnlyInstalled (Get-RenkanPackage (Join-Path $work 'upgrade.msi'))
+          Assert-InstalledForUser
 
-      - name: Launch the upgrade on the library and quit
+      - name: Launch the upgrade from the Start menu on the library and quit
         shell: powershell
         run: |
           Import-Module ./.github/scripts/RenkanWindows.psm1
           $work = Get-RenkanWork
-          Invoke-RenkanLaunch -Label upgrade -ExpectLibraryOpen
+          Invoke-RenkanLaunch -Label upgrade -ExpectLibraryOpen -ThroughShortcut
           $after = Save-LibrarySnapshot (Get-RenkanLibrary) 'after-upgrade'
           Invoke-LibraryCheck upgraded (Join-Path $work 'seed.json') $after (Join-Path $work 'new-library.json')
           # The first version already settled the library, so the upgrade has nothing to change.
@@ -175,9 +179,7 @@ jobs:
           $upgrade = Get-RenkanPackage (Join-Path $work 'upgrade.msi')
           Invoke-Msiexec '/x' $upgrade.ProductCode (Join-Path $work 'uninstall.log')
           Assert-NothingInstalled
-          $installed = Join-Path $env:ProgramFiles 'Renkan'
-          if (Test-Path (Join-Path $installed 'Renkan.exe')) { throw "Renkan.exe is still in $installed after uninstalling" }
-          if (Test-Path $installed) { Write-Host "::warning::Uninstalling left $installed behind: $((Get-ChildItem $installed -Recurse -Name) -join ', ')" }
+          Assert-UninstalledForUser
 
           $library = Get-RenkanLibrary
           if (-not (Test-Path $library)) { throw "Uninstalling removed the library at $library" }
@@ -187,7 +189,7 @@ jobs:
           @(
             '## Upgrade'
             ''
-            "Installed $env:FIRST_VERSION, opened a new library, then a version 23 library, installed $env:UPGRADE_VERSION over it as the only Renkan installed, opened the library again and uninstalled, leaving the library unchanged."
+            "Installed $env:FIRST_VERSION for the current user in ``$(Get-RenkanInstallDirectory)`` with a Start menu shortcut, opened a new library, then a version 23 library, installed $env:UPGRADE_VERSION over it as the only Renkan installed, opened the library again from the Start menu and uninstalled, which removed the app and its shortcut and left the library unchanged."
           ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload test reports
@@ -196,6 +198,15 @@ jobs:
         with:
           name: test-reports
           path: shared/build/test-results/**/*.xml
+          retention-days: 7
+
+      - name: Upload packaging logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packaging-logs
+          path: desktopApp/build/compose/logs/**
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Upload installer logs, window captures and library snapshots

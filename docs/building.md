@@ -494,18 +494,20 @@ Each pull request and each push to `main` run these workflows:
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests and an upgrade between two MSIs that differ only in version, described below | `shared`, `desktopApp`, Gradle files, the workflow or its scripts |
 
-The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the same commit, and writes the SHA-256 of each, the commit and the runner's Windows version and architecture to the job summary. It then:
+The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the same commit, and writes the SHA-256 of each, the commit and the runner's Windows version and architecture to the job summary. It checks that each MSI installs for the current user: its Property table sets no `ALLUSERS`, the Word Count in its summary information says it needs no elevation, and its Manufacturer is Renkan. It then:
 
 1. Installs 1.0.0, opens it on a new library, and checks that the library has the current schema version.
 2. Replaces that library with the frozen version 23 library of `LibraryMigrationTest`, which `:shared:writeLibraryUpgradeFixture` writes, and opens 1.0.0 on it.
-3. Installs 1.0.1 over 1.0.0 and checks that Windows Installer and Installed apps list only 1.0.1, then opens 1.0.1 on the library.
-4. Uninstalls 1.0.1 and checks that nothing named Renkan is installed and that the library file is unchanged.
+3. Installs 1.0.1 over 1.0.0 and checks that Windows Installer and Installed apps list only 1.0.1, then opens 1.0.1 on the library through its Start menu shortcut.
+4. Uninstalls 1.0.1 and checks that nothing named Renkan is installed, that the app and its Start menu group are gone, and that the library file is unchanged.
+
+After each install it checks that Windows Installer has the product installed for the current user in `%LOCALAPPDATA%\RenkanApp` (assignment type 0), its Installed apps entry has its product code and version, the Start menu's Renkan group holds only a Renkan shortcut that leads to that `Renkan.exe`, and nothing named Renkan is in Program Files, the Start menu for all users or on a desktop.
 
 Each launch checks that the app accepted the library and that closing its window quits with exit code 0 and frees `library.lock`. The app takes the lock on `offline\owner.lock` when its window shows, and only after the library opened and passed its checks and any upgrade, so the job waits until another process holds that lock and then checks that `library.db` is open too. The file being open isn't enough by itself, because the app opens it before checking it. The app takes that lock before it settles its downloads against the files it finds, so each launch then copies the library as a plain file, without SQLite's locks, and waits until the copy shows the settled state: no download left being deleted, and a file of the recorded size for every kept page. Only then does it close the window, and it fails if the app lets go of the lock first. After each launch on the version 23 library, `.github/scripts/check_library_upgrade.py` checks that it has the current schema version, the same tables and indexes as the new library, SQLite's integrity and foreign key checks pass, and every row of the version 23 library is still there. Downloaded chapters are the exception: the app settles them against the files it finds when its window shows, so a page whose file is missing and a download that was being deleted may go, and a kept download's state may change, but no row may appear and no other download may go. It also checks that 1.0.1 leaves the library exactly as 1.0.0 left it. The job uploads the installer logs, the library snapshots and a capture of each window. The launch on a new library fails if its window can't be captured or doesn't show Renkan's background and logo. The other captures are best effort: a failed one only warns.
 
 The workflow does not show:
 
-- That Renkan installs and runs for a standard user. The runner installs and runs it as an administrator.
+- That Renkan installs and runs for a standard user. The job checks that the MSI asks for no elevation and installs for the current user, but the runner installs and runs it as an administrator.
 - That it installs and runs on a clean computer. The runner image has its own JDK and other tools.
 - What Microsoft Defender and SmartScreen do with an MSI downloaded from a release. The runner installs a file it built, quietly.
 - An upgrade from an MSI that an earlier commit built. Both MSIs come from the same commit, so only the installer's upgrade and the library's schema upgrade are tested.
@@ -584,6 +586,8 @@ To package a version locally, pass the same property: `./gradlew -Prenkan.packag
 
 Every MSI has the same upgrade code, set as `upgradeUuid` in `desktopApp/build.gradle.kts`, so installing a release with a higher version upgrades the installed Renkan in place. Never change it. Windows Installer does not treat an MSI with another upgrade code as an upgrade of earlier releases, so installing it can leave two conflicting Renkan installations. See [ADR 0045](adr/0045-desktop-distribution-through-github-releases.md).
 
+The MSI installs Renkan for the current user, without asking for administrator rights, into `%LOCALAPPDATA%\RenkanApp`, and adds Renkan to the Start menu in a Renkan group. It adds no desktop shortcut, and Installed apps lists it under publisher Renkan. The library stays in `%LOCALAPPDATA%\Renkan`, and uninstalling leaves it there. Keep `perUserInstall` as it is too. Windows Installer does not upgrade a per-user install into a per-machine one or back, so changing it after a release would also leave two Renkan installations.
+
 ### Checking a download
 
 Download `SHA256SUMS` with the installer into the same folder.
@@ -609,7 +613,7 @@ Get-Content .\SHA256SUMS
 
 The macOS app is ad-hoc signed and not notarized, so macOS refuses to open it the first time. Drag Renkan from the DMG to Applications and open it once. When macOS says it cannot check the app, open System Settings → Privacy & Security, scroll to Security and choose Open Anyway for Renkan, then confirm. Later launches open normally.
 
-The Windows installer is not signed. SmartScreen shows "Windows protected your PC" with an unknown publisher. Choose More info, then Run anyway.
+The Windows installer is not signed. SmartScreen shows "Windows protected your PC" with an unknown publisher. Choose More info, then Run anyway. It installs for your Windows account without asking for administrator rights, and you open Renkan from the Start menu.
 
 ### Not done yet
 
