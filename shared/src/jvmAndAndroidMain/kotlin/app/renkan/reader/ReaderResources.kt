@@ -15,6 +15,8 @@ import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,7 +57,7 @@ data class ReaderLimits(
  * What every reading session in the process shares: the budgets of [limits], a private directory
  * for pages kept in files, and the threads that decode. Create one per process. Files an earlier
  * process left in [pageStaging] are deleted before the first page is kept. While a visible band of
- * any session waits for pixel room, no session keeps bands decoded ahead of its view.
+ * any session waits for pixel room, no other session keeps bands outside its view.
  */
 class ReaderResources(val limits: ReaderLimits, internal val pageStaging: ArchiveStaging) {
     private val leftovers = Mutex()
@@ -66,20 +68,33 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     val inputBytes = ResourceBudget(limits.inputBytes)
     val tileBytes = ResourceBudget(limits.tileBytes)
 
-    /** The sessions that keep bands decoded ahead of their views, which give them up for a visible band waiting for room. */
-    private val keepingAhead = CopyOnWriteArraySet<ReaderSession>()
+    /** The sessions that hold bands, which give up those outside their views for a visible band waiting for room. */
+    private val holding = CopyOnWriteArraySet<ReaderSession>()
 
-    internal fun keepsBandsAhead(session: ReaderSession) {
-        keepingAhead += session
+    /** Counts changes to the bands any session's view needs, which a visible band waiting for room watches. */
+    private val viewChanges = MutableStateFlow(0L)
+
+    internal fun holdsBands(session: ReaderSession) {
+        holding += session
     }
 
     internal fun closed(session: ReaderSession) {
-        keepingAhead -= session
+        holding -= session
     }
 
-    /** A visible band of [waiting] waits for room, so every other session drops the bands it keeps ahead of its view. */
-    internal fun makeRoomForVisible(waiting: ReaderSession) {
-        for (session in keepingAhead) if (session !== waiting) session.dropBandsAhead()
+    /** The bands a session's view needs changed, so bands may now lie outside its view. */
+    internal fun viewChanged() {
+        viewChanges.update { it + 1 }
+    }
+
+    /**
+     * Until cancelled, while a visible band of [waiting] waits for room: now and whenever the bands any view needs
+     * change, every other session drops the bands it holds outside its view.
+     */
+    internal suspend fun makeRoomForVisible(waiting: ReaderSession) {
+        viewChanges.collect {
+            for (session in holding) if (session !== waiting) session.dropBandsOutsideView()
+        }
     }
 
     /** Decoding runs here, one page decoder per thread at most. */

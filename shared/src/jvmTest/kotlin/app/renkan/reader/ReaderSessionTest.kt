@@ -781,6 +781,47 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun bandsLeftOutsideAViewThatShrinksWhileAnotherWaitsGiveWayToIt() = shrunkViewMakesRoom(shrinkFirst = false)
+
+    @Test
+    fun bandsLeftOutsideAViewThatShrankGiveWayToAVisibleBandOfAnotherSession() = shrunkViewMakesRoom(shrinkFirst = true)
+
+    /**
+     * A shows the whole of one page, about 1.9 MB of a 4 MiB budget, and B's page needs 2.4 MB to decode beside
+     * its bands, which fits only once A's view shrinks to half the page and the other half stays decoded outside it.
+     */
+    private fun shrunkViewMakesRoom(shrinkFirst: Boolean) = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 16)
+        val first = session(listOf(page(0, 400, 1200)), resources = resources)
+        val second = session(listOf(page(0, 400, 400)), chapterPages = FakePages(wholeImageBytes = 2_400_000), resources = resources)
+        try {
+            first.setViewport(400, 1200)
+            first.rendered(1200)
+            if (shrinkFirst) {
+                first.setViewport(400, 600)
+                first.rendered(600)
+            }
+            second.setViewport(400, 400)
+            if (!shrinkFirst) {
+                // Nothing signals that the band waits, so poll until it does.
+                withTimeout(5_000) { while (!resources.tileBytes.isContended) delay(5) }
+                first.setViewport(400, 600)
+                first.rendered(600)
+            }
+
+            val shown = second.coveredOrFailed(400)
+
+            assertTrue(shown.pages.all { it.failure == null })
+            assertTrue(first.view.value.let { it is ReaderView.Showing && it.pages.all { page -> page.covers(600f) } }, "The first view lost bands it shows.")
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
     fun decodingReservesTheBytesTheDecoderWorksWithUntilTheBandIsReady() = runBlocking {
         val resources = resources(ReaderLimits.Desktop)
         val reservedWhileDecoding = Collections.synchronizedList(mutableListOf<Pair<Long, Long>>())
