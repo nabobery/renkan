@@ -2517,7 +2517,9 @@ class ReaderSessionTest {
 
     @Test
     fun pageEndingLessThanHalfARowIntoTheViewStillNeedsItsBandsWithoutFailing() = runBlocking {
-        val imaging = FakeImaging().apply { failing = { it.page == "0.png" && it.bottom == 1536 } }
+        val lastBand = CountDownLatch(1)
+        val imaging = FakeImaging(during = { if (it.page == "0.png" && it.bottom == 1536) lastBand.await(10, TimeUnit.SECONDS) })
+            .apply { failing = { it.page == "0.png" && it.bottom == 1536 } }
         val saves = Saves()
         val session = session(listOf(page(0, 1024, 1536), page(1, 4096, 3071)), imaging = imaging, resources = resources(ReaderLimits.Android), saves = saves)
         try {
@@ -2525,9 +2527,14 @@ class ReaderSessionTest {
             session.coveredOrFailed(768)
             session.scrollBy(2_000f)
             session.settle()
-            assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
+            // The first page draws no row at the end, so its last band decodes only as one near the view, and a frame
+            // drawn before that decode fails may complete the chapter. The failure is what this test is about.
+            lastBand.countDown()
+            session.showing { it.pages.first().number == 1 && it.pages.first().failure != null }
             assertTrue(imaging.decodes.any { imaging.failing(it) }, "The first page's last band never failed to decode.")
+            assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
         } finally {
+            lastBand.countDown()
             session.close()
         }
     }
