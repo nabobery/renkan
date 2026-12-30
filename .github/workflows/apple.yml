@@ -20,7 +20,12 @@ jobs:
       # A fixed name, rather than the simulator's new UDID, keeps the Gradle properties the same from run to run,
       # so the configuration cache can be reused.
       SIMULATOR: renkan-ci
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 20
     steps:
+      - name: Note the start time
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,3 +125,18 @@ jobs:
             exit 1
           fi
           echo "Renkan is still running 15 seconds after launch"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-apple
+          path: shared/build/test-results/iosSimulatorArm64Test/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Report failed tests and time
+        if: always()
+        run: >-
+          python3 .github/scripts/report_tests.py --budget-minutes "$TIME_BUDGET_MINUTES" --started "$JOB_STARTED"
+          shared/build/test-results/iosSimulatorArm64Test

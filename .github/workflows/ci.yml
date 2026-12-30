@@ -48,7 +48,13 @@ jobs:
     name: Build and test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 20
     steps:
+      - name: Note the start time
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,7 +63,7 @@ jobs:
       - name: Check CodeRabbit references
         run: python3 .github/scripts/check_coderabbit_references.py
 
-      - name: Test the Windows library checker
+      - name: Test the CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Set up JDK 21
@@ -67,6 +73,7 @@ jobs:
           java-version: '21'
 
       - name: Set up Gradle
+        id: gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-provider: enhanced
@@ -74,10 +81,13 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
           validate-wrappers: true
 
+      # --continue runs every test task even after one fails, so each reports its own failures.
       - name: Test and build
-        run: ./gradlew --console=plain :shared:jvmTest :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :desktopApp:jar
+        run: ./gradlew --console=plain --continue :shared:jvmTest :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :desktopApp:jar
 
+      # Lint runs after failed tests too, so a lint error shows on the same run.
       - name: Run Android lint
+        if: ${{ !cancelled() && steps.gradle.outcome == 'success' }}
         run: ./gradlew --console=plain :shared:lintAndroidMain :androidApp:lintDebug
 
       - name: Upload the JVM test results
@@ -89,13 +99,23 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload test reports
-        if: failure()
+      - name: Upload test results
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-reports
-          path: shared/build/test-results/**/*.xml
+          name: test-results-linux
+          path: |
+            shared/build/test-results/**/*.xml
+            androidApp/build/test-results/**/*.xml
+          if-no-files-found: ignore
           retention-days: 7
+
+      - name: Report failed tests and time
+        if: always()
+        run: >-
+          python3 .github/scripts/report_tests.py --budget-minutes "$TIME_BUDGET_MINUTES" --started "$JOB_STARTED"
+          shared/build/test-results/jvmTest shared/build/test-results/testAndroidHostTest
+          androidApp/build/test-results/testDebugUnitTest
 
   windows:
     name: Windows

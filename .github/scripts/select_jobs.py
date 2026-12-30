@@ -19,6 +19,7 @@ PATHS = {
         ".github/scripts/RenkanWindows.psm1",
         ".github/scripts/check_library_upgrade.py",
         ".github/scripts/check_test_shards.py",
+        ".github/scripts/report_tests.py",
         ".github/scripts/rerun_unstarted.py",
         ".github/scripts/select_jobs.py",
         ".github/windows-jvm-test-shard.txt",
@@ -33,6 +34,7 @@ PATHS = {
         "shared/**",
     ],
     "apple": [
+        ".github/scripts/report_tests.py",
         ".github/scripts/select_jobs.py",
         ".github/workflows/apple.yml",
         ".github/workflows/ci.yml",

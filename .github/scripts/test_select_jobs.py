@@ -40,7 +40,7 @@ class SelectJobsTest(unittest.TestCase):
 
     def test_build_inputs_and_the_workflow_select_both(self):
         for path in ["gradle/libs.versions.toml", "gradle.properties", ".github/workflows/ci.yml",
-                     ".github/scripts/select_jobs.py"]:
+                     ".github/scripts/select_jobs.py", ".github/scripts/report_tests.py"]:
             self.assertEqual({"windows", "apple"}, self.selected(path), path)
 
     def test_every_build_script_that_gradle_configures_selects_both(self):
