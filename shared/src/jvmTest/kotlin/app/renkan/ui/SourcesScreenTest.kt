@@ -40,6 +40,7 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -666,78 +667,147 @@ class SourcesScreenTest {
             val list = onNode(hasScrollToNodeAction())
             list.performScrollToNode(hasText("Chapter 50"))
             onAllNodes(polite).assertCountEquals(0)
-            fun refuse(vararg sites: String) {
-                val refused = website.copy(asked = sites.map { SiteOrigin.of("https://$it.example")!! })
-                sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
-            }
             fun announcement(message: String): Int {
                 onAllNodes(polite).assertCountEquals(1)
-                return onNode(polite and hasContentDescription(message)).assertIsDisplayed().fetchSemanticsNode().id
+                return onNode(polite and describes(message)).assertIsDisplayed().fetchSemanticsNode().id
             }
-            val one = "It asked for 1 site you haven't allowed."
-            refuse("images")
+            sources.askedFor(listOf(images))
             onNodeWithText("Chapter 50").assertIsDisplayed()
             onNodeWithText("Sites…").assertDoesNotExist()
-            val first = announcement(one)
+            val first = announcement(oneSite)
             sources.state.update { it.copy(browsing = browsing.copy(opened = browsing.opened!!.copy(added = true))) }
-            assertEquals(first, announcement(one))
+            assertEquals(first, announcement(oneSite))
             list.performScrollToIndex(0)
-            onNodeWithText(one).assertIsDisplayed()
+            onNodeWithTag("refused-sites").assertIsDisplayed()
             onNodeWithText("Sites…").assertIsDisplayed()
-            assertEquals(first, announcement(one))
+            assertEquals(first, announcement(oneSite))
             list.performScrollToNode(hasText("Chapter 50"))
-            assertEquals(first, announcement(one))
+            assertEquals(first, announcement(oneSite))
 
-            refuse("mirror")
-            assertNotEquals(first, announcement(one))
-            refuse("mirror", "images")
+            sources.askedFor(listOf(mirror))
+            assertNotEquals(first, announcement(oneSite))
+            sources.askedFor(listOf(mirror, images))
             val two = "It asked for 2 sites you haven't allowed."
             val both = announcement(two)
-            refuse("images", "mirror")
+            sources.askedFor(listOf(images, mirror))
             assertEquals(both, announcement(two))
             sources.state.update { it.copy(notice = SourceProblem.OriginNotApproved.explanation()) }
             onNodeWithText("Dismiss").assertIsDisplayed()
-            assertEquals(both, announcement(two))
+            onNode(polite and hasText(approval.explanation())).assertIsDisplayed()
+            assertEquals(both, onNode(polite and describes(two)).fetchSemanticsNode().id)
             onNodeWithText("Dismiss").performClick()
             assertEquals(both, announcement(two))
-            refuse()
+            sources.askedFor(emptyList())
             onAllNodes(polite).assertCountEquals(0)
         }
     }
 
     @Test
-    fun aPinnedApprovalProblemAlreadyAnnouncesTheRefusalEvenAfterRetry() {
-        val website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!))
-        val source = ready.copy(server = "", website = website)
-        val problem = SourceProblem.OriginNotApproved
-        val browsing = Browsing(source.id, opened = OpenedTitle(seed, problem = problem), connection = source.connection)
-        test(SourcesState(loaded = true, sources = listOf(source), browsing = browsing)) { sources ->
-            val approval = onNode(polite and hasText(problem.explanation()))
-            val first = approval.assertIsDisplayed().fetchSemanticsNode().id
-            val refused = website.copy(asked = listOf(SiteOrigin.of("https://images.example")!!))
-            sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
-            onNodeWithText("Sites…").assertIsDisplayed()
-            onAllNodes(polite).assertCountEquals(1)
-            assertEquals(first, approval.fetchSemanticsNode().id)
-            sources.state.update { it.copy(notice = problem.explanation()) }
-            onNodeWithText("Dismiss").assertIsDisplayed()
-            onAllNodes(polite).assertCountEquals(1)
-            assertEquals(first, approval.fetchSemanticsNode().id)
-            assertEquals(listOf(problem.explanation()), approval.fetchSemanticsNode().config[SemanticsProperties.Text].map { it.text })
-            onNodeWithText("Dismiss").performClick()
-            assertEquals(first, approval.fetchSemanticsNode().id)
-            sources.state.update { it.copy(browsing = browsing.copy(opened = OpenedTitle(seed, loading = true))) }
-            onNodeWithText("Sites…").assertIsDisplayed()
-            onAllNodes(polite).assertCountEquals(0)
-            sources.state.update { it.copy(browsing = browsing) }
-            onNodeWithText(problem.explanation()).assertIsDisplayed()
-            onAllNodes(polite).assertCountEquals(0)
+    fun aPinnedApprovalCoversOnlyTheFirstRefusalEvenAfterAllSitesAreAllowed() = websiteTitle(approval) { sources ->
+        val failure = onNode(polite and hasText(approval.explanation()))
+        val first = failure.assertIsDisplayed().fetchSemanticsNode().id
+        sources.askedFor(listOf(images))
+        onNodeWithText("Sites…").assertIsDisplayed()
+        onAllNodes(polite).assertCountEquals(1)
+        assertEquals(first, failure.fetchSemanticsNode().id)
+        sources.askedFor(emptyList())
+        onNodeWithText("Sites…").assertDoesNotExist()
+        sources.askedFor(listOf(mirror))
+        onNodeWithText("Sites…").assertIsDisplayed()
+        onNode(polite and describes(oneSite)).assertIsDisplayed()
+        assertEquals(first, failure.fetchSemanticsNode().id)
+    }
 
-            val another = refused.copy(asked = refused.asked + SiteOrigin.of("https://mirror.example")!!)
-            sources.state.update { it.copy(sources = listOf(source.copy(website = another))) }
-            onAllNodes(polite).assertCountEquals(1)
-            onNode(polite and hasContentDescription("It asked for 2 sites you haven't allowed.")).assertIsDisplayed()
+    private val images = SiteOrigin.of("https://images.example")!!
+    private val mirror = SiteOrigin.of("https://mirror.example")!!
+    private val approval = SourceProblem.OriginNotApproved
+    private val oneSite = "It asked for 1 site you haven't allowed."
+
+    private fun describes(message: String) = hasText(message) or hasContentDescription(message) or
+        SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, message)
+
+    private fun websiteTitle(problem: SourceProblem? = null, check: ComposeUiTest.(FakeSources) -> Unit) {
+        val source = ready.copy(server = "", website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!)))
+        val browsing = Browsing(source.id, opened = OpenedTitle(seed, problem = problem), connection = source.connection)
+        test(SourcesState(loaded = true, sources = listOf(source), browsing = browsing), check)
+    }
+
+    private fun FakeSources.askedFor(sites: List<SiteOrigin>) = state.update {
+        val source = it.sources.single()
+        it.copy(sources = listOf(source.copy(website = source.website!!.copy(asked = sites))))
+    }
+
+    private fun FakeSources.showTitle(opened: OpenedTitle) = state.update { it.copy(browsing = it.browsing!!.copy(opened = opened)) }
+
+    @Test
+    fun anApprovalFailureAfterARefusalAnnouncesTheFailureWithoutRepeatingTheCount() = websiteTitle { sources ->
+        sources.askedFor(listOf(images))
+        val count = onNode(polite and describes(oneSite))
+        val first = count.assertIsDisplayed().fetchSemanticsNode().id
+        sources.showTitle(OpenedTitle(seed, problem = approval))
+        onNode(polite and hasText(approval.explanation())).assertIsDisplayed()
+        assertEquals(first, count.fetchSemanticsNode().id)
+    }
+
+    @Test
+    fun aRetryAnnouncesTheSameApprovalFailureAgainWithoutRepeatingTheCount() = websiteTitle(approval) { sources ->
+        sources.askedFor(listOf(images))
+        val failure = onNode(polite and hasText(approval.explanation()))
+        val first = failure.assertIsDisplayed().fetchSemanticsNode().id
+        onNodeWithText("Try again").performClick()
+        sources.showTitle(OpenedTitle(seed, loading = true))
+        failure.assertDoesNotExist()
+        onAllNodes(polite).assertCountEquals(0)
+        sources.showTitle(OpenedTitle(seed, problem = approval))
+        assertNotEquals(first, failure.assertIsDisplayed().fetchSemanticsNode().id)
+        onAllNodes(polite).assertCountEquals(1)
+    }
+
+    @Test
+    fun aNoticeWhileApprovalIsPinnedDoesNotRepeatTheFailureOnArrivalOrDismissal() = websiteTitle(approval) { sources ->
+        sources.askedFor(listOf(images))
+        val failure = onNode(polite and hasText(approval.explanation()))
+        val first = failure.fetchSemanticsNode().id
+        sources.state.update { it.copy(notice = readFailure) }
+        onNode(polite and hasText(readFailure)).assertIsDisplayed()
+        onNode(polite and hasText(readFailure) and hasText(approval.explanation())).assertDoesNotExist()
+        onNodeWithText("Dismiss").performClick()
+        assertEquals(first, failure.fetchSemanticsNode().id)
+        sources.state.update { it.copy(notice = approval.explanation()) }
+        onNodeWithText("Dismiss").assertIsDisplayed()
+        onAllNodes(describes(approval.explanation()), useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithText("Dismiss").performClick()
+        assertEquals(first, failure.fetchSemanticsNode().id)
+    }
+
+    @Test
+    fun anotherTitleAnnouncesTheSameRefusedSites() = websiteTitle { sources ->
+        sources.askedFor(listOf(images))
+        val count = onNode(polite and describes(oneSite))
+        val first = count.assertIsDisplayed().fetchSemanticsNode().id
+        sources.showTitle(OpenedTitle(ListedTitle("/other", "Seed")))
+        val other = count.fetchSemanticsNode().id
+        assertNotEquals(first, other)
+        sources.state.update {
+            val next = it.sources.single().copy(connection = ready.connection + 1)
+            it.copy(sources = listOf(next), browsing = it.browsing!!.copy(connection = next.connection))
         }
+        val reconnected = count.fetchSemanticsNode().id
+        assertNotEquals(other, reconnected)
+        sources.state.update {
+            it.copy(sources = listOf(it.sources.single().copy(id = work.id)), browsing = it.browsing!!.copy(source = work.id))
+        }
+        assertNotEquals(reconnected, count.fetchSemanticsNode().id)
+    }
+
+    @Test
+    fun theRefusedCountUsesTheVisibleTitleWithoutAnExtraScreenReaderStop() = websiteTitle { sources ->
+        sources.askedFor(listOf(images))
+        onNodeWithText("Sites…").assertIsDisplayed()
+        onAllNodes(describes(oneSite), useUnmergedTree = true).assertCountEquals(1)
+        val title = onNode(polite and describes(oneSite) and hasText("Seed"))
+        title.assertIsDisplayed().assertHeightIsAtLeast(2.dp)
+        assertTrue(title.getUnclippedBoundsInRoot().width > 1.dp)
     }
 
     @Test
@@ -751,9 +821,9 @@ class SourcesScreenTest {
             sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
             val message = "It asked for 1 site you haven't allowed."
             onAllNodes(polite).assertCountEquals(2)
-            val announcement = onNode(polite and hasContentDescription(message))
+            val announcement = onNode(polite and describes(message))
             val first = announcement.assertIsDisplayed().fetchSemanticsNode().id
-            val sites = onNodeWithText(message).assertIsDisplayed()
+            val sites = onNodeWithTag("refused-sites").assertIsDisplayed()
             assertTrue(sites.getUnclippedBoundsInRoot().bottom <= onNodeWithText("Home").getUnclippedBoundsInRoot().top)
 
             onNodeWithText("Dismiss").requestFocus()

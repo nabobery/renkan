@@ -79,10 +79,11 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -131,7 +132,7 @@ internal fun SourcesScreen(
     val canChoose = state.loaded && !state.unread && state.available
     var settingUp by remember(sources, canChoose) { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember(sources, canChoose) { mutableStateOf<ConfiguredSource?>(null) }
-    SourceList("Sources", backLabel, onBack, state, sources, modifier) {
+    SourceList({ RepositoryTitle("Sources") }, backLabel, onBack, state, sources, modifier) {
         if (!state.loaded || state.unread) {
             item(key = "status") {
                 Explanation(
@@ -215,13 +216,12 @@ internal fun SourcesScreen(
 /** A screen of one list below its title and the last notice. */
 @Composable
 internal fun SourceList(
-    title: String,
+    title: @Composable () -> Unit,
     backLabel: String,
     onBack: () -> Unit,
     state: SourcesState,
     sources: Sources,
     modifier: Modifier = Modifier,
-    announcement: (@Composable () -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
     Scaffold(
@@ -236,7 +236,6 @@ internal fun SourceList(
             horizontalAlignment = Alignment.CenterHorizontally,
             content = content,
         )
-        if (announcement != null) Box(Modifier.padding(innerPadding)) { announcement() }
     }
 }
 
@@ -410,7 +409,7 @@ internal fun SourceBrowseScreen(
 ) {
     val source = state.sources.firstOrNull { it.id == browsing.source }
     if (source == null || !source.standing.mayGoOn || (browsing.connection != null && source.connection != browsing.connection)) {
-        SourceList(source?.name.orEmpty(), "Back to sources", onBack, state, sources) {
+        SourceList({ RepositoryTitle(source?.name.orEmpty()) }, "Back to sources", onBack, state, sources) {
             item(key = "unavailable") {
                 Explanation(source?.standing?.explanation() ?: SourceProblem.Unavailable.explanation(), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
@@ -448,7 +447,7 @@ internal fun SourceBrowseScreen(
         }
         return
     }
-    SourceList(source.name, "Back to sources", onBack, state, sources) {
+    SourceList({ RepositoryTitle(source.name) }, "Back to sources", onBack, state, sources) {
         item(key = "queries") {
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -651,7 +650,25 @@ private val TitleStatus.label: String
         TitleStatus.OnHiatus -> "On hiatus"
     }
 
-private class PinnedApproval(val sites: Set<SiteOrigin>)
+private data class SiteAnnouncements(
+    val sites: Set<SiteOrigin> = emptySet(),
+    val pinnedMessageCoveredSites: Boolean = false,
+    val announceCount: Boolean = false,
+) {
+    // A failure can arrive before its sites. Once it covers a set, allowing those sites
+    // must not let the same pinned message swallow the next refusal.
+    fun update(asked: Set<SiteOrigin>, pinned: Boolean): SiteAnnouncements {
+        return SiteAnnouncements(
+            sites = asked,
+            pinnedMessageCoveredSites = pinned && (pinnedMessageCoveredSites || asked.isNotEmpty()),
+            announceCount = when {
+                asked == sites -> announceCount
+                asked.isEmpty() -> false
+                else -> !pinned || pinnedMessageCoveredSites
+            },
+        )
+    }
+}
 
 @Composable
 private fun TitleMessages(
@@ -660,23 +677,25 @@ private fun TitleMessages(
     source: ConfiguredSource?,
     unavailable: String?,
     sources: Sources,
-    skipApproval: Boolean,
 ) {
     val approvalNotice = notice == SourceProblem.OriginNotApproved.explanation()
     val approvalProblem = source != null && problem == SourceProblem.OriginNotApproved
+    val separateNotice = approvalNotice || approvalProblem
     Column(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
             .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
-            .semantics(mergeDescendants = !skipApproval) { if (!skipApproval) liveRegion = LiveRegionMode.Polite },
+            .semantics(mergeDescendants = true) {
+                if (source == null || problem != null || !separateNotice) liveRegion = LiveRegionMode.Polite
+            },
     ) {
         if (notice != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    notice,
-                    Modifier.weight(1f).semantics(mergeDescendants = approvalNotice && approvalProblem) {
-                        if (skipApproval && !approvalNotice) liveRegion = LiveRegionMode.Polite
-                    },
-                )
+                val message = when {
+                    approvalNotice && approvalProblem -> Modifier.clearAndSetSemantics {}
+                    separateNotice -> Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                    else -> Modifier
+                }
+                Text(notice, Modifier.weight(1f).then(message))
                 TextButton(onClick = sources::dismissNotice, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
             }
         }
@@ -685,18 +704,33 @@ private fun TitleMessages(
             return@Column
         }
         if (problem != null) {
-            SourceMessage(problem, source, sources, "listing chapters", announce = skipApproval && !approvalProblem, showSites = false)
+            SourceMessage(problem, source, sources, "listing chapters", announce = false, showSites = false)
         }
     }
 }
 
 /** The chapters of [opened], which can be read at once or added to the library. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    val name = opened.title.title.ifBlank { opened.title.key }
     val browsing = state.browsing
     val configured = state.sources.firstOrNull { it.id == browsing?.source }
+    key(browsing?.source, browsing?.connection ?: configured?.connection, opened.title.key) {
+        SourceTitleContent(opened, state, configured, sources, onBack, modifier)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourceTitleContent(
+    opened: OpenedTitle,
+    state: SourcesState,
+    configured: ConfiguredSource?,
+    sources: Sources,
+    onBack: () -> Unit,
+    modifier: Modifier,
+) {
+    val name = opened.title.title.ifBlank { opened.title.key }
+    val browsing = state.browsing
     val source = configured?.takeIf {
         it.standing.mayGoOn && (browsing?.connection == null || it.connection == browsing.connection)
     }
@@ -713,34 +747,33 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     val problem = opened.problem.takeUnless { opened.loading }
     val refused = source?.website?.let(::refusedSites)
     val asked = source?.website?.asked.orEmpty().toSet()
-    // The site list and the failure arrive separately. A pinned failure covers only its first set,
-    // and that set keeps its original announcement even if a retry replaces the failure.
     val approval = problem == SourceProblem.OriginNotApproved || state.notice == SourceProblem.OriginNotApproved.explanation()
-    val pinned = if (approval && asked.isNotEmpty()) remember { PinnedApproval(asked) } else null
-    val announcedBy = remember(asked) { pinned?.takeIf { it.sites == asked } }
+    var previous by remember { mutableStateOf(SiteAnnouncements()) }
+    val announcements = previous.update(asked, approval)
+    SideEffect { previous = announcements }
+    val titleStatus = refused.takeIf { announcements.announceCount }
     val listState = state.copy(notice = null)
     val backLabel = if (browsing?.titleOnly == true) "Back to the search" else "Back to the list"
-    SourceList(name, backLabel, onBack, listState, sources, modifier, announcement = {
-        if (announcedBy == null && refused != null) key(asked) {
-            Spacer(Modifier.size(1.dp).semantics {
+    SourceList({
+        key(asked.takeIf { titleStatus != null }) {
+            val status = if (titleStatus == null) Modifier else Modifier.semantics {
                 liveRegion = LiveRegionMode.Polite
-                contentDescription = refused
-            })
+                stateDescription = titleStatus
+            }
+            RepositoryTitle(name, status)
         }
-    }) {
+    }, backLabel, onBack, listState, sources, modifier) {
         if (state.notice != null || source == null || problem != null) {
             stickyHeader(key = "messages") {
-                TitleMessages(
-                    state.notice, problem, source, configured?.standing?.explanation(), sources,
-                    skipApproval = pinned != null && pinned !== announcedBy,
-                )
+                TitleMessages(state.notice, problem, source, configured?.standing?.explanation(), sources)
             }
         }
         if (source == null) return@SourceList
         if (refused != null) {
             item(key = "refused-sites") {
                 Column(Modifier.repositoryContent()) {
-                    Text(refused, style = MaterialTheme.typography.bodyMedium)
+                    val message = if (titleStatus == null) Modifier else Modifier.clearAndSetSemantics { testTag = "refused-sites" }
+                    Text(refused, message, style = MaterialTheme.typography.bodyMedium)
                     SitesButton(source, sources)
                 }
             }
@@ -862,7 +895,7 @@ internal fun SourceSearchScreen(
         }
     }
     LaunchedEffect(sources) { sources.resumeSearch() }
-    SourceList("Search all sources", "Back to sources", onBack, state, sources) {
+    SourceList({ RepositoryTitle("Search all sources") }, "Back to sources", onBack, state, sources) {
         item(key = "text") {
             OutlinedTextField(
                 value = text,

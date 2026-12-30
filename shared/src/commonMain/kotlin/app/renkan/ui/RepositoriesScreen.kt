@@ -188,13 +188,23 @@ internal fun Explanation(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier.repositoryContent(), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
 }
 
+@Composable
+internal fun RepositoryTopBar(title: String, backLabel: String, onBack: () -> Unit, notice: String?, onDismissNotice: () -> Unit) {
+    RepositoryTopBar({ RepositoryTitle(title) }, backLabel, onBack, notice, onDismissNotice)
+}
+
+@Composable
+internal fun RepositoryTitle(title: String, modifier: Modifier = Modifier) {
+    Text(title, modifier, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
 /** The title and, wherever the list below is scrolled to, why the last change was refused. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RepositoryTopBar(title: String, backLabel: String, onBack: () -> Unit, notice: String?, onDismissNotice: () -> Unit) {
+internal fun RepositoryTopBar(title: @Composable () -> Unit, backLabel: String, onBack: () -> Unit, notice: String?, onDismissNotice: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         TopAppBar(
-            title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            title = title,
             navigationIcon = { IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = backLabel) } },
         )
         notice?.let { Notice(it, onDismissNotice) }
