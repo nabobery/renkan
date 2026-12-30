@@ -56,5 +56,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0051](./0051-desktop-dialog-choices-read-within-a-time-limit.md) | What a desktop chapter dialog chose read within 15 seconds on the two threads drop lookups use, and a choice that can't be read ending its action |
 | [0052](./0052-source-capabilities-and-cancellation.md) | How source availability, unsupported operations, permission denials, timeouts and cancellation determine recovery and download waits |
 | [0054](./0054-refusals-need-the-brokers-evidence.md) | Which refusals an extension may report and what the request broker must have seen during the call |
+| [0055](./0055-macos-extensions-in-a-linux-guest.md) | Proposed: running each macOS source in its own Linux guest under Virtualization.framework, pending review |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
