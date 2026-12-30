@@ -1,0 +1,174 @@
+package app.renkan.ui
+
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.backup.CopyLimit
+import app.renkan.backup.CopyOutcome
+import app.renkan.backup.DailySchedule
+import app.renkan.backup.FoundCopy
+import app.renkan.backup.ManualCleanup
+import app.renkan.backup.Moment
+import app.renkan.backup.RecoveryState
+import app.renkan.backup.ScheduleCopies
+import app.renkan.backup.ScheduleControl
+import app.renkan.backup.ScheduleProblem
+import app.renkan.backup.ScheduleState
+import app.renkan.backup.ScheduledBackups
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertSame
+
+/** The screen as a device shows it that offers none of the optional controls and can't remove old copies itself. */
+@OptIn(ExperimentalTestApi::class)
+class TreeScheduleScreenTest {
+    private class OnlyCoreControls(val fake: BackupExportScreenTest.FakeSchedule = BackupExportScreenTest.FakeSchedule()) : ScheduledBackups by fake {
+        override val offered = emptySet<ScheduleControl>()
+        override val state = fake.state
+        var picks = 0
+        override fun chooseFolder() { picks++ }
+        var calls = 0
+        val recovered = mutableListOf<FoundCopy>()
+        override fun recover(copy: FoundCopy) { recovered += copy }
+        override fun pause() { calls++ }
+        override fun changeFolder() { calls++ }
+        override fun backUpNow() { calls++ }
+    }
+
+    private val backups = OnlyCoreControls()
+    private val daily = DailySchedule(7, notes = false, searches = false, Moment(3, "tomorrow"), Moment(1, "Monday"), CopyOutcome.Saved, unfinished = false)
+    private val running = ScheduleState(loaded = true, scheduled = true, folder = "Documents/Backups", schedule = daily, manualCleanup = ManualCleanup.Normal)
+    private val limitation = "Renkan can't safely remove old copies automatically. You'll need to move them yourself."
+    private val unchecked = "Renkan couldn't check how many files this folder holds."
+    private val guidance = "Keep at least two verified copies from this schedule here. " +
+        "Use your file manager to move only older copies from this schedule to another folder. If you're unsure, leave the files in place."
+
+    @Test
+    fun controlsTheDeviceDoesNotOfferAreNotShown() = runComposeUiTest {
+        backups.state.value = running
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("Turn off").performScrollTo().assertIsEnabled()
+        onNodeWithText("Change target").assertExists()
+        onNodeWithText(limitation).performScrollTo().assertIsDisplayed()
+        for (label in listOf("Back up now", "Pause", "Resume", "Change folder")) onNodeWithText(label).assertDoesNotExist()
+        onNodeWithText("Back up now", substring = true).assertDoesNotExist()
+        onNodeWithText("Pausing keeps", substring = true).assertDoesNotExist()
+        onNodeWithText("Changing the folder", substring = true).assertDoesNotExist()
+        assertEquals(0, backups.calls)
+    }
+
+    @Test
+    fun outcomesPointOnlyAtControlsThatAreShown() = runComposeUiTest {
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.KeyUnavailable))
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("Renkan tries again while it's open", substring = true).assertExists()
+        onNodeWithText("Back up now", substring = true).assertDoesNotExist()
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.LostAccess))
+        waitForIdle()
+        onNodeWithText("Turn the schedule off, then set it up again with a folder.", substring = true).assertExists()
+        onNodeWithText("Change folder", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun anInterruptedCopyOffersTheSameFolderBeforeTurningOff() = runComposeUiTest {
+        backups.state.value = running.copy(
+            schedule = daily.copy(latest = CopyOutcome.LostAccess, unfinished = true),
+            problem = ScheduleProblem.CopyUnfinished,
+        )
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("Restore folder access before turning off the schedule.").assertExists()
+        onNodeWithText("A copy is still being checked.", substring = true).assertDoesNotExist()
+        onNodeWithText("Choose the same folder", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Turn the schedule off, then set it up again", substring = true).assertDoesNotExist()
+        onNodeWithText("Restore folder access").performScrollTo().performClick()
+        assertEquals(1, backups.picks)
+        assertEquals(0, backups.calls)
+    }
+
+    @Test
+    fun aFolderThatCouldNotBeListedIsNeverShownAsHavingRoom() = runComposeUiTest {
+        backups.state.value = ScheduleState(loaded = true, folder = "Documents/Backups", manualCleanup = ManualCleanup.Unknown)
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("$unchecked It checks again before each copy.").performScrollTo().assertIsDisplayed()
+        onNodeWithText("I understand").performScrollTo().performClick()
+        onNodeWithText("Back up daily").performScrollTo().assertIsEnabled()
+
+        backups.state.value = running.copy(manualCleanup = ManualCleanup.Unknown)
+        waitForIdle()
+        onNodeWithText(unchecked).performScrollTo().assertIsDisplayed()
+        onNodeWithText("The latest copy was saved and checked.").assertExists()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+        onNodeWithText(guidance).assertDoesNotExist()
+    }
+
+    @Test
+    fun aFolderLimitStaysDistinctFromALibraryTooLargeAfterTheFolderClears() = runComposeUiTest {
+        val folderFull = daily.copy(latest = CopyOutcome.TooLarge, limit = CopyLimit.FolderFiles)
+        backups.state.value = running.copy(schedule = folderFull)
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("The latest copy wasn't saved because this folder had too many files.").performScrollTo().assertIsDisplayed()
+        onNodeWithText(CopyOutcome.TooLarge.text()).assertDoesNotExist()
+        onNodeWithText(guidance).assertExists()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.TooLarge, limit = CopyLimit.CopySize))
+        waitForIdle()
+        onNodeWithText(CopyOutcome.TooLarge.text()).assertExists()
+        onNodeWithText("this folder had too many files", substring = true).assertDoesNotExist()
+        onNodeWithText(guidance).assertDoesNotExist()
+    }
+
+    @Test
+    fun aRecordedCauseWinsOverTheFolderRoomShownToday() = runComposeUiTest {
+        val blocked = "Renkan can't save another backup in this folder because it has too many files."
+        backups.state.value = running.copy(manualCleanup = ManualCleanup.Blocked, schedule = daily.copy(latest = CopyOutcome.TooLarge, limit = CopyLimit.CopySize))
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText(CopyOutcome.TooLarge.text()).performScrollTo().assertIsDisplayed()
+        onNodeWithText("The latest copy wasn't saved.").assertDoesNotExist()
+        onNodeWithText(blocked).assertExists()
+        onNodeWithText(guidance).assertExists()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+
+        backups.state.value = running.copy(manualCleanup = ManualCleanup.Blocked, schedule = daily.copy(latest = CopyOutcome.TooLarge, limit = CopyLimit.FolderFiles))
+        waitForIdle()
+        onNodeWithText("The latest copy wasn't saved because this folder had too many files.").assertExists()
+        onNodeWithText(CopyOutcome.TooLarge.text()).assertDoesNotExist()
+        onNodeWithText(blocked).assertExists()
+
+        backups.state.value = running.copy(manualCleanup = ManualCleanup.Blocked, schedule = daily.copy(latest = CopyOutcome.TooLarge))
+        waitForIdle()
+        onNodeWithText("The latest copy wasn't saved.").assertExists()
+        onNodeWithText(CopyOutcome.TooLarge.text()).assertDoesNotExist()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+    }
+
+    @Test
+    fun copiesBeyondTheTargetAreShownApartFromTheLastSave() = runComposeUiTest {
+        backups.state.value = running.copy(schedule = daily.copy(beyondTarget = true))
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("The latest copy was saved and checked.").assertExists()
+        onNodeWithText("This folder holds more of this schedule's copies than the target.").performScrollTo().assertIsDisplayed()
+        onNodeWithText(guidance).assertExists()
+        backups.state.value = running.copy(schedule = daily.copy(beyondTarget = false))
+        waitForIdle()
+        onNodeWithText("more of this schedule's copies", substring = true).assertDoesNotExist()
+        onNodeWithText(guidance).assertDoesNotExist()
+    }
+
+    @Test
+    fun aLaterSearchThatLooksTheSameRecoversItsOwnCopy() = runComposeUiTest {
+        fun search(offer: Long) = RecoveryState.Found(listOf(ScheduleCopies(FoundCopy("s", 4, Moment(4, "Monday")), null)), emptyMap(), offer = offer)
+        backups.state.value = ScheduleState(loaded = true, recovery = search(1))
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("Recover the copy from Monday").performScrollTo().assertExists()
+        val later = search(2)
+        backups.state.value = backups.state.value.copy(recovery = RecoveryState.Checking)
+        backups.state.value = backups.state.value.copy(recovery = later)
+        onNodeWithText("Recover the copy from Monday").performScrollTo().performClick()
+        assertSame(later.schedules.single().newest, backups.recovered.single())
+    }
+}

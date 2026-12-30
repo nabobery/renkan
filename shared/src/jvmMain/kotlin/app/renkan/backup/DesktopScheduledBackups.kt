@@ -820,27 +820,6 @@ internal fun copySpace(path: Path): Long? = try {
     null
 }
 
-internal fun outcomeOf(result: CopyResult) = when (result) {
-    CopyResult.NotDue -> CopyOutcome.None
-    CopyResult.Saved -> CopyOutcome.Saved
-    CopyResult.CleanupIncomplete -> CopyOutcome.CleanupIncomplete
-    CopyResult.Interrupted -> CopyOutcome.Interrupted
-    CopyResult.KeyUnavailable -> CopyOutcome.KeyUnavailable
-    CopyResult.CapacityUnavailable -> CopyOutcome.CapacityUnavailable
-    CopyResult.TooLarge -> CopyOutcome.TooLarge
-    CopyResult.Full -> CopyOutcome.Full
-    CopyResult.LostAccess -> CopyOutcome.LostAccess
-    CopyResult.Invalid -> CopyOutcome.Invalid
-    CopyResult.Failed -> CopyOutcome.Failed
-}
-
-private fun fileProblem(problem: CopyProblem) = when (problem) {
-    CopyProblem.Damaged -> CopyFileProblem.Damaged
-    CopyProblem.Unsupported -> CopyFileProblem.Unsupported
-    CopyProblem.Unreadable -> CopyFileProblem.Unreadable
-    CopyProblem.Locked -> CopyFileProblem.Locked
-}
-
 private val shownTime = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
 
 internal fun localTime(epochMillis: Long): String = shownTime.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))

@@ -1,6 +1,7 @@
 package app.renkan.backup
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
@@ -19,6 +20,9 @@ internal class AndroidTreeDocuments(
     private val calls: BlockingCalls,
     private val availableBytes: (Uri) -> Long?,
 ) : TreeDocuments {
+    constructor(context: Context, reference: String, calls: BlockingCalls) :
+        this(context.contentResolver, reference, calls, AndroidTreeSpace(context, calls)::available)
+
     private val tree = Uri.parse(reference).also {
         require(it.scheme == ContentResolver.SCHEME_CONTENT && DocumentsContract.isTreeUri(it))
     }
