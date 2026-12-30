@@ -179,8 +179,9 @@ class HostedTest(unittest.TestCase):
         for error in ("read AC DACL 5", "unexpected AC ACE 0", "unexpected AC directory 0", "set AC DACL 87"):
             with self.subTest(error=error):
                 suite.results.clear()
-                report = self.storage_report(f"AC DACL error={error}\n", 1, mode="readonly-ac-denied")
+                report = self.storage_report(f"refused: {error}\n", 1, code=1, mode="readonly-ac-denied")
                 self.assertIn("| protected AC storage | FAIL |", report)
+                self.assertIn(f"refused: {error}", report)
 
     def test_protected_ac_reports_jvm_creation_failure(self):
         log = "AC DACL=protected\nAC children=0\nresumed\n" + WRITES.replace("wrote", "denied") + "jvm=create failed -1\n" + EXIT
@@ -188,16 +189,19 @@ class HostedTest(unittest.TestCase):
         self.assertIn("| protected AC storage | MEASURED | JVM create failed -1,", report)
 
     def test_ac_subfolders_pair_inheritance_and_container_grants_with_writes(self):
-        setup = ("AC DACL=protected\nAC child 0=Temp inherited=1 containerAllow=0\n"
-                 "AC child 1=INetCache inherited=0 containerAllow=1\nAC children=2\nresumed\n")
-        for write, status, code in (("denied", "MEASURED", 0), ("wrote", "FAIL", 1)):
-            with self.subTest(write=write):
+        for inherited, allow, write, status in ((1, 0, "denied", "MEASURED"), (1, 0, "wrote", "FAIL"),
+                                                (0, 0, "denied", "FAIL"), (1, 1, "denied", "FAIL"),
+                                                (0, 1, "denied", "FAIL")):
+            with self.subTest(inherited=inherited, allow=allow, write=write):
                 suite.results.clear()
+                flags = f"inherited={inherited} containerAllow={allow}"
+                setup = ("AC child 0=Temp inherited=1 containerAllow=0\n"
+                         f"AC child 1=INetCache {flags}\nAC children=2\nAC DACL=protected\nresumed\n")
                 log = (setup + WRITES.replace("wrote", "denied") + "AC child write 0=denied\n"
                        + f"AC child write 1={write}\n" + ANSWER + EXIT)
-                report = self.storage_report(log, code, mode="readonly-ac-denied")
+                report = self.storage_report(log, 1 if status == "FAIL" else 0, mode="readonly-ac-denied")
                 self.assertIn("| AC/Temp | MEASURED | inherited=1 containerAllow=0 write=denied |", report)
-                self.assertIn(f"| AC/INetCache | {status} | inherited=0 containerAllow=1 write={write} |", report)
+                self.assertIn(f"| AC/INetCache | {status} | {flags} write={write} |", report)
 
     def test_ac_inventory_must_match_the_probe(self):
         item = "AC child 0=Temp inherited=1 containerAllow=0\n"
