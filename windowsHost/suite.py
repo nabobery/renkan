@@ -52,6 +52,7 @@ SURVEY_FIELDS = re.compile(r"attempted=(\d+) opened=(\d+) denied=(\d+) absent=(\
 SURVEY_LIST = re.compile(r"bytes=(\d+) truncated=(0|1) writeErrors=(\d+)")
 SURVEY_LIMITS = "depth=4 keys=20000 ms=20000 per subtree"
 SURVEY_DEPTH = 4
+SURVEY_KEYS = 20000
 SURVEY_LIST_BYTES = 900000
 SURVEY_GROUP = re.compile(r"present=(\d+) readable=(\d+) errors=(\d+) of (\d+)")
 SURVEY_TARGETS = {
@@ -514,7 +515,10 @@ def readonly_test(mode="readonly"):
 def survey_paths(listing):
     paths = {}
     stack = None
-    for line in listing.splitlines():
+    lines = listing.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    for line in lines:
         if line.startswith("#"):
             root = line[1:]
             if root not in SURVEY_ROOTS or root in paths:
@@ -590,6 +594,7 @@ def survey_rows(report, paths, listing_bytes):
     rows = []
     truncated, list_detail = survey_list(report, listing_bytes)
     complete = truncated is False
+    hkcu_walked = False
     for root in SURVEY_ROOTS:
         fields = SURVEY_FIELDS.fullmatch(report.get("survey " + root, ""))
         if not fields or paths is None:
@@ -597,7 +602,11 @@ def survey_rows(report, paths, listing_bytes):
             continue
         attempted, opened, denied, absent, other, enum_errors, query_errors, unwalked = map(int, fields.groups()[:8])
         listed = len(paths[root])
+        stop = fields[9]
+        if root == "HKCU":
+            hkcu_walked = stop == "none"
         consistent = (opened + denied + absent + other == attempted and not enum_errors and not query_errors
+                      and attempted <= SURVEY_KEYS and (stop != "keys" or attempted == SURVEY_KEYS)
                       and listed <= max(0, opened - 1) and (not complete or listed == max(0, opened - 1)))
         detail = (f"opened {opened} of {attempted} keys, denied {denied}, absent {absent}, other {other}, "
                   f"enumeration errors {enum_errors}, query errors {query_errors}, "
@@ -607,7 +616,7 @@ def survey_rows(report, paths, listing_bytes):
     if paths is not None:
         categories, vendors = hkcu_categories(paths["HKCU"])
         detail = ", ".join(categories) + f"; {vendors} other HKCU\\Software keys"
-        rows.append(("survey HKCU categories", "MEASURED", detail if complete else "at least " + detail))
+        rows.append(("survey HKCU categories", "MEASURED", detail if complete and hkcu_walked else "at least " + detail))
     rows.append(("survey list", "FAIL" if truncated is None else "MEASURED", list_detail))
     return rows
 

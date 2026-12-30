@@ -177,6 +177,41 @@ class SurveyTest(unittest.TestCase):
         self.assertIsNotNone(suite.survey_paths(SURVEY_LISTING + "4\tOne\n"))
         self.assertIsNone(suite.survey_paths(deep))
 
+    def test_unicode_line_separators_stay_inside_a_key_name(self):
+        listing = SURVEY_LISTING + "3\tA\u2028B\u2029C\u0085D\n"
+        self.assertEqual(suite.survey_paths(listing)["HKCU"][-1],
+                         "HKCU\\Software\\PrivateVendor\\A\u2028B\u2029C\u0085D")
+
+    def test_full_budget_listing_with_every_header_is_measured(self):
+        headers = "#HKLM\\SOFTWARE\n#HKLM\\SYSTEM\\CurrentControlSet\n#HKCU\n"
+        entry = "1\t" + "K" * 42 + "\n"
+        count = (suite.SURVEY_LIST_BYTES - len(headers)) // len(entry) - 1
+        filler = suite.SURVEY_LIST_BYTES - len(headers) - len(entry) * count
+        listing = "#HKLM\\SOFTWARE\n" + entry * count + "1\t" + "K" * (filler - 3) + "\n" + headers[15:]
+        self.assertEqual(len(listing.encode()), suite.SURVEY_LIST_BYTES)
+        report = {**SURVEY_REPORT, "survey list": f"bytes={suite.SURVEY_LIST_BYTES} truncated=1 writeErrors=0",
+                  "survey HKLM\\SOFTWARE": f"attempted=20000 opened={count + 2} denied={20000 - count - 2} absent=0 "
+                                           f"other=0 enumErrors=0 queryErrors=0 unwalked=0 truncated=keys ms=5",
+                  "survey HKCU": SURVEY_REPORT["survey HKCU"].replace("opened=6", "opened=1").replace("denied=1",
+                                                                                                    "denied=6")}
+        rows = survey_rows(report, listing)
+        self.assertEqual({status for _, status, _ in rows}, {"MEASURED"}, rows)
+
+    def test_walk_truncation_reports_categories_as_a_lower_bound(self):
+        report = {**SURVEY_REPORT, "survey HKCU": SURVEY_REPORT["survey HKCU"].replace("truncated=none",
+                                                                                       "truncated=time")}
+        details = dict((name, detail) for name, _, detail in survey_rows(report))
+        self.assertTrue(details["survey HKCU categories"].startswith("at least "))
+
+    def test_attempts_must_respect_the_key_limit(self):
+        def hkcu(attempted, stop):
+            return {**SURVEY_REPORT, "survey HKCU": f"attempted={attempted} opened={attempted - 1} denied=1 absent=0 "
+                                                    f"other=0 enumErrors=0 queryErrors=0 unwalked=0 "
+                                                    f"truncated={stop} ms=5"}
+        self.assertEqual(statuses(survey_rows(hkcu(20001, "keys")), "survey HKCU"), ["FAIL"])
+        self.assertEqual(statuses(survey_rows(hkcu(7, "keys")), "survey HKCU"), ["FAIL"])
+        self.assertEqual(statuses(survey_rows(hkcu(7, "time")), "survey HKCU"), ["MEASURED"])
+
     def test_rows_report_aggregates_without_vendor_names(self):
         rows = survey_rows(SURVEY_REPORT)
         self.assertEqual({status for _, status, _ in rows}, {"MEASURED"})

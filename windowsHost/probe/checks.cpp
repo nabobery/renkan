@@ -46,6 +46,7 @@ struct Survey {
     unsigned attempted = 0, opened = 0, denied = 0, absent = 0, other = 0, enumErrors = 0, queryErrors = 0;
     unsigned writeErrors = 0;
     unsigned long long unwalked = 0;
+    size_t laterHeaders = 0;
     ULONGLONG deadline;
     const char* stop = "none";
 
@@ -55,12 +56,12 @@ struct Survey {
         std::string utf8(size_t(size > 0 ? size : 0), '\0');
         if (size > 0) WideCharToMultiByte(CP_UTF8, 0, name.c_str(), int(name.size()), utf8.data(), size, nullptr, nullptr);
         for (char& ch : utf8) if (static_cast<unsigned char>(ch) < 0x20) ch = '?';
-        write(text + utf8 + "\n");
+        write(text + utf8 + "\n", laterHeaders);
     }
 
-    void write(const std::string& text) {
+    void write(const std::string& text, size_t reserved) {
         if (listTruncated || writeErrors) return;
-        if (listBytes + text.size() > surveyListBytes) {
+        if (listBytes + text.size() + reserved > surveyListBytes) {
             listTruncated = true;
             return;
         }
@@ -152,13 +153,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_Probe_survey(JNIEnv* env, jclass) {
     size_t listBytes = 0;
     bool listTruncated = false;
     unsigned writeErrors = 0;
+    size_t laterHeaders = 0;
+    for (const auto& root : roots) laterHeaders += std::strlen(root.label) + 2;
     for (const auto& root : roots) {
+        std::string header = std::string("#") + root.label + "\n";
+        laterHeaders -= header.size();
         Survey survey{list};
         survey.listBytes = listBytes;
         survey.writeErrors = writeErrors;
+        survey.laterHeaders = laterHeaders;
         survey.deadline = GetTickCount64() + surveyMillis;
         auto started = GetTickCount64();
-        survey.write(std::string("#") + root.label + "\n");
+        survey.write(header, 0);
         HKEY key;
         survey.attempted = 1;
         LSTATUS status = RegOpenKeyExW(root.key, root.path, 0, KEY_READ, &key);
