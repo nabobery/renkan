@@ -1,0 +1,1 @@
+build-base bc flex bison perl linux-headers findutils diffutils coreutils tar xz gawk squashfs-tools e2fsprogs

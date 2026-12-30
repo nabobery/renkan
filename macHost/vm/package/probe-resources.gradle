@@ -1,0 +1,24 @@
+// Probe-only Gradle init script. With -Prenkan.vmProbeResources=<dir> it makes <dir> the desktop app's
+// appResourcesRootDir, so packageDmg bundles and signs the VM owner and guest assets like any resource.
+// Release packaging never passes this script.
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+
+def resources = gradle.startParameter.projectProperties["renkan.vmProbeResources"]
+allprojects { project ->
+    if (project.path == ":desktopApp" && resources) {
+        // Before Compose's own afterEvaluate reads the property to wire the jpackage task.
+        project.pluginManager.withPlugin("org.jetbrains.compose") {
+            project.compose.desktop.application.nativeDistributions.appResourcesRootDir.set(new File(resources))
+        }
+        // Compose copies app resources without their executable bit. Restore it on the owner in the app image,
+        // which packageDmg then reuses, and record the mode it had.
+        project.tasks.matching { it.name == "createDistributableImpl" }.configureEach {
+            doLast { task ->
+                def owner = task.destinationDir.get().asFile.toPath().resolve("Renkan.app/Contents/app/resources/vm/renkan-vm-owner")
+                new File(resources, "owner-mode-before-fix.txt").text = PosixFilePermissions.toString(Files.getPosixFilePermissions(owner))
+                Files.setPosixFilePermissions(owner, PosixFilePermissions.fromString("rwxr-xr-x"))
+            }
+        }
+    }
+}

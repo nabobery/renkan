@@ -2,6 +2,8 @@
 
 Keep extension execution off. The packaged JVM ran, but the worker read a parent pasteboard, recovered a previous worker's marker outside its container, and created a child that outlived it. Killing the parent also left a blocked worker alive at the two-second check.
 
+The [Linux guest prototype](vm/README.md) measures the alternative that [ADR 0055](../docs/adr/0055-macos-extensions-in-a-linux-guest.md) proposes.
+
 This standalone experiment runs trusted synthetic code only. It does not change the desktop app. Run `python3 macHost/run.py` to display the [recorded results](measurement.json) without building or launching anything.
 
 ## Candidate results
