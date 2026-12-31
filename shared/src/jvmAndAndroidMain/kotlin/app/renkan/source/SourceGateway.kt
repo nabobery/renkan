@@ -77,6 +77,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -124,8 +125,11 @@ class SourceGateway(
      */
     private val accounts = Mutex()
 
-    /** How often each source got another account, or may have. Guarded by [accounts]. */
-    private val accountChanges = HashMap<SourceInstanceId, Int>()
+    /** How often each source got another account, or may have. Changed only while holding [accounts], and read by [knownAccount] without it. */
+    private val accountChanges = ConcurrentHashMap<SourceInstanceId, Int>()
+
+    /** The sources another account begins for, until the one before can answer nothing more. */
+    private val beginning = MutableStateFlow(emptySet<SourceInstanceId>())
 
     /** The account of each server source, as its stored key says once it was read. Guarded by [accounts]. */
     private val serverTokens = HashMap<SourceInstanceId, AccountToken>()
@@ -143,7 +147,7 @@ class SourceGateway(
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
-    private val mutableCoverGenerations = MutableStateFlow<Map<SourceInstanceId, Long>>(emptyMap())
+    private val mutableLostSignIns = MutableStateFlow(emptyMap<SourceInstanceId, Int>())
 
     /** What became of each website source's requests, also of those before it last started. */
     private val requests = ConcurrentHashMap<SourceInstanceId, SiteRequests>()
@@ -168,14 +172,14 @@ class SourceGateway(
 
     /**
      * The one page that is the cover at [address], requested by [source] and checked like a page of
-     * a chapter. Nothing is kept to compare it with.
+     * a chapter. Nothing is kept to compare it with. [admit] runs once the source is held, before it is asked.
      */
-    internal fun cover(source: SourceInstanceId, address: String, connection: Long): ChapterPages {
+    internal fun cover(source: SourceInstanceId, address: String, connection: Long, admit: suspend () -> Unit = {}): ChapterPages {
         var permission: SourceTicket? = null
         return RemotePages(
             limits.copy(maxEntryBytes = MAX_COVER_BYTES, maxImagePixels = MAX_COVER_PIXELS),
             source = {
-                val (lease, ticket) = use(source, SourcePriority.Foreground, permission, connection)
+                val (lease, ticket) = use(source, SourcePriority.Foreground, permission, connection, admit = admit)
                 permission = ticket
                 try {
                     val image = reporting(source) { lease.call { it.cover(address) } }
@@ -495,17 +499,16 @@ class SourceGateway(
      * would wait once it began anyway.
      */
     private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> AccountToken) = accounts.withLock {
+        beginning.update { it + source }
         accountChanges[source] = accountOf(source) + 1
         mutableAccounts.update { it + 1 }
-        newCoverGeneration(source)
         val token = try {
             change()
         } finally {
             try {
                 withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
             } finally {
-                // What the account before fetched while this ran is not kept as the new one's either.
-                newCoverGeneration(source)
+                beginning.update { it - source }
                 mutableSourceChanges.update { it + 1 }
             }
         }
@@ -580,16 +583,34 @@ class SourceGateway(
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
 
     /**
-     * For each source, how often the account its requests are made as may have changed: once an answer took a website's
-     * last cookie away, at once and before that is stored, and as another account begins and once it began. A cover
-     * kept or asked for in an earlier generation of its source is not the one the source shows now.
+     * Counts, for each website source, the sign-ins that an answer of its site ended, at once and before that is
+     * stored, so nothing waits for the key store to hear of it.
      */
-    val coverGenerations: StateFlow<Map<SourceInstanceId, Long>> = mutableCoverGenerations.asStateFlow()
+    val lostSignIns: StateFlow<Map<SourceInstanceId, Int>> = mutableLostSignIns.asStateFlow()
 
-    /** The generation of [source]'s covers now, as [coverGenerations] counts it. */
-    fun coverGeneration(source: SourceInstanceId): Long = coverGenerations.value[source] ?: 0L
+    /**
+     * The account [source] makes its requests as now, as far as is known without waiting: null while another one
+     * begins, and for a [website] whose session was not read yet. Pass the same [website] for a source each time.
+     */
+    internal fun knownAccount(source: SourceInstanceId, website: Boolean): AccountStamp? {
+        // Read before what is beginning, which is noted before the count changes, so a change under way is not missed.
+        val changes = accountChanges[source] ?: 0
+        if (source in beginning.value) return null
+        val token = if (website) (siteSessions.known(source) ?: return null).token else null
+        return AccountStamp(source, website, changes, token)
+    }
 
-    private fun newCoverGeneration(source: SourceInstanceId) = mutableCoverGenerations.update { it + (source to (it[source] ?: 0L) + 1) }
+    /** Whether [account] is still the one its source makes its requests as. */
+    internal fun isCurrent(account: AccountStamp): Boolean = knownAccount(account.source, account.website) == account
+
+    /** The account [source] makes its requests as, once no other one begins and a [website]'s session was read. */
+    internal suspend fun settledAccount(source: SourceInstanceId, website: Boolean): AccountStamp {
+        while (true) {
+            beginning.first { source !in it }
+            if (website) siteSession(source)
+            knownAccount(source, website)?.let { return it }
+        }
+    }
 
     /** Whether [source] is signed in to any of its sites, as far as its answers said. */
     @Throws(IOException::class)
@@ -948,7 +969,7 @@ class SourceGateway(
 
     /** Keeps renewed cookies, for which nobody waits. */
     private fun keep(source: SourceInstanceId, session: SiteSession) {
-        if (session.cookies.isEmpty) newCoverGeneration(source)
+        if (session.cookies.isEmpty) mutableLostSignIns.update { it + (source to (it[source] ?: 0) + 1) }
         sessions.scope.launch {
             save(session)
             if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
@@ -1130,6 +1151,12 @@ class SourceGateway(
         }
     }
 }
+
+/**
+ * The account [source] made its requests as: how often it got another one, and for a [website] the account its session
+ * signed in as, which an answer can take away without another one beginning. A server's key changes only with another.
+ */
+internal data class AccountStamp(val source: SourceInstanceId, val website: Boolean, val changes: Int, val token: AccountToken?)
 
 /** Set once the foreground ended a request of the read in whose context it is. */
 private class ReadPreemption : AbstractCoroutineContextElement(ReadPreemption) {

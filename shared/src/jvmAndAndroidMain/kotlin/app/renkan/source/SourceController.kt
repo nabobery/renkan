@@ -126,14 +126,30 @@ class SourceController(
 
     /**
      * How the source of a link visit answered when the visit began, so any change of it ends the visit:
-     * another connection, another standing, or another set of allowed sites.
+     * another connection, another standing, or another set of allowed sites. [account] is the one the source was
+     * browsed as, once that was known, which a link is confirmed only as.
      */
-    private class Visit(
+    private data class Visit(
         val source: SourceInstanceId,
         val connection: Long,
         val standing: SourceStanding,
         val sites: Set<SiteOrigin>,
+        val account: AccountStamp?,
     )
+
+    /**
+     * One visit of [source] over [connection], numbered [id] as [Browsing.visit] shows it. What it lists, opens and shows
+     * covers of was found as [account], once that is known, and nothing of it is shown once the source asks as another.
+     * Another visit takes its place then, and nothing changes this one but learning its account.
+     */
+    private data class BrowseVisit(val id: Long, val source: SourceInstanceId, val connection: Long, val website: Boolean, val account: AccountStamp?)
+
+    /** The visit [SourcesState.browsing] shows, guarded by [lock] like [visits], which counts them. */
+    private var visit: BrowseVisit? = null
+    private var visits = 0L
+
+    /** The account each source of the search was asked as, once its first page was. Guarded by [lock]. */
+    private val searchedAs = HashMap<SourceInstanceId, AccountStamp>()
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -143,9 +159,6 @@ class SourceController(
 
     /** What asks for the covers of the source browsed. */
     private var covering = SupervisorJob(work)
-
-    /** Runs once a cover was found, before it is returned to whoever asked, so tests can change something then. */
-    internal var beforeCoverShown: suspend () -> Unit = {}
 
     /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
     private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
@@ -168,14 +181,24 @@ class SourceController(
             }
         }
         for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
-        // Covers shown in an earlier generation of the source browsed are asked for again.
+        val lost = gateway.lostSignIns.value
         scope.launch(work) {
-            gateway.coverGenerations.collect { generations ->
-                synchronized(lock) { show { it.copy(coverRound = generations[it.source] ?: 0L) } }
+            var seen = lost
+            gateway.lostSignIns.collect { now ->
+                val ended = now.filter { (source, count) -> count > (seen[source] ?: 0) }.keys
+                seen = now
+                // At once, since what the site shows a person signed out may be all the key store waits for.
+                revalidate()
+                for (source in ended) mutableState.value.sources.firstOrNull { it.id == source }?.let { say(signInEnded(it.name)) }
             }
         }
         // Another account is not the one that found the title, so the visit that was under way ends.
-        scope.launch(work) { gateway.accountsChanged.drop(1).collect { endVisit() } }
+        scope.launch(work) {
+            gateway.accountsChanged.drop(1).collect {
+                revalidate()
+                endVisit()
+            }
+        }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -303,6 +326,7 @@ class SourceController(
         synchronized(lock) {
             changingKeys.update { it + source }
             search.search("", emptyList())
+            searchedAs.clear()
             if (mutableState.value.browsing?.source == source) browse(null)
         }
         change {
@@ -335,41 +359,113 @@ class SourceController(
         }
     }
 
-    override fun browse(source: SourceInstanceId?): Unit = synchronized(lock) {
-        val known = mutableState.value.sources.firstOrNull { it.id == source }
-        enterLinkSource(source)
-        if (source != null && known == null) return
-        if (source != null) search.stop()
+    override fun browse(source: SourceInstanceId?) {
+        synchronized(lock) {
+            val known = mutableState.value.sources.firstOrNull { it.id == source }
+            if (source != null && known == null) return enterLinkSource(source)
+            if (known == null) {
+                enterLinkSource(null)
+                return endBrowsing()
+            }
+            search.stop()
+            prepareVisit(known.id, known.connection, known.website != null).also { enterLinkSource(known.id) }
+        }.forEach { it.start() }
+    }
+
+    /**
+     * Begins another visit of [source] over [connection], which lists what is popular and asks what the source offers,
+     * with the jobs it returns. Called under [lock]. Start them once it is released.
+     */
+    private fun prepareVisit(source: SourceInstanceId, connection: Long, website: Boolean): List<Job> {
         forget()
         describing?.cancel()
         forgetCovers()
-        mutableState.update {
-            it.copy(
-                linkSourceSelection = it.linkSourceSelection.takeIf { source == null },
-                browsing = known?.let { source -> Browsing(source.id, connection = source.connection, coverRound = gateway.coverGeneration(source.id)) },
-            )
-        }
-        if (source != null) {
-            list(SourceQuery.Popular)
-            loadFilters()
-            scope.launch(work) { answerOf { showSaved(source) } }
+        listed = 0
+        // While its key is being changed, the visit is browsed as the account that comes of it.
+        val account = if (source in changingKeys.value) null else gateway.knownAccount(source, website)
+        val next = BrowseVisit(++visits, source, connection, website, account)
+        visit = next
+        // With the choice of a link's source, which browsing a source ends, so the two are shown together.
+        mutableState.update { it.copy(linkSourceSelection = null, browsing = Browsing(source, connection = connection, visit = next.id)) }
+        return listOfNotNull(prepareNext(), prepareFilters(), scope.launch(work, start = CoroutineStart.LAZY) { answerOf { showSaved(source) } })
+    }
+
+    /** Ends the visit, and with it browsing. Called under [lock]. */
+    private fun endBrowsing() {
+        forget()
+        describing?.cancel()
+        forgetCovers()
+        visit = null
+        mutableState.update { it.copy(browsing = null) }
+    }
+
+    /**
+     * The visit [id] once the account it is browsed as is known, which waits while another one begins for its source, or
+     * null once another visit took its place or the source asks as another account than it.
+     */
+    private suspend fun bound(id: Long): BrowseVisit? {
+        while (true) {
+            val source = synchronized(lock) { visit?.takeIf { it.id == id } }?.source ?: return null
+            changingKeys.first { source !in it }
+            val asked = synchronized(lock) { visit?.takeIf { it.id == id } } ?: return null
+            asked.account?.let { account -> return asked.takeIf { gateway.isCurrent(account) } }
+            val account = gateway.settledAccount(asked.source, asked.website)
+            synchronized(lock) {
+                val now = visit?.takeIf { it.id == id } ?: return null
+                if (now.account == null && gateway.isCurrent(account)) {
+                    visit = now.copy(account = account)
+                    linkVisit?.takeIf { it.source == now.source && it.account == null }?.let { linkVisit = it.copy(account = account) }
+                }
+            }
         }
     }
 
+    /** Whether this is still the visit browsed, as the account its source asks as now. Called under [lock]. */
+    private fun BrowseVisit.isLive(): Boolean = visit == this && account != null && gateway.isCurrent(account)
+
+    /**
+     * Ends what was found as an account its source no longer asks as: the visit browsed, which another one replaces or
+     * which closes when it showed only a found title, what the search found there, and the link that visit was for.
+     */
+    private fun revalidate() = synchronized(lock) { endStale() }.forEach { it() }
+
+    /** Called under [lock]. Returns what to start once it is released. */
+    private fun endStale(): List<() -> Unit> {
+        val stale = searchedAs.filterValues { !gateway.isCurrent(it) }.keys
+        if (stale.isNotEmpty()) {
+            searchedAs -= stale
+            search.retain { it.id !in stale }
+        }
+        if (linkVisit?.account?.let(gateway::isCurrent) == false) endVisit()
+        val current = visit
+        if (current?.account == null || gateway.isCurrent(current.account)) return emptyList()
+        if (mutableState.value.browsing?.titleOnly == true) {
+            endBrowsing()
+            return listOf { search.resume() }
+        }
+        return prepareVisit(current.source, current.connection, current.website).map { job -> { job.start() } }
+    }
+
     override fun loadFilters() {
-        synchronized(lock) {
-            val browsing = mutableState.value.browsing ?: return
-            val source = browsing.source
-            describing?.cancel()
-            show { it.copy(offersProblem = null) }
-            scope.launch(work, start = CoroutineStart.LAZY) {
-                val job = coroutineContext[Job]
-                val answer = browseAnswer { withKey(source) { gateway.abilities(source, browsing.connection) } }
-                synchronized(lock) {
-                    if (describing === job) show { if (it.source == source) it.copy(offers = answer.getOrNull() ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
-                }
-            }.also { describing = it }
-        }.start()
+        synchronized(lock) { prepareFilters() }?.start()
+    }
+
+    /** Called under [lock]. Start the job once it is released. */
+    private fun prepareFilters(): Job? {
+        val browsing = mutableState.value.browsing ?: return null
+        val source = browsing.source
+        describing?.cancel()
+        show { it.copy(offersProblem = null) }
+        return scope.launch(work, start = CoroutineStart.LAZY) {
+            val job = coroutineContext[Job]
+            val answer = browseAnswer { bound(browsing.visit)?.let { asked -> asked to gateway.abilities(source, browsing.connection) } }
+            synchronized(lock) {
+                if (describing !== job) return@synchronized
+                // What the visit's account offers is not shown once the source asks as another.
+                if (answer.isSuccess && answer.getOrNull()?.first?.isLive() != true) return@synchronized
+                show { if (it.source == source) it.copy(offers = answer.getOrNull()?.second ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
+            }
+        }.also { describing = it }
     }
 
     override fun choose(filters: List<FilterChoice>) = synchronized(lock) { show { it.copy(filters = filters) } }
@@ -399,16 +495,16 @@ class SourceController(
         synchronized(lock) { show { if (it.source == source) it.copy(saved = saved) else it } }
     }
 
-    override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
-        val generation: Long
+    override suspend fun cover(source: SourceInstanceId, address: String, from: Long?, visit: Long): ImageBitmap? {
         val asking = synchronized(lock) {
-            val state = mutableState.value
-            if (state.browsing?.source != source) return null
-            val connection = state.sources.firstOrNull { it.id == source && it.standing.mayGoOn }?.connection ?: return null
-            if (from != null && from != connection) return null
-            generation = gateway.coverGeneration(source)
+            val current = this.visit?.takeIf { it.id == visit && it.source == source } ?: return null
+            if (current.account?.let(gateway::isCurrent) == false) return null
+            val connection = mutableState.value.sources.firstOrNull { it.id == source && it.standing.mayGoOn }?.connection ?: return null
+            // What one connection listed is not asked for over another.
+            if (connection != current.connection || (from != null && from != connection)) return null
             scope.async(covering) {
-                var answer = askForCover(source, address, connection, generation)
+                val asked = bound(visit) ?: return@async null
+                var answer = askForCover(asked, address)
                 // Each site is worth one more request, so this ends.
                 val allowed = HashSet<SiteOrigin>()
                 while (true) {
@@ -416,14 +512,15 @@ class SourceController(
                     val refused = (answer.exceptionOrNull() as? SourceFailure)?.refused.orEmpty() - allowed
                     if (refused.isEmpty()) break
                     allowed += allowedOf(refused, source, connection) ?: break
-                    answer = askForCover(source, address, connection, generation)
+                    answer = askForCover(asked, address)
                 }
-                answer.getOrNull()
+                answer.getOrNull()?.let { asked to it }
             }
         }
         return try {
-            // One that the source's generation passed on its way here belongs to an account it no longer shows.
-            asking.await()?.also { beforeCoverShown() }?.takeIf { gateway.coverGeneration(source) == generation }
+            val (asked, cover) = asking.await() ?: return null
+            // The visit may have ended on its way here, or its source may ask as another account or over another connection.
+            cover.takeIf { synchronized(lock) { asked.isLive() && mutableState.value.sources.any { it.id == source && it.connection == asked.connection && it.standing.mayGoOn } } }
         } catch (_: CancellationException) {
             // The person left the list, or whoever asked is gone.
             currentCoroutineContext().ensureActive()
@@ -438,17 +535,15 @@ class SourceController(
         shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing.mayGoOn }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
     }.first { it == null || it.isNotEmpty() }
 
-    /** The cover at [address] as [source] shows it in [generation], which one kept from another generation is not. */
-    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long, generation: Long): Result<ImageBitmap> = answerOf {
-        withKey(source) {
-            val cover = covers.cover(CoverKey(source, connection, address, generation)) { gateway.cover(source, address, connection) }
-            if (gateway.coverGeneration(source) != generation) throw SourceFailure(SourceProblem.Unavailable)
-            cover
+    /** The cover at [address] in [asked], which is asked for only while that visit is live. */
+    private suspend fun askForCover(asked: BrowseVisit, address: String): Result<ImageBitmap> = answerOf {
+        covers.cover(CoverKey(asked.id, address)) {
+            gateway.cover(asked.source, address, asked.connection) { if (!synchronized(lock) { asked.isLive() }) throw SourceFailure(SourceProblem.Unavailable) }
         }
     }
 
-    /** What a cover is kept by: where, over which connection and in which generation of its source it was asked for. */
-    private data class CoverKey(val source: SourceInstanceId, val connection: Long, val address: String, val generation: Long)
+    /** What a cover is kept by: the visit that listed it, which has one connection and one account, and where it is. */
+    private data class CoverKey(val visit: Long, val address: String)
 
     override fun list(query: SourceQuery) {
         synchronized(lock) {
@@ -471,36 +566,45 @@ class SourceController(
 
     /** Lists the part after the last one that was, unless one is on its way. */
     private fun next() {
-        synchronized(lock) {
-            val browsing = mutableState.value.browsing ?: return
-            if (browsing.loading) return
-            show { it.copy(loading = true, problem = null) }
-            val page = listed + 1
-            scope.launch(work, start = CoroutineStart.LAZY) {
-                val job = coroutineContext[Job]
-                val answer = browseAnswer { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
-                synchronized(lock) {
-                    if (listing !== job) return@synchronized
-                    answer.onSuccess { listed = page }
-                    show { shown ->
-                        answer.fold(
-                            { part ->
-                                val known = shown.titles.mapTo(HashSet()) { it.key }
-                                val new = part.titles.filter { known.add(it.key) }
-                                // A source that ignores the page number repeats itself and would never end.
-                                shown.copy(titles = shown.titles + new, hasMore = part.hasMore && new.isNotEmpty(), loading = false)
-                            },
-                            { shown.copy(loading = false, problem = it.sourceProblem()) },
-                        )
-                    }
-                }
-            }.also { listing = it }
-        }.start()
+        synchronized(lock) { prepareNext() }?.start()
     }
 
-    override fun open(title: ListedTitle?) {
+    /** Called under [lock]. Start the job once it is released. */
+    private fun prepareNext(): Job? {
+        val browsing = mutableState.value.browsing ?: return null
+        if (browsing.loading) return null
+        show { it.copy(loading = true, problem = null) }
+        val page = listed + 1
+        return scope.launch(work, start = CoroutineStart.LAZY) {
+            val job = coroutineContext[Job]
+            val asking = browseAnswer { bound(browsing.visit)?.let { asked -> asked to gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
+            synchronized(lock) {
+                if (listing !== job) return@synchronized
+                // What the visit's account listed is not shown once the source asks as another, and another visit lists in its place.
+                if (asking.isSuccess && asking.getOrNull()?.first?.isLive() != true) return@synchronized
+                val answer = asking.map { checkNotNull(it).second }
+                answer.onSuccess { listed = page }
+                show { shown ->
+                    answer.fold(
+                        { part ->
+                            val known = shown.titles.mapTo(HashSet()) { it.key }
+                            val new = part.titles.filter { known.add(it.key) }
+                            // A source that ignores the page number repeats itself and would never end.
+                            shown.copy(titles = shown.titles + new, hasMore = part.hasMore && new.isNotEmpty(), loading = false)
+                        },
+                        { shown.copy(loading = false, problem = it.sourceProblem()) },
+                    )
+                }
+            }
+        }.also { listing = it }
+    }
+
+    override fun open(title: ListedTitle?, visit: Long) {
         synchronized(lock) {
             val browsing = mutableState.value.browsing ?: return
+            // A title listed in a visit that is over, or as an account the source no longer asks as, is not opened.
+            val current = this.visit?.takeIf { it.id == visit && browsing.visit == visit } ?: return
+            if (title != null && current.account?.let(gateway::isCurrent) == false) return
             // A link chosen from a match belongs to the title it was chosen on, so leaving it ends it.
             if (linkFromMatch) endVisit()
             // Another title, or none, leaves the window the link was confirmed in, so a write that has
@@ -509,9 +613,7 @@ class SourceController(
             writingLink = null
             if (mutableState.value.link == null) linkVisit = null
             if (title == null && browsing.titleOnly) {
-                forget()
-                forgetCovers()
-                mutableState.update { it.copy(browsing = null) }
+                endBrowsing()
                 return search.resume()
             }
             opening?.cancel()
@@ -523,7 +625,10 @@ class SourceController(
             val pending = mutableState.value.link
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = browseAnswer { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
+                val asking = browseAnswer { bound(visit)?.let { asked -> asked to gateway.chapters(browsing.source, title, browsing.connection) } }
+                val asked = asking.getOrNull()?.first
+                if (asking.isSuccess && asked == null) return@launch
+                val answer = asking.map { checkNotNull(it).second }
                 val found = answer.getOrNull()
                 val offer = if (found != null && pending != null) offerFor(pending, browsing.source, found) else null
                 // A change to Ready and the first matches for a title must not pass each other.
@@ -533,6 +638,8 @@ class SourceController(
                     } else null
                     synchronized(lock) {
                         if (opening !== job) return@launch
+                        // Nothing found as an account the source no longer asks as is shown, and another visit begins in its place.
+                        if (asked != null && !asked.isLive()) return@launch
                         opened = found
                         val state = mutableState.value
                         val source = state.sources.firstOrNull { it.id == browsing.source }
@@ -557,11 +664,11 @@ class SourceController(
         }.start()
     }
 
-    override fun retry() {
-        val browsing = mutableState.value.browsing ?: return
+    override fun retry(visit: Long) {
+        val browsing = mutableState.value.browsing?.takeIf { it.visit == visit } ?: return
         val title = browsing.opened
         when {
-            title != null -> if (title.problem != null) open(title.title)
+            title != null -> if (title.problem != null) open(title.title, visit)
             browsing.problem != null -> next()
         }
     }
@@ -669,6 +776,9 @@ class SourceController(
         val (pending, listed, shown) = synchronized(lock) {
             val pending = mutableState.value.link ?: return
             val listed = opened ?: return
+            // Only as the account the title was found as, which an answer of its site may have ended meanwhile.
+            val account = visit?.account
+            if (account == null || !gateway.isCurrent(account) || linkVisit?.account?.let(gateway::isCurrent) == false) return endVisit()
             if (!mutableState.value.readyToLink(listed.ticket.sourceId)) {
                 endVisit()
                 say(SourceLinkRefusal.NotEligible.words)
@@ -776,7 +886,8 @@ class SourceController(
     /** Records how [source] answers now, so a change of it ends the link being set up with it. Called under [lock]. */
     private fun noteVisit(source: SourceInstanceId) {
         val known = mutableState.value.sources.firstOrNull { it.id == source }
-        linkVisit = known?.let { Visit(it.id, it.connection, it.standing, it.website?.sites.orEmpty().toSet()) }
+        val account = visit?.takeIf { it.source == source }?.account
+        linkVisit = known?.let { Visit(it.id, it.connection, it.standing, it.website?.sites.orEmpty().toSet(), account) }
     }
 
     override fun keepApart() {
@@ -913,6 +1024,7 @@ class SourceController(
         val link = linkIn(text)
         synchronized(lock) {
             val asked = mutableState.value.sources.filter { it.standing == SourceStanding.Ready && (link == null || it.titleKey(link) != null) }
+            searchedAs.clear()
             search.search(link ?: text.trim(), asked.map { SearchedSource(it.id, it.connection) })
         }
     }
@@ -934,7 +1046,12 @@ class SourceController(
     private suspend fun searched(source: SearchedSource, text: String, page: Int): SearchReply<ListedTitle> {
         val link = linkIn(text)
         changingKeys.first { source.id !in it }
-        return try {
+        val website = mutableState.value.sources.firstOrNull { it.id == source.id }?.website != null
+        val settled = gateway.settledAccount(source.id, website)
+        // Its first page is asked as the account the source asks as once its key is kept, and each later one as that too.
+        val account = synchronized(lock) { searchedAs.getOrPut(source.id) { settled } }
+        if (account != settled) throw SourceFailure(SourceProblem.Unavailable)
+        val reply = try {
             if (link == null) {
                 gateway.titles(source.id, SourceQuery.Search(text), page, source.connection).let { SearchReply.Page(it.titles, it.hasMore) }
             } else {
@@ -949,6 +1066,12 @@ class SourceController(
                 else -> throw failure
             }
         }
+        // Once the source asks as another account, what it found as this one goes.
+        if (!gateway.isCurrent(account)) {
+            revalidate()
+            throw SourceFailure(SourceProblem.Unavailable)
+        }
+        return reply
     }
 
     private fun ConfiguredSource.titleKey(link: String): String? = ServerSignIn.of(packageName)?.titleKey(server, link)
@@ -958,12 +1081,18 @@ class SourceController(
             if (!mutableState.value.mayAsk(source)) return say(SourceProblem.Unavailable.explanation())
             // The screen can still show a search that has ended.
             if (found.value.sources.none { it.source == source && title in it.entries }) return
+            // Opened as the account that found it, which the source may no longer ask as.
+            val account = searchedAs[source.id]?.takeIf(gateway::isCurrent) ?: return
             // A source runs alone, so the rest of the search would hold up this title.
             search.stop()
             forget()
+            describing?.cancel()
+            forgetCovers()
+            val next = BrowseVisit(++visits, source.id, source.connection, account.website, account)
+            visit = next
             enterLinkSource(source.id)
-            mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection, coverRound = gateway.coverGeneration(source.id))) }
-            open(title)
+            mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection, visit = next.id)) }
+            open(title, next.id)
         }
     }
 
@@ -973,12 +1102,6 @@ class SourceController(
         val server = source?.server.orEmpty()
         val address = page?.takeIf { it.all { character -> character in '!'..'~' } }?.let { SourceServer.parse(it.substringBefore('#').substringBefore('?'))?.address }
         return if (server.isNotEmpty() && address != null && (address == server || address.startsWith("$server/"))) this else copy(page = null)
-    }
-
-    /** Runs [request] once no change of the key of [source] is on its way. */
-    private suspend fun <T> withKey(source: SourceInstanceId, request: suspend () -> T): T {
-        changingKeys.first { source !in it }
-        return request()
     }
 
     /** Whether [source] is still the one that was searched and may go on. */
@@ -1162,7 +1285,7 @@ class SourceController(
             }?.also { showTitle { it.copy(matchLookup = MatchLookup.Checking) } }
         }
         val recovered = recheck?.let { matchesFor(it, sources) }
-        synchronized(lock) {
+        val (lookup, after) = synchronized(lock) {
             val checking = opened?.takeIf { mutableState.value.browsing?.opened?.matchLookup == MatchLookup.Checking }
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
@@ -1194,8 +1317,10 @@ class SourceController(
                     now.website?.sites.orEmpty().toSet() != visit.sites
                 )
             if (changed) endVisit()
-            checking?.let { afterLookup(it, skipped = it === recheck && recovered == null) }
-        }?.start()
+            checking?.let { afterLookup(it, skipped = it === recheck && recovered == null) } to endStale()
+        }
+        lookup?.start()
+        after.forEach { it() }
     }
 
     private data class KnownVersion(val active: PackageApproval?, val standing: Standing, val usesRuntime: Boolean)
@@ -1270,6 +1395,9 @@ class SourceController(
             KeyStoreProblem.Denied -> "the system key store refused Renkan. Check that you're signed in to the same user account as before, then $then."
             KeyStoreProblem.Unavailable -> "this device's key store can't be used."
         }
+
+        /** Said once for a sign-in that the site of [source] ended by itself. */
+        fun signInEnded(source: String) = "Your sign-in to $source ended."
 
         const val BACKUP_CHECK_FAILED = "Renkan couldn't check this title against your backups, so nothing was stored. Try again."
 

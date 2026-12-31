@@ -555,40 +555,40 @@ private const val MAX_NAME = 200
 private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
     Row(
         Modifier.repositoryContent().clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .clickable(role = Role.Button, onClickLabel = "Show chapters") { sources.open(title) }
+            .clickable(role = Role.Button, onClickLabel = "Show chapters") { sources.open(title, browsing.visit) }
             .padding(end = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Cover(browsing.source, title.cover, sources, Modifier.size(48.dp, 72.dp), browsing.connection, browsing.coverRound)
+        Cover(browsing.source, title.cover, sources, Modifier.size(48.dp, 72.dp), browsing.connection, browsing.visit)
         Text(title.title.ifBlank { title.key }, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
     }
 }
 
 /**
- * The cover at [address], or an empty place while it is asked for and when it cannot be shown. It is asked for again
- * in each [round] of covers.
+ * The cover at [address], which [visit] listed, or an empty place while it is asked for and when it cannot be shown. The
+ * same address in another visit is another cover.
  */
 @Composable
-private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?, round: Long) {
+private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?, visit: Long) {
     Box(modifier.clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh)) {
         if (address == null) return@Box
-        val cover by key(sources, source, address, from, round) {
-            produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from) }
+        val cover by key(sources, source, address, from, visit) {
+            produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from, visit) }
         }
         cover?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
     }
 }
 
 @Composable
-private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, round: Long, sources: Sources) {
+private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, visit: Long, sources: Sources) {
     val details = opened.details
     val cover = details.cover ?: opened.title.cover
     Row(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.medium).padding(12.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        if (cover != null) Cover(source.id, cover, sources, Modifier.size(96.dp, 144.dp), from, round)
+        if (cover != null) Cover(source.id, cover, sources, Modifier.size(96.dp, 144.dp), from, visit)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(source.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             Text(name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
@@ -679,6 +679,7 @@ private fun TitleMessages(
     source: ConfiguredSource?,
     unavailable: String?,
     sources: Sources,
+    visit: Long,
 ) {
     val problem = opened.problem.takeUnless { opened.loading }
     val approvalNotice = notice == SourceProblem.OriginNotApproved.explanation()
@@ -713,7 +714,7 @@ private fun TitleMessages(
             return@Column
         }
         if (problem != null) {
-            SourceMessage(problem, source, sources, "listing chapters", announce = false, showSites = false)
+            SourceMessage(problem, source, sources, "listing chapters", retry = { sources.retry(visit) }, announce = false, showSites = false)
         }
     }
 }
@@ -740,6 +741,7 @@ private fun SourceTitleContent(
 ) {
     val name = opened.title.title.ifBlank { opened.title.key }
     val browsing = state.browsing
+    val visit = browsing?.visit ?: 0L
     val source = configured?.takeIf {
         it.standing.mayGoOn && (browsing?.connection == null || it.connection == browsing.connection)
     }
@@ -772,7 +774,7 @@ private fun SourceTitleContent(
     }, backLabel, onBack, listState, sources, modifier) {
         if (state.notice != null || source == null || problem != null) {
             stickyHeader(key = "messages") {
-                TitleMessages(state.notice, opened, source, configured?.standing?.explanation(), sources)
+                TitleMessages(state.notice, opened, source, configured?.standing?.explanation(), sources, visit)
             }
         }
         if (source == null) return@SourceList
@@ -786,7 +788,7 @@ private fun SourceTitleContent(
         }
         val chapters = opened.chapters
         val details = opened.details
-        item(key = "details") { Details(name, opened, source, browsing?.connection, browsing?.coverRound ?: 0L, sources) }
+        item(key = "details") { Details(name, opened, source, browsing?.connection, visit, sources) }
         item(key = "actions") {
             FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (chapters != null) {
@@ -995,7 +997,7 @@ private fun SourceMessage(
     operation: String,
     prefix: String = "",
     retryLabel: String = "Try again",
-    retry: () -> Unit = sources::retry,
+    retry: () -> Unit,
     announce: Boolean = true,
     showSites: Boolean = true,
 ) {
@@ -1032,7 +1034,7 @@ private fun ListEnd(browsing: Browsing, source: ConfiguredSource, sources: Sourc
                     SourceQuery.Latest -> "listing new titles"
                     is SourceQuery.Search -> "this search"
                 }
-                SourceMessage(browsing.problem, source, sources, operation, showSites = false)
+                SourceMessage(browsing.problem, source, sources, operation, retry = { sources.retry(browsing.visit) }, showSites = false)
             }
             else -> otherwise()
         }
