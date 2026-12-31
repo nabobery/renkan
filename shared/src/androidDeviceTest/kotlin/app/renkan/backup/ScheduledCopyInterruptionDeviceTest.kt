@@ -66,7 +66,9 @@ class ScheduledCopyInterruptionDeviceTest {
         val tree = DocumentsContract.buildTreeDocumentUri(EXTERNAL_STORAGE, "primary:Documents/$folder")
         val reference = tree.toString()
         val grants = TestTreePermissions(resolver) { it == tree }
-        val root = context.noBackupFilesDir.resolve("scheduled-interruption").resolve(folder)
+        private val parent = context.noBackupFilesDir.resolve("scheduled-interruption")
+        val root = parent.resolve(folder)
+        private val partialId = root.resolve("partial-id")
         val source = root.resolve("source.db")
 
         fun schedule(now: Long, journal: String = "schedule", pauseWrites: Boolean = false, noSpace: Boolean = false) = TreeSchedule(
@@ -90,6 +92,7 @@ class ScheduledCopyInterruptionDeviceTest {
                             if (length == 0) return
                             output.write(bytes, offset, 1)
                             output.flush()
+                            partialId.writeText(id)
                             report("Paused writing after one byte. Stop the app now.")
                             CountDownLatch(1).await(2, TimeUnit.MINUTES)
                             error("The test process was not stopped in time.")
@@ -119,7 +122,10 @@ class ScheduledCopyInterruptionDeviceTest {
         fun cleanUp() = withTrialCleanup(
             releaseWrite = { if (reference in grants.heldWrites()) grants.releaseWrite(reference) },
             releaseRead = { if (reference in grants.held()) grants.release(reference) },
-            removeWork = { check(!root.exists() || root.deleteRecursively()) },
+            removeWork = {
+                check(!root.exists() || root.deleteRecursively())
+                if (parent.list()?.isEmpty() == true) check(parent.delete())
+            },
         ) {}
 
         /** Checks that [newest] is the newest intact copy of the schedule and that it recovers every portable row. */
@@ -128,7 +134,7 @@ class ScheduledCopyInterruptionDeviceTest {
             val scan = fresh.discover(reference)
             val copies = scan.scheduled.values.single()
             assertEquals(if (newest == 1L) listOf(1L) else listOf(3L, 1L), copies.map { it.header.run?.number })
-            assertEquals(1, scan.problems.size)
+            assertEquals(mapOf(partialId.readText() to CopyProblem.Damaged), scan.problems)
             val expected = db.backupSnapshot(limits.snapshot)
             database(root.resolve("target-$newest.db")) { target ->
                 assertEquals(RecoveryResult.Applied, fresh.recover(target, copies.first(), "interruption"))
@@ -154,8 +160,8 @@ class ScheduledCopyInterruptionDeviceTest {
                 assertEquals(0L, status.lastSuccess)
                 assertEquals(first, full.discover(trial.reference).scheduled.values.single().single())
                 report("Simulated zero free bytes reported Full and kept run 1.")
-                trial.schedule(DAY, pauseWrites = true).onForeground(db)
-                error("The second copy finished before the app was stopped.")
+                val late = trial.schedule(DAY, pauseWrites = true).onForeground(db)
+                error("The app was not stopped during the write. The run returned $late.")
             }
         }
     }
