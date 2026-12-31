@@ -1304,10 +1304,11 @@ class ReaderSession internal constructor(
         // Kept outside the waiting, whose result cancellation would otherwise discard.
         var granted: ResourceBudget.Reservation? = null
         var unwanted = false
+        if (!fits()) return null
+        resources.tileBytes.tryReserve(total)?.let { return it }
+        // From here, a hidden band stored before is dropped next, and one decoded later is not kept.
         synchronized(lock) { visibleWaiting++ }
         try {
-            if (!fits()) return null
-            resources.tileBytes.tryReserve(total)?.let { return it }
             dropBandsOutsideView()
             resources.tileBytes.tryReserve(total)?.let { return it }
             coroutineScope {
