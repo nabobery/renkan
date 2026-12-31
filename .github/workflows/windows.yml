@@ -38,6 +38,7 @@ jobs:
         run: '"JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
 
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -77,8 +78,10 @@ jobs:
           retention-days: 7
 
       - name: Report failed tests and time
-        if: always()
-        run: python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES --started $env:JOB_STARTED shared/build/test-results/jvmTest
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          $started = if ($env:JOB_STARTED) { @('--started', $env:JOB_STARTED) } else { @() }
+          python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES @started shared/build/test-results/jvmTest
 
   desktop:
     name: Windows package and launch
@@ -99,6 +102,7 @@ jobs:
         run: '"JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
 
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -269,5 +273,7 @@ jobs:
           retention-days: 7
 
       - name: Report the time
-        if: always()
-        run: python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES --started $env:JOB_STARTED
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          $started = if ($env:JOB_STARTED) { @('--started', $env:JOB_STARTED) } else { @() }
+          python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES @started

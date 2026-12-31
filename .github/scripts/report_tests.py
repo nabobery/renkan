@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -23,6 +24,15 @@ from pathlib import Path
 # A Kotlin/Native frame names neither, so a failure on the simulator points at the test's file alone.
 JVM_FRAME = re.compile(r"at ([\w$.]+)\.[\w$<>-]+\(([\w$-]+\.kt):(\d+)\)")
 
+# The source sets whose tests each test task runs, most specific first. A file name that two source sets share
+# is looked up in this order, so a JVM failure points at the JVM file and not the iOS one.
+TASK_SOURCE_SETS = {
+    "jvmTest": ["jvmTest", "capacityTest", "jvmAndAndroidTest", "jvmAndIosTest", "commonTest"],
+    "testAndroidHostTest": ["androidHostTest", "jvmAndAndroidTest", "commonTest"],
+    "iosSimulatorArm64Test": ["iosSimulatorArm64Test", "iosTest", "jvmAndIosTest", "commonTest"],
+    "testDebugUnitTest": ["testDebug", "test"],
+}
+
 
 class Failure:
     def __init__(self, task: str, project: str, classname: str, name: str, message: str, location: str):
@@ -31,7 +41,7 @@ class Failure:
 
     def command(self) -> str:
         method = re.sub(r"\[[^\]]*\]$", "", self.name)
-        return f"./gradlew :{self.project}:{self.task} --tests '{self.classname}.{method}'"
+        return f"./gradlew :{self.project}:{self.task} --tests {shlex.quote(f'{self.classname}.{method}')}"
 
 
 def tracked_sources(root: Path) -> list[str]:
@@ -42,27 +52,57 @@ def tracked_sources(root: Path) -> list[str]:
     return output.splitlines()
 
 
-def locate(trace: str, classname: str, sources: list[str]) -> str:
+def ranked(paths: list[str], project: str, task: str) -> list[str]:
+    """[paths] with the project's files of the task's own source sets first, in the order the task names them."""
+    source_sets = TASK_SOURCE_SETS.get(task, [])
+
+    def rank(path: str) -> tuple[bool, int]:
+        parts = path.split("/")
+        source_set = parts[2] if len(parts) > 2 and parts[1] == "src" else ""
+        order = source_sets.index(source_set) if source_set in source_sets else len(source_sets)
+        return parts[0] != project, order
+
+    return sorted(paths, key=rank)
+
+
+def locate(trace: str, classname: str, sources: list[str], project: str, task: str) -> str:
     package = classname.rsplit(".", 1)[0].replace(".", "/")
     for frame in JVM_FRAME.finditer(trace):
         frame_class, file, line = frame.groups()
         if frame_class == classname or frame_class.startswith(classname + "$"):
-            matches = [path for path in sources if path.endswith(f"/{package}/{file}")]
+            matches = ranked([path for path in sources if path.endswith(f"/{package}/{file}")], project, task)
             return f"{matches[0] if matches else file}:{line}"
     simple = classname.rsplit(".", 1)[-1].split("$")[0]
-    matches = [path for path in sources if path.endswith(f"/{package}/{simple}.kt")]
+    matches = ranked([path for path in sources if path.endswith(f"/{package}/{simple}.kt")], project, task)
     return matches[0] if matches else classname
 
 
-def failures(folder: Path, sources: list[str], root: Path) -> list[Failure]:
+def code(text: str) -> str:
+    """[text] as one Markdown code span, so the summary shows it as written and reads none of it as Markdown or HTML."""
+    text = " ".join(text.split())
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    if text.startswith("`") or text.endswith("`"):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
+
+
+def failures(folder: Path, sources: list[str], root: Path) -> tuple[list[Failure], list[str]]:
+    """The failed tests in [folder], and a line for each results file in it that is not whole XML."""
     task = folder.name
     try:
         project = folder.resolve().relative_to(root.resolve()).parts[0]
     except ValueError:
         project = "shared"
     found = []
+    unreadable = []
     for file in sorted(folder.glob("*.xml")):
-        for case in ElementTree.parse(file).getroot().iter("testcase"):
+        try:
+            cases = ElementTree.parse(file).getroot().iter("testcase")
+        except ElementTree.ParseError as error:
+            # A test JVM that died while writing leaves a cut-off file; the other files still report.
+            unreadable.append(f"{file}: {error}")
+            continue
+        for case in cases:
             problem = case.find("failure")
             if problem is None:
                 problem = case.find("error")
@@ -73,21 +113,32 @@ def failures(folder: Path, sources: list[str], root: Path) -> list[Failure]:
             # Kotlin/Native puts the task's name in front of the class's.
             classname = case.get("classname", "").removeprefix(f"{task}.")
             name = case.get("name", "")
-            found.append(Failure(task, project, classname, name, message[:300], locate(trace, classname, sources)))
-    return found
+            location = locate(trace, classname, sources, project, task)
+            found.append(Failure(task, project, classname, name, message[:300], location))
+    return found, unreadable
 
 
 def report(folders: list[Path], budget: float, started: float | None, root: Path) -> str:
     sources = tracked_sources(root)
     lines = []
-    found = [failure for folder in folders if folder.is_dir() for failure in failures(folder, sources, root)]
+    found = []
+    unreadable = []
+    for folder in folders:
+        if folder.is_dir():
+            failed, cut_off = failures(folder, sources, root)
+            found += failed
+            unreadable += cut_off
     if found:
-        lines += [f"### {len(found)} failed tests", ""]
+        lines += [f"### {len(found)} failed test{'' if len(found) == 1 else 's'}", ""]
         for failure in found:
             lines += [
-                f"- `{failure.location}` {failure.classname}.{failure.name}: {failure.message}",
-                f"  `{failure.command()}`",
+                f"- {code(failure.location)} {code(f'{failure.classname}.{failure.name}')}: {code(failure.message)}",
+                f"  {code(failure.command())}",
             ]
+        lines.append("")
+    if unreadable:
+        lines += ["### Results that could not be read", ""]
+        lines += [f"- {code(line)}" for line in unreadable]
         lines.append("")
     if started is not None:
         minutes = (time.time() - started) / 60
