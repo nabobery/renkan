@@ -137,6 +137,8 @@ class LibraryShutdownTest {
 
     @Test
     fun anEditAcceptedWhileTheDatabaseOpensIsSavedAlongsideAnAdmittedAction() = library {
+        // Created before, so that closing once the open goes on waits for no new schema.
+        withLibrary(databasePath) {}
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val controller = open { path ->

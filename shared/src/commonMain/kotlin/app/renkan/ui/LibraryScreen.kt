@@ -340,7 +340,7 @@ fun LibraryScreen(
             SideEffect { dialog = null }
         } else {
             val actions = key(open) { dialogActions(library, listed.listingVersion) }
-            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, detail, onLinkToSource, sources) { next ->
+            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, detail, onLinkToSource, sources, onAdmitted = { dialog = it }) { next ->
                 if (open == LibraryDialog.Outside || actions.current()) dialog = next
             }
         }
@@ -1076,6 +1076,18 @@ internal class DialogActions(private val library: LocalLibrary, private val vers
         return !closed && snapshot.listingVersion == version && !snapshot.updatingPrivacy
     }
 
+    /**
+     * Goes on with [next] and confirms the change [impact] shows, both under the one check of [current], so a listing
+     * published meanwhile lets neither happen without the other. It goes on first, as the change can make the listing
+     * stale before it returns, and admits nothing more afterwards.
+     */
+    fun confirmCategoryChange(impact: CategoryImpact, delete: Boolean, next: () -> Unit) {
+        if (!current()) return
+        closed = true
+        next()
+        library.confirmCategoryChange(impact, delete)
+    }
+
     /** Adds a category, or renames the one [categoryId] names, when [current] admits it; says whether it did. */
     fun saveCategory(categoryId: CategoryId?, name: String): Boolean {
         if (!current()) return false
@@ -1129,6 +1141,7 @@ private fun LibraryDialogs(
     detail: LibraryEdition?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     standings: Map<SourceInstanceId, SourceStanding>,
+    onAdmitted: (LibraryDialog?) -> Unit,
     onDialog: (LibraryDialog?) -> Unit,
 ) {
     val idle = state.activity == null && state.writable
@@ -1137,9 +1150,12 @@ private fun LibraryDialogs(
         is LibraryDialog.EditionCategories -> {
             if (detail != null) EditionCategoriesDialog(detail, state.categories, library) { onDialog(null) }
         }
-        is LibraryDialog.ChangeCategory -> CategoryChangeDialog(dialog.categoryId, dialog.delete, library) {
-            onDialog(LibraryDialog.ManageCategories)
-        }
+        is LibraryDialog.ChangeCategory -> CategoryChangeDialog(
+            dialog.categoryId,
+            dialog.delete,
+            library,
+            confirmed = { onAdmitted(LibraryDialog.ManageCategories) },
+        ) { onDialog(LibraryDialog.ManageCategories) }
         LibraryDialog.Outside -> OutsideDialog(state, library, onLinkToSource, standings) { onDialog(null) }
         LibraryDialog.Removed -> RemovedDialog(state, enabled = idle, library) { onDialog(null) }
     }
