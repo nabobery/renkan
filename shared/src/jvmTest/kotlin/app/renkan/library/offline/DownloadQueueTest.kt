@@ -11,7 +11,7 @@ import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SiteOrigin
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.SourceFailure
@@ -321,7 +321,7 @@ class DownloadQueueTest {
     fun anOutcomeThatCannotBeStoredStopsTheQueueAndIsStoredBeforeAnythingElseStarts() = queueTest {
         val (one, two) = chapters(source())
         enqueue(one, two)
-        rawExecute(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        db.rawExecuteBetweenTransactions(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
         start()
 
         withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
@@ -330,7 +330,7 @@ class DownloadQueueTest {
         assertTrue(requested.none { it.first == "/b/2" }, "nothing else starts")
         assertNotNull(request(one))
 
-        rawExecute(path, "DROP TRIGGER refuse_finish")
+        db.rawExecuteBetweenTransactions(path, "DROP TRIGGER refuse_finish")
         queue.wake()
 
         untilDownloaded(two)
