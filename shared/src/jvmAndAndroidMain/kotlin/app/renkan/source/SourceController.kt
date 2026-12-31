@@ -479,6 +479,7 @@ class SourceController(
             if (mutableState.value.link == null) linkVisit = null
             if (title == null && browsing.titleOnly) {
                 forget()
+                forgetCovers()
                 mutableState.update { it.copy(browsing = null) }
                 return search.resume()
             }
@@ -1024,7 +1025,7 @@ class SourceController(
         }
     }
 
-    /** Ends what is asked for covers and keeps none of them. Called while holding [lock]. */
+    /** Ends what is asked for covers and keeps none of them, since the next visit may be another account's. Called while holding [lock]. */
     private fun forgetCovers() {
         covering.cancel()
         covering = SupervisorJob(work)

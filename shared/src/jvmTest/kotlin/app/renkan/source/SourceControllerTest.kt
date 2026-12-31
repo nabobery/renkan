@@ -737,6 +737,39 @@ class SourceControllerTest {
     }
 
     @Test
+    fun coverOfATitleFoundAfterAnotherKeyIsAskedForWithIt() = sourcesTest {
+        val source = setUp()
+        val asked = CopyOnWriteArrayList<String>()
+        server.cover = {
+            val key = runner.started.last().start.access.secret
+            asked += "$it $key"
+            if (key == "the-key") TestImages.png(30, 40) else TestImages.png(40, 30)
+        }
+        sources.browse(null)
+        sources.search("title")
+        val before = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        sources.openFound(before.source, before.entries.first())
+        browsing { it.opened?.loading == false }
+        val first = assertNotNull(sources.cover(source.id, "/cover"))
+        assertEquals(30 to 40, first.width to first.height)
+        // Back to what was found, then to the list of sources.
+        sources.open(null)
+        until { it.browsing == null }
+        sources.pauseSearch()
+
+        sources.changeKey(source.id, "another-key")
+        found { it.sources.isEmpty() && it.query.isEmpty() }
+        withTimeout(20_000) { while (secrets.key(source.id) != "another-key") kotlinx.coroutines.yield() }
+        sources.search("title")
+        val after = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        sources.openFound(after.source, after.entries.first())
+        browsing { it.opened?.loading == false }
+        val second = assertNotNull(sources.cover(source.id, "/cover"))
+        assertEquals(40 to 30, second.width to second.height)
+        assertEquals(listOf("/cover the-key", "/cover another-key"), asked)
+    }
+
+    @Test
     fun nothingAnEarlierKeyFoundIsAskedForOnceAnotherIsBeingKept() {
         // Held before the new key is stored, then stored or refused, and held once stored while the source still runs with the one before.
         for ((stored, fails) in listOf(false to false, false to true, true to false)) sourcesTest {
