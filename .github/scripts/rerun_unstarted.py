@@ -16,7 +16,8 @@ AGGREGATE = "Required checks"
 
 
 def never_started(job: dict) -> bool:
-    return job.get("conclusion") == "cancelled" and not job.get("steps") and job.get("runner_id") == 0
+    steps = job.get("steps")
+    return job.get("conclusion") == "cancelled" and isinstance(steps, list) and not steps and job.get("runner_id") == 0
 
 
 def unsuccessful(job: dict) -> bool:

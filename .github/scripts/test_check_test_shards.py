@@ -134,6 +134,12 @@ class CheckTestShardsTest(unittest.TestCase):
         self.assertIn("::error::", output)
         self.assertIn("jvm-test-results-linux holds no JUnit XML files", output)
 
+    def test_a_test_case_without_a_classname_fails(self):
+        (self.inventory / "TEST-app.D.xml").write_text('<testsuite name="D"><testcase name="five"/></testsuite>')
+        status, output = self.check()
+        self.assertEqual(1, status)
+        self.assertIn("without a classname or a name", output)
+
     def test_a_test_name_with_a_dot_keeps_its_class(self):
         cases = '<testcase name="case[1.5]" classname="app.D"/>'
         (self.inventory / "TEST-app.D.xml").write_text(f'<testsuite name="D">{cases}</testsuite>')
