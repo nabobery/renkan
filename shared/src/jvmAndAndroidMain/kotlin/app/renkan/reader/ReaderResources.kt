@@ -74,7 +74,22 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     /** Counts changes to the bands any session's view needs, which a visible band waiting for room watches. */
     private val viewChanges = MutableStateFlow(0L)
 
+    /**
+     * Runs first in [holdsBands], with the lock of the session it is given held, before that session
+     * counts as holding bands. Does nothing unless a test sets it.
+     */
+    @Volatile
+    internal var beforeHolding: (ReaderSession) -> Unit = {}
+
+    /**
+     * Runs after each pass of [makeRoomForVisible] over the sessions holding bands. Does nothing
+     * unless a test sets it.
+     */
+    @Volatile
+    internal var swept: () -> Unit = {}
+
     internal fun holdsBands(session: ReaderSession) {
+        beforeHolding(session)
         holding += session
     }
 
@@ -94,6 +109,7 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     internal suspend fun makeRoomForVisible(waiting: ReaderSession) {
         viewChanges.collect {
             for (session in holding) if (session !== waiting) session.dropBandsOutsideView()
+            swept()
         }
     }
 
