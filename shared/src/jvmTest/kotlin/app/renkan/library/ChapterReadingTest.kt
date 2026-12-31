@@ -69,6 +69,8 @@ import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.SourceProfileId
 import app.renkan.library.storage.long
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
+import app.renkan.testing.Gate
 import app.renkan.library.storage.rows
 import app.renkan.library.storage.withRawConnection
 import app.renkan.reader.ChapterReader
@@ -122,6 +124,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 
 /** Chapters open from the library at their saved place, and settled places are saved alongside other library work. */
 class ChapterReadingTest {
@@ -186,18 +189,21 @@ class ChapterReadingTest {
     private class HoldingChannel(private val file: SeekableByteChannel) : SeekableByteChannel by file {
         @Volatile var holding = false
         val held = CompletableDeferred<Unit>()
-        private val closed = CountDownLatch(1)
+        private val closed = Gate("closing the held file")
 
         override fun read(dst: ByteBuffer): Int {
             if (!holding) return file.read(dst)
             held.complete(Unit)
-            closed.await(30, TimeUnit.SECONDS)
+            closed.pass(30.seconds)
             throw ClosedChannelException()
         }
 
         override fun close() {
-            closed.countDown()
-            file.close()
+            try {
+                closed.open()
+            } finally {
+                file.close()
+            }
         }
     }
 
@@ -234,8 +240,8 @@ class ChapterReadingTest {
             val answering = scope.launch {
                 library.state.mapNotNull { it.question }.distinctUntilChanged { a, b -> a === b }.collect { it.answer(true) }
             }
+            // The rescan shows its activity before it returns, so the library is idle again only once it ended.
             library.rescan()
-            delay(50)
             return idle().also { answering.cancel() }
         }
 
@@ -406,13 +412,13 @@ class ChapterReadingTest {
         reader.scrollBy(900f)
         reader.settle()
         val noticed = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
+        val release = Gate("the thread that took the chapter away")
         // Sees the chapter go away on the thread that takes it away, and holds that thread there.
         val watching = scope.launch(Dispatchers.Unconfined) {
             library.reader.collect { shown ->
                 if (shown == null) {
                     noticed.complete(Unit)
-                    release.await(30, TimeUnit.SECONDS)
+                    release.pass(30.seconds)
                 }
             }
         }
@@ -426,10 +432,11 @@ class ChapterReadingTest {
             assertEquals(0, resources.inputBytes.inUse)
             assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
         } finally {
-            release.countDown()
+            release.release()
             withTimeout(10_000) { back.join() }
             watching.cancel()
         }
+        release.open()
         assertNull(library.reader.value)
     }
 
@@ -834,11 +841,11 @@ class ChapterReadingTest {
         val reader = open()
         reader.drawn()
 
-        rawExecute(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
+        library.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
         try {
             rescanAccepting()
         } finally {
-            rawExecute(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
+            library.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
         }
         val unchecked = reader.view.value as ReaderView.Showing
         reader.scrollBy(900f)
@@ -1265,12 +1272,12 @@ class ChapterReadingTest {
         val (one, two) = addSeries("1.cbz", "2.cbz").chapters
         val handle = assertNotNull(library.openReader(one.id))
         val first = handle.show()
-        rawExecute(databasePath, "CREATE TRIGGER refuse_history BEFORE INSERT ON reading_history BEGIN SELECT RAISE(ABORT, 'full'); END")
+        library.rawExecuteBetweenTransactions(databasePath, "CREATE TRIGGER refuse_history BEFORE INSERT ON reading_history BEGIN SELECT RAISE(ABORT, 'full'); END")
         try {
             first.moveAndSettle()
             first.view.first { it is ReaderView.Showing && it.notice == "Your place couldn't be saved." }
         } finally {
-            rawExecute(databasePath, "DROP TRIGGER refuse_history")
+            library.rawExecuteBetweenTransactions(databasePath, "DROP TRIGGER refuse_history")
         }
         first.scrollBy(300f)
         val held = CompletableDeferred<Unit>()
@@ -1345,11 +1352,11 @@ class ChapterReadingTest {
         val first = assertNotNull(library.openReader(one.id)).show()
         val second = assertNotNull(library.openReader(two.id)).show()
         val third = assertNotNull(library.openReader(three.id)).show()
-        rawExecute(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
+        library.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
         try {
             assertNull(library.showStored(null))
         } finally {
-            rawExecute(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
+            library.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
         }
         library.showStored(null)
         library.markUnread(one)
