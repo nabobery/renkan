@@ -300,7 +300,6 @@ class ReaderSessionTest {
 
     private fun VisiblePage.covers(viewHeight: Float): Boolean = coversRows(maxOf(0f, -top), minOf(height, viewHeight - top))
 
-    /** Whether bands cover the whole page, including rows outside the view, which a page decodes ahead. */
     private fun VisiblePage.coversAllRows(): Boolean = coversRows(0f, height)
 
     private fun VisiblePage.coversRows(from: Float, to: Float): Boolean {
@@ -770,9 +769,11 @@ class ReaderSessionTest {
             first.scrollBy(10f)
             readSecondPage.complete(Unit)
             first.rendered(600)
-            // The second page shows its first rows, and its bands below them are decoded ahead of the view.
-            first.showing { shown -> shown.pages.single { it.number == 2 }.coversAllRows() }
-            val filled = withTimeoutOrNull(5_000) { while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5) }
+            val filled = withTimeoutOrNull(5_000) {
+                // The second page shows its first rows, and its bands below them are decoded ahead of the view.
+                first.view.first { it is ReaderView.Showing && it.pages.single { page -> page.number == 2 }.coversAllRows() }
+                while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5)
+            }
             assertNotNull(filled, "Only ${resources.tileBytes.inUse} bytes were decoded, ${resources.tileBytes.peak} at most.")
 
             second.setViewport(400, 600)
