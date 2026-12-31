@@ -38,8 +38,6 @@ shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	a
 shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	dispatcher.restoring = sources.privateField("opening") as Job
 shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	synchronized(checkNotNull(sources.privateField("lock"))) {
 shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val covering = sources.privateField("covering")
-shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val job = synchronized(checkNotNull(sources.privateField("lock"))) { sources.privateField("opening") as Job }
-shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val job = synchronized(checkNotNull(sources.privateField("lock"))) { sources.privateField("opening") as Job }
 shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val lock = checkNotNull(sources.privateField("lock"))
 shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val publishing = sources.privateField("publishing") as Mutex
 shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val work = sources.privateField("work") as Job

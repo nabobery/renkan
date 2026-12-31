@@ -96,8 +96,15 @@ class SourceController(
     private var opening: Job? = null
     private var opened: TitleListing? = null
 
-    /** The work of the latest opening of a title or action on it, which a later one replaces without waiting for it. */
-    internal val currentOpening: Job? get() = synchronized(lock) { opening }
+    /**
+     * Waits for the end of the latest opening of a title or action on it, which a later one replaces without waiting
+     * for it. Waiting cannot cancel the work.
+     */
+    internal val currentOpeningEnd: (suspend () -> Unit)?
+        get() {
+            val job = synchronized(lock) { opening } ?: return null
+            return suspend { job.join() }
+        }
     private var failedBackupCheck: TitleListing? = null
 
     private sealed interface TitleAction {
