@@ -16,3 +16,6 @@ xcuserdata/
 /docs/plans/
 /docs/reviews/
 /docs/spikes/
+
+# Python bytecode
+__pycache__/

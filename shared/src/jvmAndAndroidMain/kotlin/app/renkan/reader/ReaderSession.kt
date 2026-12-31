@@ -665,6 +665,12 @@ class ReaderSession internal constructor(
     /** Whether the latest settled place failed to save and waits to be sent again. */
     internal val placeNotSaved: Boolean get() = synchronized(lock) { failedSave != null }
 
+    /** Whether a look-up took the pages off the view to replace them and has not yet put the new ones in their place. */
+    internal val replacingPagesOnShow: Boolean get() = synchronized(lock) { replacingPages }
+
+    /** Whether closing stopped taking places to save, so only those already sent remain. */
+    internal val stoppedTakingSaves: Boolean get() = saves.isClosedForSend
+
     /** The chapter and the revision of it on show, once it is open. */
     internal val shownRevision: Pair<ChapterId, ManifestRevisionId>?
         get() = synchronized(lock) { chapter?.let { it.chapterId to it.revision.id } }

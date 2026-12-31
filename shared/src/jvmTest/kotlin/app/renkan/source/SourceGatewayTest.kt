@@ -36,6 +36,7 @@ import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -645,6 +646,82 @@ class SourceGatewayTest {
         server.pages = listed
         assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 2) }
         assertContentEquals(images[2], gateway.open(chapter).bytes(chapter, 2))
+    }
+
+    @Test
+    fun readHeldUpBeforeItsImageSendsNothingTheKeyBeforeListedUnderTheNewKey() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val pages = gateway.open(chapter)
+        val before = revision(chapter)!!.pages.map { it.id }
+        val asked = CopyOnWriteArrayList<Pair<String, String>>()
+        server.image = { page -> asked += page.url to runner.started.last().start.access.secret; images[page.index] }
+        val heldUp = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        // The read has its listing and waits for the library before it gets the source.
+        turning = { if (heldUp.complete(Unit)) go.await() }
+        val reading = scopeAsync { runCatching { pages.bytes(chapter, 0) } }
+        withTimeout(10_000) { heldUp.await() }
+        withTimeout(10_000) { gateway.changeSecret(source, "another") }
+        go.complete(Unit)
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { reading.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+        assertEquals(emptyList(), asked)
+        // The next read lists the pages again as the new account and reads on.
+        assertContentEquals(images[0], pages.bytes(chapter, 0))
+        assertEquals(listOf("https://library.example/p0?token=4" to "another"), asked)
+        assertEquals(before, revision(chapter)!!.pages.map { it.id })
+    }
+
+    @Test
+    fun readWaitingForAnotherSourceToEndSendsNothingTheKeyBeforeListedUnderTheNewKey() = gatewayTest {
+        val (source, other) = listOf(source(0), source(1))
+        val chapter = opened(source)
+        val pages = gateway.open(chapter)
+        gateway.titles(other, SourceQuery.Popular, 1)
+        val asked = CopyOnWriteArrayList<Pair<String, String>>()
+        server.image = { page -> asked += page.url to runner.started.last().start.access.secret; images[page.index] }
+        val ending = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        server.ending = {
+            ending.complete(Unit)
+            ended.await()
+        }
+        // The read has its listing and its permission, and waits for the other source to end before its own starts.
+        val reading = scopeAsync { runCatching { pages.bytes(chapter, 0) } }
+        withTimeout(10_000) { ending.await() }
+        withTimeout(10_000) { gateway.changeSecret(source, "another") }
+        ended.complete(Unit)
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { reading.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+        assertEquals(emptyList(), asked)
+        assertContentEquals(images[0], pages.bytes(chapter, 0))
+        assertEquals(listOf("https://library.example/p0?token=4" to "another"), asked)
+    }
+
+    @Test
+    fun listingHeldUpBeforeItReachesTheSourceAsksNothingUnderTheNewKey() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        gateway.open(chapter).close()
+        // Its pages are known, so this opening lists them only once a page is read.
+        val pages = gateway.open(chapter)
+        val asked = CopyOnWriteArrayList<String>()
+        val listed = server.pages
+        server.pages = { asked += "pages ${runner.started.last().start.access.secret}"; listed(it) }
+        server.image = { page -> asked += "${page.url} ${runner.started.last().start.access.secret}"; images[page.index] }
+        val heldUp = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        turning = { if (heldUp.complete(Unit)) go.await() }
+        val reading = scopeAsync { runCatching { pages.bytes(chapter, 0) } }
+        withTimeout(10_000) { heldUp.await() }
+        withTimeout(10_000) { gateway.changeSecret(source, "another") }
+        go.complete(Unit)
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { reading.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+        assertEquals(emptyList(), asked)
+        assertContentEquals(images[0], pages.bytes(chapter, 0))
+        assertEquals(listOf("pages another", "https://library.example/p0?token=4 another"), asked)
     }
 
     @Test

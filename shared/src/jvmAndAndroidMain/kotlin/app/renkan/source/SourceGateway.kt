@@ -755,7 +755,14 @@ class SourceGateway(
         /** The same opening under the same permission, with nothing listed yet. */
         fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, pin, chapter, priority, requires, listed = null, permission)
 
-        private suspend fun admit() = requireChapter(chapterId, requires)
+        /**
+         * Runs once the source is held, before it is asked. An unpinned opening asks nothing once the source got another
+         * account, which may already run: what it listed was found as the one before, and the next read lists again.
+         */
+        private suspend fun admit() {
+            requireChapter(chapterId, requires)
+            if (pin == null) accounts.withLock { requireAccount(source, account) }
+        }
 
         override suspend fun open(page: PageReference): RemotePageImage {
             if (pin != null) requirePinnedAccount(source, pin) else accounts.withLock { requireAccount(source, account) }
