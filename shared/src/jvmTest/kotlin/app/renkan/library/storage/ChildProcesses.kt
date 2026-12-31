@@ -28,10 +28,21 @@ fun killChildWhenReady(mainClass: Class<*>, scenario: String, path: String, vara
         .start()
     try {
         val output = process.inputStream.bufferedReader()
+        // Null when the output ends first. A child that is exiting can still look alive then.
         val lines = CompletableFuture.supplyAsync {
-            generateSequence(output::readLine).takeWhile { it != READY_TO_BE_KILLED }.toList()
+            val before = mutableListOf<String>()
+            var line = output.readLine()
+            while (line != null && line != READY_TO_BE_KILLED) {
+                before += line
+                line = output.readLine()
+            }
+            before.takeIf { line != null }
         }.get(2, MINUTES)
-        check(process.isAlive) { "The child exited before it was ready. ${errors.readText()}" }
+        checkNotNull(lines) {
+            process.waitFor(2, MINUTES)
+            "The child exited before it was ready. ${errors.readText()}"
+        }
+        check(process.isAlive) { "The child exited before it was killed. ${errors.readText()}" }
 
         process.destroyForcibly()
 
