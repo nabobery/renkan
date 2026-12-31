@@ -30,8 +30,25 @@ fun killChildWhenReady(mainClass: Class<*>, scenario: String, path: String, vara
     }
 }
 
+/**
+ * Runs [mainClass] as [killChildWhenReady] does, but once it is ready ends its standard input instead of killing it.
+ * Killing a child ends its input too, and the end can reach the child before the kill does. Returns its exit code.
+ */
+fun endInputWhenReady(mainClass: Class<*>, scenario: String, path: String): Int {
+    val child = startChild(mainClass, Path(path).parent, "child-$scenario", listOf(scenario, path), emptyArray())
+    return child.process.endingAfter {
+        child.awaitReady()
+        child.process.outputStream.close()
+        check(child.process.waitFor(2, MINUTES)) { "The child kept running after its input ended. ${child.errors.readText()}" }
+        child.process.exitValue()
+    }
+}
+
 /** How long [killChildWhenReady] waits for the child to say it is ready. */
 private const val READY_WITHIN_MINUTES = 2L
+
+/** What a child exits with when its standard input ends while it waits in [awaitKill]. */
+const val INPUT_ENDED = 3
 
 private class Child(val process: Process, val errors: File) {
     private val readyBy = System.nanoTime() + MINUTES.toNanos(READY_WITHIN_MINUTES)
@@ -97,10 +114,15 @@ private inline fun <T> Process.endingAfter(block: () -> T): T {
     }
 }
 
-/** Waits until the test kills this process. */
+/**
+ * Waits until the test kills this process. Killing it also ends its standard input, and the end can arrive first.
+ * The process then halts with [INPUT_ENDED] at once, leaving its files as a kill would, instead of unwinding.
+ */
 fun awaitKill(): Nothing {
     System.`in`.read()
-    error("Standard input closed before the test killed this process.")
+    System.err.println("Standard input ended before the test killed this process.")
+    Runtime.getRuntime().halt(INPUT_ENDED)
+    error("Halting returned.")
 }
 
 /** Quotes one argument for a Java argument file, where a backslash escapes the next character. */
