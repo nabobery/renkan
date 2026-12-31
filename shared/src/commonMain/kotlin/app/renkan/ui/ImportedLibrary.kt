@@ -316,8 +316,9 @@ internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: Loca
         },
         confirmButton = {
             if (current != null && (delete || current.category.hidden)) TextButton(modifier = LibraryActionSize, onClick = {
-                library.confirmCategoryChange(current, delete)
+                // Going back is refused once the listing this dialog saw is stale, which the change can make it before the click ends.
                 done()
+                library.confirmCategoryChange(current, delete)
             }) { Text(action) }
         },
         dismissButton = { TextButton(modifier = LibraryActionSize, onClick = done) { Text("Cancel") } },
