@@ -2,13 +2,13 @@
 
 ## Status
 
-Proposed. The decision is pending review. Until it is accepted and the conditions below are met, [ADR 0041](./0041-mac-host-boundary.md) stands, and macOS stays local-files-only.
+Proposed. Renkan builds toward this design. [ADR 0041](./0041-mac-host-boundary.md) stands. macOS sources stay off until all three stages below pass on the downloaded release build.
 
 ## Context
 
-ADR 0041 rejected a nested App Sandbox XPC worker. A fresh worker read an earlier worker's named pasteboard. The worker could fork, and a child outlived it. Nothing outside the worker could account for every descendant. ADR 0041 named a Linux guest under Virtualization.framework as one direction to measure. A custom Seatbelt profile, another direction ADR 0041 listed, is not pursued.
+ADR 0041 rejected a nested App Sandbox XPC worker. A fresh worker read an earlier worker's named pasteboard. The worker could fork, and a child outlived it. Nothing outside the worker could account for every descendant. ADR 0041 named a Linux guest under Virtualization.framework as one direction to measure.
 
-The [Linux guest prototype](../../macHost/vm/README.md) ran trusted synthetic code only, on macOS 26.5.2 on Apple silicon. Its results:
+The [Linux guest prototype](../../macHost/vm/README.md) ran trusted synthetic code only, on macOS 26.5.2 on Apple silicon.
 
 - One ad-hoc-signed owner with hardened runtime and only `com.apple.security.virtualization` booted one VM per source run. The VM had a read-only squashfs root, a fresh scratch disk and one vsock device, and no network, shared folder, console, clipboard, entropy or other device. The owner relayed ADR 0043's frames between its standard streams and the guest's single vsock stream, and a JVM in the guest answered the open.
 - An outside observer tracked owner and attributed VZ service exits separately during blocked calls. It tested cancellation, parent and owner SIGKILL, the parent-exit watcher with the input pipe held open, and SIGTERM. The detached guest process was in its own session before each trigger. In two of five owner SIGKILL trials the VM remained observable after the owner disappeared. Confirmation lagged by up to 2.24 ms. Both exits were confirmed within 3.66 ms in all 17 trials.
@@ -19,30 +19,83 @@ The [Linux guest prototype](../../macHost/vm/README.md) ran trusted synthetic co
 
 The prototype also found that Compose's `packageDmg` cannot ship the owner as it stands. Compose drops the executable bit from app resources. When the bit is restored, jpackage re-signs the owner without its entitlement or hardened runtime. The packaged app also lost hardened runtime and JVM entitlements. The prototype moves the owner to `Contents/Helpers/`, signs it there, then signs the app with hardened runtime and Compose’s JVM entitlements before rebuilding the image.
 
-## Decision (proposed)
+## Decision
 
-On Apple silicon, run each source's extension code in its own Linux guest, never on the host.
+### Scope
 
-- **The owner.** A small native binary signed ad hoc with hardened runtime and only `com.apple.security.virtualization` owns one VM and accepts one vsock connection. Its standard streams carry the frames. A host-side `HelperProcess` adapter owns the termination contract for both the owner and the VM.
-- **The guest.** Each run gets a reproducibly built, read-only root and a fresh scratch disk. The owner creates the disk exclusively and unlinks it on normal exit. The parent removes the per-run directory. At startup the supervisor sweeps abandoned scratch, including files left after owner SIGKILL. The guest gets no network, shared folder, console, clipboard, entropy, balloon, graphics, input, audio or USB device. Its kernel has no modules, initramfs, IP or Unix socket support.
-- **The build.** NAT is accepted only in the trusted build guest for Alpine’s signed toolchain packages through `apk`. Check cached package SHA-256s and installed versions against `buildenv.lock`. Keep the build guest and all toolchain APKs outside releases.
-- **The boundary.** Credentials, file grants, library paths and network access stay in Renkan, as [ADR 0012](./0012-source-calls-through-a-request-broker.md) requires. The only channel is the vsock stream carrying ADR 0043's frames.
-- **Releases.** Each release publishes the kernel source, configuration, build recipe and the other components' sources, following the prototype's source-publication plan. CI rebuilds the guest twice and fails unless the hashes match.
-- **Intel Macs** stay local-files-only.
+Run extension code only in a Linux guest on Apple silicon, never on the host. Ship the guest only in the arm64 DMG. Require both the app binary and the host to be arm64. Keep a list in code of macOS versions that passed the checks below. Leave sources off on every other version.
 
-## Conditions before acceptance
+The x86_64 DMG ships no guest. Intel Macs stay local-files-only permanently. [Virtualization.framework supports x86_64 Linux on Intel Macs](https://developer.apple.com/documentation/Virtualization/running-linux-in-a-virtual-machine). The prototype did not measure Intel. Maintaining an x86_64 kernel would cost too much for a platform whose [last macOS release was Tahoe](https://developer.apple.com/videos/play/wwdc2026/102/?id=402).
 
-- Demonstrate reliable host-side attribution of the VZ service to this owner. After `killTree()` or a graceful stop, `HelperProcess.awaitExit` may report success only after the OS confirms that both the owner and the whole attributed VM have exited. Owner exit and stream EOF alone are insufficient. If attribution or exit cannot be confirmed within [ADR 0043](./0043-desktop-helper-process-and-protocol.md)’s deadline, return false. `HelperSupervisor` records the unconfirmed helper and refuses to restart. The prototype’s private Darwin APIs still need a production decision.
-- Check a clean install with Open Anyway on a second account or a macOS VM, including running the nested owner after the app is approved.
-- Sign the nested owner and app after jpackage in the release pipeline. Check the owner’s executable bit, both hardened runtime flags and the exact virtualization and JVM entitlements on the distributed image.
-- Run the real extension runtime in the guest: the modules it needs beyond `java.base`, how a version's code reaches the guest, fetches through `SourceBroker` over the vsock, and memory and start-up time with real extensions.
-- Verify startup recovery after parent and owner death.
-- Repeat ADR 0041’s checks on the intended distribution build and signing identity. Obtain affirmative evidence for system DNS outside the broker, picker grants and Apple Events to a reachable target. A host control and bounded guest scan leave the Apple Events requirement open.
-- Agree on how kernel and JRE security updates reach releases.
+### Lifetime
+
+[ADR 0043](./0043-desktop-helper-process-and-protocol.md) allows one helper at a time. Run one guest at a time. Start a fresh guest for each source run. Destroy it when the run ends or its authority changes. Never reuse it across sources, accounts or versions. Calls to the same running source may overlap under [ADR 0012](./0012-source-calls-through-a-request-broker.md).
+
+### Host and guest
+
+- A small native owner signed ad hoc with hardened runtime and only `com.apple.security.virtualization` boots one VM. It accepts one vsock connection and refuses all later ones. It relays ADR 0043's frames between that stream and its standard streams. A host-side `HelperProcess` adapter accounts for both the owner and the VM.
+- Each run gets a reproducibly built, read-only root and a fresh scratch disk. The owner creates the disk exclusively and unlinks it on normal exit. The parent removes the per-run directory. At startup the supervisor sweeps abandoned scratch, including files left after owner SIGKILL.
+- The guest gets no network, shared folder, console, clipboard, entropy, balloon, graphics, input, audio or USB device. Its kernel has no modules, initramfs, IP or Unix socket support. Credentials, file grants, library paths and network access stay in Renkan. The vsock stream is the only live channel to the host.
+- Allow NAT only in the trusted build guest to obtain Alpine's signed toolchain packages through `apk`. Check cached package SHA-256s and installed versions against `buildenv.lock`. Keep the build guest and all toolchain APKs outside releases.
+
+## Conditions
+
+### Before acceptance
+
+Use trusted fixtures only. Run the checks on the distribution build with the signing identity people receive.
+
+- Accept ADR 0043.
+- Attribute the Virtualization.framework (VZ) service to its owner in production. Refuse to run code if ownership is ambiguous. Use public APIs or record the use of private APIs in an accepted decision. On each macOS version, test the APIs at startup. Disable sources if an API is missing or behaves differently.
+- After a graceful stop or `killTree()`, `HelperProcess.awaitExit` may return true only when the OS confirms the exits of the owner and the whole attributed VM independently. Neither owner exit nor stream EOF confirms that the VZ service exited. Return false if attribution or exit remains unconfirmed at ADR 0043's deadline. The supervisor then refuses further starts.
+- Decide how to launch the owner and record which process macOS treats as responsible for the VZ service. Measure which of Renkan's TCC grants the service holds, including access to a picked folder or a removable volume. The [prototype launcher](../../macHost/vm/README.md#design) uses a private API and is absent from the DMG.
+- Verify startup recovery after parent or owner death. [`HelperSupervisor`](../../shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt) remembers an unconfirmed exit only in memory. Before starting another source, account for any VM left by an earlier app run and confirm its exit. Check that abandoned scratch is gone.
+- Test malformed and oversized frames, a second vsock connection, a fork bomb, CPU spin on every vCPU, memory exhaustion, full scratch and stalled owner reads. End every run within ADR 0043's limits. Allow 2 seconds for a graceful exit and 5 seconds to confirm a forced exit.
+- Sign the nested owner and the app after jpackage in the release pipeline. Check the owner's executable bit, both hardened runtime flags and the exact virtualization and JVM entitlements on the distributed image.
+- Check a [clean install](../../macHost/vm/README.md#clean-install-not-run) with Open Anyway on a second account or a macOS VM. After approval, verify that the installed app can start its nested owner and the guest answers.
+- Repeat ADR 0041's state and descendant checks. Show that the next source cannot recover state, including through host services. Have an outside observer confirm that the whole VM stops after cancellation or parent death, including during a blocked call.
+- Show that the guest has no usable host bridge to system DNS outside the broker, files covered by picker grants or an Apple Event target. Document the configured and observed devices. For each check, show that a host control can reach the target, attempt access through the interfaces the guest has and independently observe the refusal. The prototype's bounded port scan leaves these checks open.
+
+### Before any third-party extension runs
+
+After acceptance, a controlled compatibility trial needs the project owner's explicit approval. Public execution stays off.
+
+- Deliver [verified code](./0039-signed-desktop-extension-packages.md) only in frames or on a read-only block device the parent builds for that run from a file whose hash it checked. Never use virtio-fs or a shared folder.
+- Have `HelperSupervisor` start the guest through the production `HelperProcess` adapter. Verify with trusted fixtures that fetches cross vsock and go through `SourceBroker`.
+- Record each trial before any code from that version runs. Keep the active version until the trial succeeds, as in [ADR 0009](./0009-android-extensions-in-isolated-processes.md).
+
+### Before public enablement
+
+- Run the real extension runtime with representative desktop extensions. Identify the JRE modules needed beyond `java.base`. ADR 0039 records that the Keiyoushi Runtime has no desktop JAR yet.
+- Measure cold start and host memory use with real code. Set and test the guest RAM limit. Check concurrent page requests, cancellation and offline reading.
+- Upgrade the ad-hoc-signed app and show that it can still read existing source secrets. [ADR 0042](./0042-desktop-source-secrets.md#ad-hoc-signing) explains why a changed code hash matters to the login keychain.
+- Write down how security updates for the kernel, JRE, busybox and musl reach releases. Strip probe-only utilities from the production guest. Archive the Alpine toolchain cache separately. As [gate 7](../../macHost/vm/README.md#gate-results) records, the lock alone cannot recover packages Alpine removes.
+- Attach a matching source archive to every release that ships the guest. Include the kernel source, configuration, build recipe and other components' sources under the [source publication plan](../../macHost/vm/README.md#source-publication-plan-for-releases). Have CI rebuild the kernel and root image twice and fail if either pair of hashes differs from what ships.
+- Run every gate on the downloaded DMG built by CI. Record the architecture and macOS version with each result. Enable only versions that pass.
+
+## Alternatives
+
+- The fallback under ADR 0041 is to read local files only.
+- A VM shared across sources can carry state between them. Meeting ADR 0041 requires restarting it with fresh state at every change, which gives one VM per run.
+- Reject Seatbelt. A profile leaves extension code on the host kernel and in the app's process tree. It gives no independent proof that all descendants have exited or that host services carry no state between runs. ADR 0041 records that the interface is deprecated and undocumented. No Seatbelt profile was measured.
+- Requiring WebAssembly sources would drop compatibility with the JVM extensions in ADR 0039.
+- Connecting to a server the person already runs, such as a Suwayomi-style server, is a separate source feature. It cannot confine code running locally. ADR 0041 already rules out a helper on another machine.
+
+## What would reverse this
+
+Revert to ADR 0041 if any of the following happens.
+
+- Attribution or exit confirmation cannot stay reliable across macOS updates.
+- A VM outlives its owner and its exit remains unconfirmed past ADR 0043's deadline.
+- A clean install requires disabling Gatekeeper, removing quarantine by hand, installing privileged components or approving the app or owner repeatedly.
+- The guest reaches any host endpoint beyond the owner's listener, or a macOS update adds devices by default.
+- The VZ service holds Renkan's TCC grants and no public API can prevent it.
+- Renkan cannot keep the guest reproducible and patched.
+- Real extensions need host networking, shared folders or credentials in the guest.
 
 ## Consequences
 
-- The measurements cover trusted synthetic code on one Apple silicon Mac. They leave the distribution build, clean install, system DNS, picker grants, affirmative Apple Events result, real extensions, `SourceBroker` over vsock and memory with real code open. Intel is unmeasured and remains out of scope. ADR 0041 still applies.
-- Each concurrent source run adds a VM and its memory cost. The synthetic startup measurements do not predict production latency.
-- Renkan ships and maintains a Linux kernel, busybox, musl and a second JRE, and takes on source publication and notice obligations.
-- The prototype's limits carry over until they are measured: one Mac, one macOS version, synthetic code, and warm file caches. A macOS update could change how VZ ends a VM or which devices a guest sees. Each check needs rerunning on the build people download.
+Each run starts with a fresh boot. The prototype measured trusted synthetic code on one Mac, on one macOS version, with warm file caches. It leaves the distribution build, clean install, system DNS, picker grants, Apple Events and `SourceBroker` over vsock unverified.
+
+Start-up time and memory use with real extensions remain unmeasured. If they exceed the budgets, revise the budgets. Never share a VM to meet them.
+
+Renkan takes on a Linux kernel, busybox, musl and a second JRE, along with their maintenance, source publication and notice obligations.
