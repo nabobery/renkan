@@ -497,15 +497,21 @@ class ReaderSessionTest {
         val resources = resources()
         val imaging = FakeImaging(gate)
         val session = session(pages, imaging = imaging, resources = resources)
-        session.setViewport(400, 600)
-        withTimeout(10_000) { imaging.decoding.await() }
+        try {
+            session.setViewport(400, 600)
+            withTimeout(10_000) { imaging.decoding.await() }
 
-        // Closing marks the session closed before it first waits, which is for the decode.
-        val closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
-        delay(100)
-        assertTrue(closing.isActive, "Closing finished while a decode was running.")
+            // Closing marks the session closed before it first waits, which is for the decode.
+            val closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
+            delay(100)
+            assertTrue(closing.isActive, "Closing finished while a decode was running.")
+            gate.open()
+            withTimeout(10_000) { closing.join() }
+        } finally {
+            gate.release()
+            session.close()
+        }
         gate.open()
-        withTimeout(10_000) { closing.join() }
 
         assertEquals(0, resources.tileBytes.inUse)
         assertEquals(0, resources.decoders.inUse)
@@ -579,14 +585,19 @@ class ReaderSessionTest {
         val gate = Gate("gate")
         val imaging = FakeImaging(gate)
         val session = session(listOf(page(0, 800, 1200)), imaging = imaging)
-        session.setViewport(400, 600)
-        withTimeout(10_000) { imaging.decoding.await() }
+        try {
+            session.setViewport(400, 600)
+            withTimeout(10_000) { imaging.decoding.await() }
 
-        session.setViewport(390, 600)
+            session.setViewport(390, 600)
+            gate.open()
+
+            session.rendered(600)
+        } finally {
+            gate.release()
+            session.close()
+        }
         gate.open()
-
-        session.rendered(600)
-        session.close()
         assertTrue(imaging.decodes.all { it.sample == 2 })
     }
 
@@ -610,21 +621,30 @@ class ReaderSessionTest {
         val resources = resources(decoders = 1)
         val imaging = FakeImaging(gate)
         val closing = session(pages, imaging = imaging, resources = resources)
-        closing.setViewport(400, 600)
-        withTimeout(10_000) { imaging.decoding.await() }
+        var next: ReaderSession? = null
+        val openedWhileClosing: Int
+        val decodedWhileClosing: Int
+        try {
+            closing.setViewport(400, 600)
+            withTimeout(10_000) { imaging.decoding.await() }
 
-        // Closing marks the session closed before it first waits, which is for the decode.
-        val closed = scope.launch(start = CoroutineStart.UNDISPATCHED) { closing.close() }
-        val next = session(pages, imaging = imaging, resources = resources)
-        next.setViewport(400, 600)
-        next.showing()
-        delay(200)
-        val openedWhileClosing = imaging.mostOpen.get()
-        val decodedWhileClosing = imaging.decodes.size
+            // Closing marks the session closed before it first waits, which is for the decode.
+            val closed = scope.launch(start = CoroutineStart.UNDISPATCHED) { closing.close() }
+            next = session(pages, imaging = imaging, resources = resources)
+            next.setViewport(400, 600)
+            next.showing()
+            delay(200)
+            openedWhileClosing = imaging.mostOpen.get()
+            decodedWhileClosing = imaging.decodes.size
+            gate.open()
+            withTimeout(10_000) { closed.join() }
+            next.rendered(600)
+        } finally {
+            gate.release()
+            closing.close()
+            next?.close()
+        }
         gate.open()
-        withTimeout(10_000) { closed.join() }
-        next.rendered(600)
-        next.close()
 
         assertEquals(1, openedWhileClosing)
         assertEquals(1, decodedWhileClosing)
@@ -1907,18 +1927,25 @@ class ReaderSessionTest {
         val imaging = FakeImaging(gate)
         val saves = Saves(failWith = ReadingStateResetException("reset"))
         val session = session(pages, imaging = imaging, saves = saves)
-        session.setViewport(400, 600)
-        withTimeout(10_000) { imaging.decoding.await() }
+        val reset: ReaderView.Showing
+        try {
+            session.setViewport(400, 600)
+            withTimeout(10_000) { imaging.decoding.await() }
 
-        session.scrollBy(100f)
-        session.settle()
-        val reset = session.showing { it.notice != null }
+            session.scrollBy(100f)
+            session.settle()
+            reset = session.showing { it.notice != null }
+            gate.open()
+            session.rendered(600)
+            session.scrollBy(100f)
+            session.settle()
+            // Closing saves whatever settling sent, so a place that was sent counts in the attempts.
+            session.close()
+        } finally {
+            gate.release()
+            session.close()
+        }
         gate.open()
-        session.rendered(600)
-        session.scrollBy(100f)
-        session.settle()
-        // Closing saves whatever settling sent, so a place that was sent counts in the attempts.
-        session.close()
 
         assertTrue("reset" in reset.notice!!, reset.notice)
         assertEquals(1, saves.attempts.get())
@@ -2149,19 +2176,25 @@ class ReaderSessionTest {
                     else -> LoadedChapter(chapterId, 3, revision(pages), null, current)
                 }
             })
-            session.setViewport(400, 600)
-            if (opened) session.showing { it.problem != null } else withTimeout(10_000) { session.view.first { it is ReaderView.Failed } }
-            session.retry()
-            withTimeout(10_000) { held.await() }
-            session.retry()
+            val shown: ReaderView.Showing
+            try {
+                session.setViewport(400, 600)
+                if (opened) session.showing { it.problem != null } else withTimeout(10_000) { session.view.first { it is ReaderView.Failed } }
+                session.retry()
+                withTimeout(10_000) { held.await() }
+                session.retry()
 
-            session.reopen()
-            session.wholeFrame(600)
+                session.reopen()
+                session.wholeFrame(600)
+                gate.open()
+                // The held look-up closes what it returned only once it found itself superseded, so nothing can read it after.
+                withTimeout(10_000) { while (superseded.closes.get() == 0) delay(5) }
+                shown = session.wholeFrame(600)
+            } finally {
+                gate.release()
+                session.close()
+            }
             gate.open()
-            // The held look-up closes what it returned only once it found itself superseded, so nothing can read it after.
-            withTimeout(10_000) { while (superseded.closes.get() == 0) delay(5) }
-            val shown = session.wholeFrame(600)
-            session.close()
 
             assertEquals(3, loads.get(), "opened: $opened")
             assertEquals(emptyList(), superseded.reads, "opened: $opened")
