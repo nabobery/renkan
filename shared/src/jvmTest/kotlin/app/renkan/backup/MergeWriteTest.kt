@@ -179,6 +179,8 @@ class MergeWriteTest {
         w.merge.review()
         assertNotNull(w.merging { it.step == MergeStep.Checked }.preview)
         w.merge.confirm()
+        // The review shows that it checked before it gives back what it reserved to prepare, and nothing signals that.
+        until { controller.reservedBytes <= comparedBytes }
         assertEquals(comparedBytes, controller.reservedBytes)
         w.merge.review()
         w.merging { it.step == MergeStep.Checked }
