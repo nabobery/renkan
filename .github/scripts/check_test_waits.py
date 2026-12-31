@@ -1,78 +1,238 @@
 #!/usr/bin/env python3
 """Fails when Renkan's tests gain a wait that depends on scheduling.
 
-Scans the Kotlin files under shared/src/*Test/ for:
+Scans the Kotlin files under shared/src/*Test/, outside comments and string literals, for:
 
   sleep           Thread.sleep(...)
   spin            Thread.onSpinWait()
-  timed-await     a statement that is only a timed .await(n, unit), whose result says whether the wait ran out
+  timed-await     a timed .await(n, unit) whose result, which says whether the wait ran out, nothing uses
   reflection      getDeclaredField(...) or privateField(...)
 
+A timed await is read as a whole expression, across lines. Its result counts as used when it is an argument, an
+operand, an assignment or a return value, or the last expression of a lambda whose call is itself used, as in
+assertTrue(withContext(Dispatchers.IO) { latch.await(1, TimeUnit.SECONDS) }). CyclicBarrier's timed await throws
+instead of returning, so it is not counted.
+
 Existing occurrences are listed in test_waits_baseline.txt beside this script, one per line as
-path<TAB>kind<TAB>code, where code is the line with its indentation removed. A line may appear more than once. The
-check fails on an occurrence the baseline does not list and on a baseline line the tree no longer has, so the
-baseline only ever loses lines. See .agents/skills/renkan-concurrency-tests/SKILL.md for what to write instead.
+path<TAB>kind<TAB>code, where code is the line the occurrence starts on with its indentation removed. A line may
+appear more than once. The check fails on an occurrence the baseline does not list and on a baseline line the tree
+no longer has. With --base-ref it also fails on a baseline line, or a copy of one, that the baseline at that commit
+does not have, so the baseline only ever loses lines. See .agents/skills/renkan-concurrency-tests/SKILL.md for what
+to write instead.
 
   check_test_waits.py                     Checks the repository this script is in against its baseline.
+  check_test_waits.py --base-ref REF      Also checks that the baseline lists nothing the baseline at REF does not.
   check_test_waits.py --root DIR          Checks DIR, with DIR/.github/scripts/test_waits_baseline.txt.
   check_test_waits.py --current           Prints what the tree holds in the baseline's format.
 """
 
 import argparse
 import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
 BASELINE_NAME = "test_waits_baseline.txt"
-UNIT = r"(?:[\w.]+\.)?(?:NANOSECONDS|MICROSECONDS|MILLISECONDS|SECONDS|MINUTES|HOURS|DAYS)"
-TIMED_AWAIT = re.compile(r"\.await\(\s*[^,()]+,\s*" + UNIT + r"\s*\)")
+BASELINE_PATH = ".github/scripts/" + BASELINE_NAME
+UNIT = re.compile(r"(?:[\w.]+\.)?(?:NANOSECONDS|MICROSECONDS|MILLISECONDS|SECONDS|MINUTES|HOURS|DAYS)")
+AWAIT = re.compile(r"\.\s*await\s*\(")
 PATTERNS = (
-    ("sleep", re.compile(r"\bThread\.sleep\(")),
-    ("spin", re.compile(r"\bThread\.onSpinWait\(")),
-    ("reflection", re.compile(r"\b(?:getDeclaredField|privateField)\(")),
+    ("sleep", re.compile(r"\bThread\s*\.\s*sleep\s*\(")),
+    ("spin", re.compile(r"\bThread\s*\.\s*onSpinWait\s*\(")),
+    ("reflection", re.compile(r"\b(?:getDeclaredField|privateField)\s*\(")),
 )
-# What may stand before a call whose value is then used, as an argument, an operand or an assignment.
-USED_BEFORE = re.compile(r"(?:[(,=!+\-*/<>]|&&|\|\||\?:|\breturn)\s*$")
-# What may follow such a call.
-USED_AFTER = re.compile(r"^\s*(?:[),.]|&&|\|\||\?:|==|!=)")
+CYCLIC_BARRIER = re.compile(r"\b(\w+)\s*(?::\s*(?:[\w.]+\.)?CyclicBarrier\b|=\s*(?:[\w.]+\.)?CyclicBarrier\s*\()")
+# What may stand before an expression whose value is then used: an argument, an operand, an assignment or a return.
+USED_BEFORE = re.compile(r"(?:[(\[,=!]|&&|\|\||\?:|\breturn)$")
+# What may follow such an expression.
+USED_AFTER = re.compile(r"^(?:[)\],]|&&|\|\||\?:|==|!=)")
+# A member access uses the await's own result, but not the result of a call that took the await's lambda.
+USED_AFTER_DIRECTLY = re.compile(r"^(?:\.|\?\.|!!)")
+CLOSING = {")": "(", "]": "[", "}": "{"}
+OPENING = {value: key for key, value in CLOSING.items()}
 
 
-def receiver_start(line, dot):
-    """The index where the expression whose .await begins at [dot] starts, skipping brackets and safe calls."""
-    i = dot
+def blank_comments_and_strings(text):
+    """[text] with every comment and string or character literal replaced by spaces, keeping lines and offsets."""
+    out = list(text)
+    n = len(text)
+
+    def blank(start, end):
+        for k in range(start, min(end, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def string_end(start, raw):
+        """The index just past the string literal opening at [start]."""
+        j = start + (3 if raw else 1)
+        while j < n:
+            if raw and text.startswith('"""', j):
+                j += 3
+                while j < n and text[j] == '"':
+                    j += 1
+                return j
+            if not raw and text[j] == "\\":
+                j += 2
+                continue
+            if not raw and text[j] in '"\n':
+                return j + 1
+            if text.startswith("${", j):
+                depth = 0
+                while j < n:
+                    if text[j] == "{":
+                        depth += 1
+                    elif text[j] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif text[j] == '"':
+                        j = string_end(j, text.startswith('"""', j)) - 1
+                    j += 1
+            j += 1
+        return n
+
+    i = 0
+    while i < n:
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+        elif text.startswith("/*", i):
+            depth, end = 1, i + 2
+            while end < n and depth:
+                if text.startswith("/*", end):
+                    depth, end = depth + 1, end + 2
+                elif text.startswith("*/", end):
+                    depth, end = depth - 1, end + 2
+                else:
+                    end += 1
+        elif text[i] == '"':
+            end = string_end(i, text.startswith('"""', i))
+        elif text[i] == "'":
+            close = text.find("'", i + 3 if text[i + 1 : i + 2] == "\\" else i + 2)
+            end = n if close < 0 else close + 1
+        else:
+            i += 1
+            continue
+        blank(i, end)
+        i = end
+    return "".join(out)
+
+
+def matching(text, index):
+    """The index of the bracket that matches the one at [index], searching the way it opens or closes."""
+    bracket = text[index]
+    if bracket in OPENING:
+        step, other = 1, OPENING[bracket]
+    else:
+        step, other = -1, CLOSING[bracket]
     depth = 0
-    while i > 0:
-        c = line[i - 1]
-        if c in ")]":
+    i = index
+    while 0 <= i < len(text):
+        if text[i] == bracket:
             depth += 1
-        elif c in "([":
-            if depth == 0:
-                break
+        elif text[i] == other:
             depth -= 1
-        elif depth == 0 and not (c.isalnum() or c in "_.?!\"$"):
-            break
+            if depth == 0:
+                return i
+        i += step
+    return None
+
+
+def skip_space_back(text, i):
+    while i > 0 and text[i - 1].isspace():
         i -= 1
     return i
 
 
-def discarded_timed_awaits(line):
-    """How many timed awaits on [line] stand alone as statements, so that their result is dropped."""
-    count = 0
-    for match in TIMED_AWAIT.finditer(line):
-        before = line[:receiver_start(line, match.start())]
-        after = line[match.end():]
-        if not USED_BEFORE.search(before) and not USED_AFTER.search(after):
-            count += 1
-    return count
+def expression_start(text, end):
+    """Where the call chain ending just before [end] begins, such as a.b(c)[d] or scope.launch(x), or [end] if none."""
+    start = end
+    i = skip_space_back(text, end)
+    while True:
+        consumed = False
+        while i > 0:
+            c = text[i - 1]
+            if c in CLOSING:
+                opened = matching(text, i - 1)
+                if opened is None:
+                    return start
+                i, consumed = opened, True
+            elif c.isalnum() or c in "_$":
+                i, consumed = i - 1, True
+            elif text[i - 2 : i] == "!!":
+                i -= 2
+            else:
+                break
+        if not consumed:
+            return start
+        start = i
+        j = skip_space_back(text, i)
+        if j > 0 and text[j - 1] == ".":
+            i = skip_space_back(text, j - 1)
+            if i > 0 and text[i - 1] == "?":
+                i -= 1
+            continue
+        return start
 
 
-def code_of(raw):
-    """[raw] without its indentation, or None for a line that is only a comment."""
-    stripped = raw.strip()
-    if stripped.startswith(("//", "*", "/*")):
-        return None
-    return stripped
+def is_used(text, start, end, through_lambda=False, depth=0):
+    """Whether the value of the expression text[start:end] is used, following a lambda's value out to its call."""
+    before = text[: skip_space_back(text, start)]
+    if USED_BEFORE.search(before):
+        return True
+    after = text[end:].lstrip()
+    if USED_AFTER.search(after) or (not through_lambda and USED_AFTER_DIRECTLY.search(after)):
+        return True
+    if not after.startswith("}") or depth >= 8:
+        return False
+    close = len(text) - len(after)
+    opened = matching(text, close)
+    if opened is None:
+        return False
+    call = expression_start(text, opened)
+    if call == opened:
+        return False
+    return is_used(text, call, close + 1, through_lambda=True, depth=depth + 1)
+
+
+def top_level_arguments(inside):
+    """The arguments of a call whose text between its parentheses is [inside]."""
+    arguments, depth, current = [], 0, []
+    for c in inside:
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        if c == "," and depth == 0:
+            arguments.append("".join(current))
+            current = []
+        else:
+            current.append(c)
+    arguments.append("".join(current))
+    arguments = [argument.strip() for argument in arguments]
+    return arguments[:-1] if len(arguments) > 1 and not arguments[-1] else arguments
+
+
+def discarded_timed_awaits(code):
+    """The offsets in [code], already blanked, of timed awaits whose result nothing uses."""
+    barriers = set(CYCLIC_BARRIER.findall(code))
+    found = []
+    for match in AWAIT.finditer(code):
+        open_paren = match.end() - 1
+        close_paren = matching(code, open_paren)
+        if close_paren is None:
+            continue
+        arguments = top_level_arguments(code[open_paren + 1 : close_paren])
+        if len(arguments) != 2 or not UNIT.fullmatch(arguments[1]):
+            continue
+        start = expression_start(code, match.start())
+        receiver = re.findall(r"\w+", code[start : match.start()])
+        if receiver and receiver[-1] in barriers:
+            continue
+        if not is_used(code, start, close_paren + 1):
+            found.append(match.start())
+    return found
 
 
 def occurrences(root):
@@ -80,36 +240,53 @@ def occurrences(root):
     found = []
     for path in sorted(root.glob("shared/src/*Test/**/*.kt")):
         relative = path.relative_to(root).as_posix()
-        for raw in path.read_text(encoding="utf-8").splitlines():
-            code = code_of(raw)
-            if code is None:
-                continue
-            for kind, pattern in PATTERNS:
-                found.extend((relative, kind, code) for _ in pattern.finditer(code))
-            found.extend((relative, "timed-await", code) for _ in range(discarded_timed_awaits(code)))
+        text = path.read_text(encoding="utf-8")
+        code = blank_comments_and_strings(text)
+        lines = text.splitlines()
+        starts = [(match.start(), kind) for kind, pattern in PATTERNS for match in pattern.finditer(code)]
+        starts += [(offset, "timed-await") for offset in discarded_timed_awaits(code)]
+        for offset, kind in sorted(starts):
+            found.append((relative, kind, lines[code.count("\n", 0, offset)].strip()))
     return found
 
 
-def read_baseline(path):
+def parse_baseline(text, where):
     entries = Counter()
-    if not path.exists():
-        return entries
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t", 2)
         if len(parts) != 3:
-            raise SystemExit(f"{path}:{number}: expected path<TAB>kind<TAB>code, found {line!r}")
+            raise SystemExit(f"{where}:{number}: expected path<TAB>kind<TAB>code, found {line!r}")
         entries[tuple(parts)] += 1
     return entries
+
+
+def read_baseline(path):
+    if not path.exists():
+        return Counter()
+    return parse_baseline(path.read_text(encoding="utf-8"), path)
+
+
+def baseline_at(root, ref):
+    """The baseline as commit [ref] has it, or None when that commit has none."""
+    shown = subprocess.run(
+        ["git", "-C", str(root), "show", f"{ref}:{BASELINE_PATH}"], capture_output=True, text=True, encoding="utf-8"
+    )
+    if shown.returncode == 0:
+        return parse_baseline(shown.stdout, f"{ref}:{BASELINE_PATH}")
+    known = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True)
+    if known.returncode == 0:
+        return None
+    raise SystemExit(f"Cannot read {ref}, to compare the baseline with: {shown.stderr.strip()}")
 
 
 def format_entry(entry):
     return "\t".join(entry)
 
 
-def check(root, baseline_path):
-    """The problems the tree under [root] has against [baseline_path], empty when it matches."""
+def check(root, baseline_path, base=None, base_ref=None):
+    """The problems the tree under [root] has against [baseline_path] and, if given, the [base] baseline."""
     current = Counter(occurrences(root))
     baseline = read_baseline(baseline_path)
     problems = []
@@ -117,14 +294,19 @@ def check(root, baseline_path):
         path, kind, code = entry
         problems.append(f"{path}: new {kind} wait ({count}x): {code}")
     for entry, count in sorted((baseline - current).items()):
-        path, kind, code = entry
         problems.append(f"{baseline_path.name}: stale entry ({count}x), remove it: {format_entry(entry)}")
+    if base is not None:
+        for entry, count in sorted((baseline - base).items()):
+            problems.append(
+                f"{baseline_path.name}: entry added since {base_ref} ({count}x), replace the wait instead: {format_entry(entry)}"
+            )
     return problems
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--base-ref", help="a commit whose baseline this one may only lose lines from")
     parser.add_argument("--current", action="store_true", help="print the tree's occurrences in the baseline's format")
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -132,13 +314,18 @@ def main(argv):
         for entry in occurrences(root):
             print(format_entry(entry))
         return 0
-    problems = check(root, root / ".github/scripts" / BASELINE_NAME)
+    base = None
+    if args.base_ref:
+        base = baseline_at(root, args.base_ref)
+        if base is None:
+            print(f"{args.base_ref} has no {BASELINE_PATH}; only the tree is checked against the baseline.", file=sys.stderr)
+    problems = check(root, root / BASELINE_PATH, base, args.base_ref)
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
         print(
             "Wait on a signal instead; see .agents/skills/renkan-concurrency-tests/SKILL.md. "
-            f"Remove stale lines from .github/scripts/{BASELINE_NAME}; never add to it.",
+            f"Remove stale lines from {BASELINE_PATH}; never add to it.",
             file=sys.stderr,
         )
         return 1

@@ -3,7 +3,6 @@
 # Format: path<TAB>kind<TAB>code
 shared/src/androidDeviceTest/kotlin/app/renkan/backup/PickedFileProvider.kt	timed-await	if (closing.complete(Unit)) closedTwiceAtOnce.await(1, TimeUnit.SECONDS)
 shared/src/androidDeviceTest/kotlin/app/renkan/source/IsolatedSourcesTest.kt	sleep	"/silent" -> { stalled.complete(Unit); Thread.sleep(60_000) }
-shared/src/jvmAndAndroidTest/kotlin/app/renkan/backup/BackupControllerTest.kt	timed-await	assertTrue(withContext(Dispatchers.IO) { slow.cancelling.await(10, TimeUnit.SECONDS) }, name)
 shared/src/jvmTest/kotlin/app/renkan/backup/DesktopScheduledBackupsTest.kt	spin	while (!desktop.backups.state.value.backingUp && System.nanoTime() < deadline) Thread.onSpinWait()
 shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	"confirmation of the current session".takeIf { current?.privateField("reviewed") != null },
 shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	"confirmation of the session".takeIf { session.privateField("reviewed") != null },
@@ -16,7 +15,6 @@ shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val cur
 shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val pending = controller.privateField("pending")
 shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val session = assertNotNull(controller.privateField("session"))
 shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val session = assertNotNull(controller.privateField("session"))
-shared/src/jvmTest/kotlin/app/renkan/backup/RenkanFolderTest.kt	timed-await	barrier.await(10, java.util.concurrent.TimeUnit.SECONDS)
 shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun Any.privateField(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
 shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun Any.privateField(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
 shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun LibraryController.claimsClosed(): Boolean = synchronized(checkNotNull(privateField("admission"))) { privateField("restoreWritesClosed") as Boolean }

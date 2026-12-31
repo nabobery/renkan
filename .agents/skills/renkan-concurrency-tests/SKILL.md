@@ -13,8 +13,8 @@ Each rule has a pair from this repository: the first line races, the second wait
 
 1. **Wait for the state you assert**, not an earlier one that usually comes first.
    ```kotlin
-   frame.first { it is BackupState.Shown }               // may still be checking
-   frame.first { it is BackupState.Shown && it.canReview } // the state review() needs
+   frame.first { it.state is BackupState.Shown }                 // may still be checking
+   frame.first { it.state is BackupState.Shown && it.canReview } // the state review() needs
    ```
 2. **Fail fast on terminal failure.** A positive wait also watches for the failed state and reports it.
    ```kotlin
@@ -26,10 +26,10 @@ Each rule has a pair from this repository: the first line races, the second wait
    val first = scope.launch { session.close() }; delay(100)
    val first = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() } // has begun when this returns
    ```
-4. **Block on a `Gate`** (`app.renkan.testing.Gate`, in `jvmAndAndroidTest`) for a timed latch wait. A wait that runs out throws where it waited, and `open()` rethrows it on the test's thread. Open it in `finally`.
+4. **Block on a `Gate`** (`app.renkan.testing.Gate`, in `jvmAndAndroidTest`) for a timed latch wait. A wait that runs out throws where it waited, and `open()` rethrows it on the test's thread. Call `release()` in `finally`, which opens without throwing so the rest of the cleanup runs, and `open()` once cleanup is done.
    ```kotlin
    release.await(10, TimeUnit.SECONDS)   // runs on as if released once the time is up
-   release.pass(10.seconds)              // and `finally { release.open() }` in the test
+   release.pass(10.seconds)              // and `finally { release.release() }`, then `release.open()` after cleanup
    ```
 5. **Poll only when no signal exists, and always to a deadline.** Block between checks instead of sleeping or spinning.
    ```kotlin
@@ -64,4 +64,4 @@ A fix is proven under contention, not by one green run:
 
 ## The check
 
-CI runs `python3 .github/scripts/check_test_waits.py`, which fails on a new `Thread.sleep(`, `Thread.onSpinWait(`, statement-level timed `.await(n, unit)`, `getDeclaredField(` or `privateField(` under `shared/src/*Test/`. Existing occurrences are listed in `.github/scripts/test_waits_baseline.txt`, and a line there that the tree no longer has fails too. Remove lines as you replace waits; never add any. Run it locally the same way, and its tests with `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
+CI runs `python3 .github/scripts/check_test_waits.py --base-ref HEAD^1`, which fails on a new `Thread.sleep(`, `Thread.onSpinWait(`, timed `.await(n, unit)` whose result nothing uses, `getDeclaredField(` or `privateField(` under `shared/src/*Test/`, outside comments and strings. Existing occurrences are listed in `.github/scripts/test_waits_baseline.txt`. A line there that the tree no longer has fails, and so does a line, or a copy of one, that the base branch's baseline does not have. Remove lines as you replace waits; never add any. Locally, run it with `--base-ref origin/main`, and its tests with `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
