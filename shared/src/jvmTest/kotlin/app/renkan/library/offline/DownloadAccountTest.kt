@@ -257,6 +257,8 @@ class DownloadAccountTest {
         enqueue(chapter)
         start()
         withTimeout(10.seconds) { body.stalled.await() }
+        // A source that ends breaks off the page it was sending, as the end of its process does.
+        runner.ending = { body.close() }
 
         gateway.changeSecret(source, "another")
 
