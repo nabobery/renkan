@@ -42,6 +42,7 @@ import app.renkan.source.SourcePage
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceSessions
 import app.renkan.source.explanation
+import app.renkan.reader.showingUnlessFailed
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -72,6 +73,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /** Chapters of a source open from the library through the real gateway, database, reader and desktop decoders. */
 class SourceReadingTest {
@@ -164,16 +166,13 @@ class SourceReadingTest {
         }
     }
 
-    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(20_000) {
-        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing =
+        showingUnlessFailed(20.seconds) { it.pages.all { page -> page.tiles.isNotEmpty() } }
 
     /** The first screen shown, before its pages are drawn, which is where a chapter's opening layout shows. */
-    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = withTimeout(20_000) { view.first { it is ReaderView.Showing } as ReaderView.Showing }
+    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = showingUnlessFailed(20.seconds)
 
-    private suspend fun ChapterReader.failed(): ReaderView.Showing = withTimeout(20_000) {
-        view.first { it is ReaderView.Showing && it.problem != null } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.failed(): ReaderView.Showing = showingUnlessFailed(20.seconds) { it.problem != null }
 
     private val ChapterReader.offersReadMark: Boolean get() = (view.value as? ReaderView.Showing)?.offersReadMark == true
 

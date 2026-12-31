@@ -30,7 +30,7 @@ import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkFixture
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.library.storage.rows
 import app.renkan.library.storage.withLibrary
 import app.renkan.library.storage.withRawConnection
@@ -41,6 +41,7 @@ import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import app.renkan.reader.RealImages
+import app.renkan.reader.showingUnlessFailed
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +58,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /** The pages a chapter from a source has here, which leaves the claimed page clear of both ends. */
 private const val SOURCE_PAGES = 20
@@ -220,9 +222,8 @@ class ClaimedPlaceReadingTest {
     }
 
     /** The view once every page on it was drawn, or failed. */
-    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(30_000) {
-        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing =
+        showingUnlessFailed(30.seconds) { it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } }
 
     @Test
     fun aChapterWithAChosenFileOffersThePageTheOtherAppStoppedOnAndOpeningWritesNothing() = fixture {
@@ -303,7 +304,7 @@ class ClaimedPlaceReadingTest {
         assertEquals(6, reader.offered().claimedPage)
 
         // The other app now says another page, written where the reader cannot see it happen.
-        rawExecute(databasePath, "UPDATE imported_chapter SET last_page = 12 WHERE chapter_id = '${chapter.value}'")
+        library.rawExecuteBetweenTransactions(databasePath, "UPDATE imported_chapter SET last_page = 12 WHERE chapter_id = '${chapter.value}'")
         reader.goToClaimedPlace()
         val refused = withTimeout(20_000) {
             reader.view.first { (it as? ReaderView.Showing)?.notice == "This chapter changed, so Renkan can't go to that page." }
