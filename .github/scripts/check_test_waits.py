@@ -208,18 +208,29 @@ def expression_start(text, end):
 
 def is_used(text, start, end, through_lambda=False, depth=0):
     """Whether the value of the expression text[start:end] is used, following a lambda's value out to its call."""
+    if depth >= 8:
+        return False
+    group = grouping_around(text, start, end)
+    if group is not None:
+        return is_used(text, *group, through_lambda=through_lambda, depth=depth + 1)
+    branch = conditional_around(text, start, end)
+    if branch is not None:
+        return is_used(text, *branch, depth=depth + 1)
     before = text[: skip_space_back(text, start)]
     if USED_BEFORE.search(before):
         return not returned_from_a_unit_function(before)
     after = text[end:].lstrip()
     if USED_AFTER.search(after) or (not through_lambda and USED_AFTER_DIRECTLY.search(after)):
         return True
-    if not after.startswith("}") or depth >= 8:
+    if not after.startswith("}"):
         return False
     close = len(text) - len(after)
     opened = matching(text, close)
     if opened is None:
         return False
+    branch = conditional_around(text, opened, close + 1)
+    if branch is not None:
+        return is_used(text, *branch, depth=depth + 1)
     call = expression_start(text, opened)
     name = callee(text, opened)
     if call == opened or name not in VALUE_LAMBDAS:
@@ -227,6 +238,107 @@ def is_used(text, start, end, through_lambda=False, depth=0):
     if name == "runCatching":
         return result_value_is_used(text, call, close + 1, depth)
     return is_used(text, call, close + 1, through_lambda=True, depth=depth + 1)
+
+
+def grouping_around(text, start, end):
+    """The bounds of the parentheses that only group text[start:end], which pass its value on, or None."""
+    i = skip_space_back(text, start)
+    if i == 0 or text[i - 1] != "(":
+        return None
+    close = matching(text, i - 1)
+    if close is None or text[end:close].strip():
+        return None
+    before = text[: skip_space_back(text, i - 1)]
+    if not re.search(r"(?:\belse|->)$", before) and before and (before[-1].isalnum() or before[-1] in "_)]>?!"):
+        return None
+    return i - 1, close + 1
+
+
+def conditional_around(text, start, end):
+    """The bounds of the if or when expression that text[start:end] is a branch of, so its value is the branch's, or None."""
+    before_end = skip_space_back(text, start)
+    if text[before_end - 1 : before_end] == ")":
+        opened = matching(text, before_end - 1)
+        keyword = None if opened is None else re.search(r"\bif\s*$", text[:opened])
+        if keyword is not None:
+            otherwise = re.match(r"\s*else\b", text[end:])
+            return None if otherwise is None else (keyword.start(), branch_end(text, end + otherwise.end()))
+    otherwise = re.search(r"\belse$", text[:before_end])
+    if otherwise is not None:
+        then_start = if_before_else(text, otherwise.start())
+        return None if then_start is None else (then_start, end)
+    if text[:before_end].endswith("->"):
+        brace = enclosing_brace(text, start)
+        if brace is None:
+            return None
+        i = skip_space_back(text, brace)
+        if text[i - 1 : i] == ")":
+            opened = matching(text, i - 1)
+            if opened is None:
+                return None
+            i = skip_space_back(text, opened)
+        keyword = re.search(r"\bwhen$", text[:i])
+        close = matching(text, brace)
+        if keyword is None or close is None:
+            return None
+        return keyword.start(), close + 1
+    return None
+
+
+def branch_end(text, i):
+    """Where the branch that starts at [i], after an else, ends."""
+    j = len(text) - len(text[i:].lstrip())
+    if text.startswith("{", j):
+        close = matching(text, j)
+        return len(text) if close is None else close + 1
+    depth, k = 0, j
+    while k < len(text):
+        c = text[k]
+        if c in OPENING:
+            depth += 1
+        elif c in CLOSING:
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and c in ",;\n":
+            break
+        k += 1
+    return skip_space_back(text, k)
+
+
+def if_before_else(text, at):
+    """Where the if whose then branch ends just before the else at [at] begins, or None."""
+    i = skip_space_back(text, at)
+    if text[i - 1 : i] == "}":
+        opened = matching(text, i - 1)
+        if opened is None:
+            return None
+        i = skip_space_back(text, opened)
+    else:
+        start = expression_start(text, i)
+        if start == i:
+            return None
+        i = skip_space_back(text, start)
+    if text[i - 1 : i] != ")":
+        return None
+    opened = matching(text, i - 1)
+    keyword = None if opened is None else re.search(r"\bif\s*$", text[:opened])
+    return None if keyword is None else keyword.start()
+
+
+def enclosing_brace(text, at):
+    """The index of the brace that opens the block [at] is in, or None."""
+    depth, i = 0, at - 1
+    while i >= 0:
+        c = text[i]
+        if c in CLOSING:
+            depth += 1
+        elif c in OPENING:
+            if depth == 0:
+                return i if c == "{" else None
+            depth -= 1
+        i -= 1
+    return None
 
 
 def returned_from_a_unit_function(before):
@@ -274,7 +386,8 @@ def callee(text, brace):
 
 
 def declaration_scope(code, at):
-    """The offsets between which a name declared at [at] can be seen: the rest of its block, or a function's body."""
+    """The offsets between which a name declared at [at] can be seen, the rest of its block or a function's body, and
+    whether it is a member of a class."""
     i, depth = at - 1, 0
     while i >= 0:
         if code[i] in CLOSING:
@@ -285,16 +398,18 @@ def declaration_scope(code, at):
             depth -= 1
         i -= 1
     if i < 0:
-        return at, len(code)
+        return at, len(code), False
+    header = re.split(r"[;{}]", code[:i])[-1]
+    member = re.search(r"\b(?:class|object|interface)\b", header) is not None and re.search(r"\bfun\b", header) is None
     if code[i] == "{":
         end = matching(code, i)
-        return at, len(code) if end is None else end
+        return at, len(code) if end is None else end, member
     if code[i] == "(":
         close = matching(code, i)
         body = -1 if close is None else code.find("{", close)
         end = None if body < 0 else matching(code, body)
-        return at, len(code) if end is None else end
-    return at, len(code)
+        return at, len(code) if end is None else end, member
+    return at, len(code), False
 
 
 def top_level_arguments(inside):
@@ -316,21 +431,25 @@ def top_level_arguments(inside):
 
 
 def declarations(code):
-    """Each name [code] declares, as (name, first, last, is a CyclicBarrier), where first and last bound its scope."""
+    """Each name [code] declares, as (name, first, last, is a CyclicBarrier, is a member), where first and last bound
+    its scope."""
     found = []
     for match in DECLARATION.finditer(code):
         group = 1 if match.group(1) else 2
-        first, last = declaration_scope(code, match.start(group))
-        found.append((match.group(group), first, last, BARRIER_TYPE.match(code, match.end(group)) is not None))
+        first, last, member = declaration_scope(code, match.start(group))
+        found.append((match.group(group), first, last, BARRIER_TYPE.match(code, match.end(group)) is not None, member))
     return found
 
 
 def is_a_barrier(declared, receiver, at):
     """Whether [receiver], the text before a timed await at [at], names a CyclicBarrier where it stands."""
-    bare = re.fullmatch(r"(?:this\.)?(\w+)\??", re.sub(r"\s+", "", receiver).replace("!!", ""))
+    bare = re.fullmatch(r"(this\.)?(\w+)\??", re.sub(r"\s+", "", receiver).replace("!!", ""))
     if bare is None:
         return False
-    visible = [declaration for declaration in declared if declaration[0] == bare.group(1) and declaration[1] <= at < declaration[2]]
+    visible = [
+        declaration for declaration in declared
+        if declaration[0] == bare.group(2) and declaration[1] <= at < declaration[2] and (declaration[4] or not bare.group(1))
+    ]
     return bool(visible) and max(visible, key=lambda declaration: declaration[1])[3]
 
 

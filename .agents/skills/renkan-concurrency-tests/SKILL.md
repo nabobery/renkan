@@ -34,7 +34,7 @@ Each rule has a pair from this repository: the first line races, the second wait
 5. **Poll only when no signal exists, and always to a deadline.** Block between checks instead of sleeping or spinning.
    ```kotlin
    while (folder.produced.get() < 1_000) Thread.sleep(1)
-   withTimeoutOrNull(5_000) { select { folder.reached.onAwait { true }; job.onJoin { false } } }
+   assertEquals(true, withTimeoutOrNull(5_000) { select { folder.reached.onAwait { true }; job.onJoin { false } } })
    ```
 6. **Use a bounded `delay` only for a negative assertion**, with a comment naming the completion signal that is missing. When a later call drains the work, assert after it instead.
    ```kotlin

@@ -103,6 +103,12 @@ class CheckTestWaitsTest(unittest.TestCase):
             ("timed-await", "val failure = runCatching { latch.await(10, TimeUnit.SECONDS) }.exceptionOrNull()"),
             ("timed-await", "runCatching { latch.await(10, TimeUnit.SECONDS) }.onFailure { println(it) }"),
             ("timed-await", "assertTrue(runCatching { latch.await(10, TimeUnit.SECONDS) }.isSuccess)"),
+            ("timed-await", "(latch.await(1, TimeUnit.SECONDS))"),
+            ("timed-await", "thread { ((latch.await(1, TimeUnit.SECONDS))) }"),
+            ("timed-await", "if (enabled) latch.await(1, TimeUnit.SECONDS) else false"),
+            ("timed-await", "if (enabled) { latch.await(1, TimeUnit.SECONDS) } else false"),
+            ("timed-await", "if (enabled) false else (latch.await(1, TimeUnit.SECONDS))"),
+            ("timed-await", "when (mode) {\n        1 -> latch.await(1, TimeUnit.SECONDS)\n        else -> false\n    }"),
             ("sleep", "val quote = '\"'; Thread.sleep(1)"),
             ("sleep", 'val text = "${name.trim()}"; Thread.sleep(1)'),
             ("reflection", 'val saves = ReaderSession::class.java.getDeclaredField("saves")'),
@@ -134,6 +140,15 @@ class CheckTestWaitsTest(unittest.TestCase):
             "val opened = runCatching { latch.await(1, TimeUnit.SECONDS) }.getOrElse { false }",
             "fun opened(): Boolean = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
             "fun opened() = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
+            "check((latch.await(1, TimeUnit.SECONDS)))",
+            "val ok = (latch.await(1, TimeUnit.SECONDS))",
+            "assertTrue(!(latch.await(1, TimeUnit.SECONDS)))",
+            "check(if (enabled) latch.await(1, TimeUnit.SECONDS) else true)",
+            "check(if (enabled) true else latch.await(1, TimeUnit.SECONDS))",
+            "check(if (enabled) { latch.await(1, TimeUnit.SECONDS) } else true)",
+            "check(if (a) true else if (b) latch.await(1, TimeUnit.SECONDS) else false)",
+            "val ok = when (mode) {\n    1 -> latch.await(1, TimeUnit.SECONDS)\n    else -> false\n}",
+            "check(when {\n    enabled -> { latch.await(1, TimeUnit.SECONDS) }\n    else -> true\n})",
             "val barrier = CyclicBarrier(2)",
             "barrier.await(10, java.util.concurrent.TimeUnit.SECONDS)",
             "gate.await()",
@@ -208,6 +223,28 @@ class CheckTestWaitsTest(unittest.TestCase):
         ]) + "\n")
         kinds = Counter(code for _, kind, code in checker.occurrences(self.tree.root) if kind == "timed-await")
         self.assertEqual(Counter({"gate.await(1, TimeUnit.SECONDS)": 1, "other.gate.await(2, TimeUnit.SECONDS)": 1}), kinds)
+
+    def test_this_names_a_member_whatever_a_local_of_the_same_name_is(self):
+        self.tree.source(TEST_FILE, "\n".join([
+            "class Latched {",
+            "    val gate = CountDownLatch(1)",
+            "    fun f() {",
+            "        val gate = CyclicBarrier(2)",
+            "        this.gate.await(1, TimeUnit.SECONDS)",
+            "        gate.await(3, TimeUnit.SECONDS)",
+            "    }",
+            "}",
+            "",
+            "class Barred(private val gate: CyclicBarrier) {",
+            "    fun f() {",
+            "        val gate = CountDownLatch(1)",
+            "        this.gate.await(2, TimeUnit.SECONDS)",
+            "        gate.await(4, TimeUnit.SECONDS)",
+            "    }",
+            "}",
+        ]) + "\n")
+        kinds = Counter(code for _, kind, code in checker.occurrences(self.tree.root) if kind == "timed-await")
+        self.assertEqual(Counter({"this.gate.await(1, TimeUnit.SECONDS)": 1, "gate.await(4, TimeUnit.SECONDS)": 1}), kinds)
 
     def test_waits_in_comments_strings_and_other_source_sets_pass(self):
         self.tree.source(TEST_FILE, "\n".join([
