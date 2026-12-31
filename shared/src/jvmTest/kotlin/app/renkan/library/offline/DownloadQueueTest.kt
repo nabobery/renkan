@@ -480,6 +480,8 @@ class DownloadQueueTest {
         assertEquals(DownloadStatus.Queued(), status(one))
         assertTrue(queue.state.value.waitingForTurn)
 
+        // The source gets its turn, and then the collector hears of it.
+        waiting.value = false
         heard.value = false
         withTimeout(10.seconds) { queue.state.first { !it.waitingForTurn } }
         preempting.set(false)
