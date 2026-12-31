@@ -56,6 +56,7 @@ import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.rows
 import app.renkan.library.storage.withRawConnection
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -64,8 +65,9 @@ import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
@@ -323,7 +325,7 @@ class LibraryControllerTest {
     private class PausableDispatcher : CoroutineDispatcher() {
         @Volatile
         var paused = false
-        private val held = ConcurrentLinkedQueue<Pair<CoroutineContext, Runnable>>()
+        private val held = LinkedBlockingQueue<Pair<CoroutineContext, Runnable>>()
 
         override fun dispatch(context: CoroutineContext, block: Runnable) {
             if (paused) held += context to block else Dispatchers.Default.dispatch(context, block)
@@ -346,11 +348,9 @@ class LibraryControllerTest {
             while (true) {
                 val state = controller.state.value
                 if (predicate(state)) return state
-                val (_, block) = held.poll() ?: run {
-                    check(System.nanoTime() < deadline) { "Never showed the expected state: $state" }
-                    Thread.sleep(1)
-                    return@run null
-                } ?: continue
+                check(System.nanoTime() < deadline) { "Never showed the expected state: $state" }
+                // Work that finished elsewhere may show the state without dispatching here, so the wait is short.
+                val (_, block) = held.poll(1, MILLISECONDS) ?: continue
                 block.run()
             }
         }
@@ -2598,7 +2598,7 @@ class LibraryControllerTest {
             controller.linkFile(linked, hiddenCategory = null, seeded.listingVersion, Agreement())
             controller.state.first { it.notice == "Linked 1 chapter." }
             val linkedListing = controller.state.first { it.notice == "Linked 1 chapter." && it.activity == null }.listingVersion
-            rawExecute(databasePath, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${linked.id.value}', 1700000000000)")
+            controller.rawExecuteBetweenTransactions(databasePath, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${linked.id.value}', 1700000000000)")
             controller.retryListing()
 
             // The listing that read the row, not the one the link left.
@@ -2610,11 +2610,11 @@ class LibraryControllerTest {
             val linkedEntry = before.history.single { it.chapterId == linked.id }
             assertTrue(!linkedEntry.fromBackup && !linkedEntry.disconnected)
 
-            rawExecute(databasePath, "ALTER TABLE reading_history RENAME TO history_away")
+            controller.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE reading_history RENAME TO history_away")
             controller.hideCategory(before.categories.single { it.name == "Reading" }.id)
             val after = controller.awaitState { it.listingVersion >= before.listingVersion + 2 }
             assertTrue(!after.categoriesCurrent && after.history.isEmpty() && after.editions.isEmpty())
-            rawExecute(databasePath, "ALTER TABLE history_away RENAME TO reading_history")
+            controller.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE history_away RENAME TO reading_history")
             controller.retryListing()
             val refreshed = controller.awaitState { it.categoriesCurrent }
             assertTrue(refreshed.historyFor(false).isEmpty())
