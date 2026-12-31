@@ -607,7 +607,8 @@ class ReaderSessionTest {
         closing.setViewport(400, 600)
         withTimeout(10_000) { imaging.decoding.await() }
 
-        val closed = scope.launch { closing.close() }
+        // Closing marks the session closed before it first waits, which is for the decode.
+        val closed = scope.launch(start = CoroutineStart.UNDISPATCHED) { closing.close() }
         val next = session(pages, imaging = imaging, resources = resources)
         next.setViewport(400, 600)
         next.showing()
@@ -1597,22 +1598,24 @@ class ReaderSessionTest {
         val session = session(pages, imaging = imaging, resources = resources, load = {
             LoadedChapter(chapterId, 3, revision(pages), null, if (loads.incrementAndGet() == 1) earlier else later)
         })
-        session.setViewport(400, 600)
-        withTimeout(10_000) { imaging.decodingPage.getValue("0.png").await() }
-        session.offeringRetry()
+        var readBefore = -1
+        try {
+            session.setViewport(400, 600)
+            withTimeout(10_000) { imaging.decodingPage.getValue("0.png").await() }
+            session.offeringRetry()
 
-        val readBefore = try {
             session.retry()
             // Replacing waits for the held decode, so the band is decoded while the pages are being replaced.
             withTimeout(3_000) { while (!session.replacingPagesOnShow) delay(5) }
-            earlier.reads.size
+            readBefore = earlier.reads.size
+            gate.open()
+            withTimeout(10_000) { while (!earlier.closed) delay(5) }
+            session.rendered(600)
         } finally {
             gate.release()
+            session.close()
         }
         gate.open()
-        withTimeout(10_000) { while (!earlier.closed) delay(5) }
-        session.rendered(600)
-        session.close()
 
         assertEquals(readBefore, earlier.reads.size, "Pages were read from the chapter the retry replaced: ${earlier.reads}")
         assertTrue("0.png" in later.reads)

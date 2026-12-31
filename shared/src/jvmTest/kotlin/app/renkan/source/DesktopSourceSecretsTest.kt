@@ -28,6 +28,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -128,7 +129,8 @@ class DesktopSourceSecretsTest {
         val renewal = launch(Dispatchers.Default) { secrets.write(one, "renewed") }
         try {
             assertTrue(loading.await(10, TimeUnit.SECONDS))
-            val signOut = launch(Dispatchers.Default) { secrets.delete(one) }
+            // Already on the dispatcher access() switches to, the sign-out reaches the lock the renewal holds before launch returns.
+            val signOut = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { secrets.delete(one) }
             delay(200)
             assertFalse(signOut.isCompleted, "The sign-out waits for the renewal that began first.")
 
