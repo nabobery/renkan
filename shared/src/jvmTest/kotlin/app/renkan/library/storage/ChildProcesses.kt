@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import java.io.File
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit.MINUTES
 import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.TimeoutException
@@ -111,7 +112,13 @@ private inline fun <T> Process.endingAfter(block: () -> T): T {
         throw thrown
     } finally {
         val ending = try {
-            if (destroyForcibly().waitFor(2, MINUTES)) null else IllegalStateException("The child survived being killed.")
+            destroyForcibly()
+            CompletableFuture.supplyAsync { waitFor() }.get(2, MINUTES)
+            null
+        } catch (_: TimeoutException) {
+            IllegalStateException("The child survived being killed.")
+        } catch (failed: ExecutionException) {
+            failed.cause ?: failed
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
             interrupted
