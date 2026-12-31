@@ -3,6 +3,8 @@ package app.renkan.library.storage
 import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit.MINUTES
+import java.util.concurrent.TimeUnit.NANOSECONDS
+import java.util.concurrent.TimeoutException
 import kotlin.io.path.Path
 import kotlin.io.path.writeText
 import kotlin.test.assertNotEquals
@@ -26,10 +28,13 @@ fun killChildWhenReady(mainClass: Class<*>, scenario: String, path: String, vara
     val process = ProcessBuilder(java.toString(), "@$argumentFile", mainClass.name, scenario, path)
         .redirectError(errors)
         .start()
+    val readyBy = System.nanoTime() + MINUTES.toNanos(READY_WITHIN_MINUTES)
+    fun untilReadyBy() = (readyBy - System.nanoTime()).coerceAtLeast(0)
+    var failure: Throwable? = null
     try {
         val output = process.inputStream.bufferedReader()
         // Null when the output ends first. A child that is exiting can still look alive then.
-        val lines = CompletableFuture.supplyAsync {
+        val reading = CompletableFuture.supplyAsync {
             val before = mutableListOf<String>()
             var line = output.readLine()
             while (line != null && line != READY_TO_BE_KILLED) {
@@ -37,10 +42,17 @@ fun killChildWhenReady(mainClass: Class<*>, scenario: String, path: String, vara
                 line = output.readLine()
             }
             before.takeIf { line != null }
-        }.get(2, MINUTES)
-        checkNotNull(lines) {
-            process.waitFor(2, MINUTES)
-            "The child exited before it was ready. ${errors.readText()}"
+        }
+        val lines = try {
+            reading.get(untilReadyBy(), NANOSECONDS)
+        } catch (_: TimeoutException) {
+            error("The child was not ready within $READY_WITHIN_MINUTES minutes. ${errors.readText()}")
+        }
+        if (lines == null) {
+            check(process.waitFor(untilReadyBy(), NANOSECONDS)) {
+                "The child closed its output without being ready and was still running after $READY_WITHIN_MINUTES minutes. ${errors.readText()}"
+            }
+            error("The child exited with ${process.exitValue()} before it was ready. ${errors.readText()}")
         }
         check(process.isAlive) { "The child exited before it was killed. ${errors.readText()}" }
 
@@ -49,10 +61,19 @@ fun killChildWhenReady(mainClass: Class<*>, scenario: String, path: String, vara
         check(process.waitFor(2, MINUTES)) { "The child survived being killed." }
         assertNotEquals(0, process.exitValue())
         return lines
+    } catch (thrown: Throwable) {
+        failure = thrown
+        throw thrown
     } finally {
-        process.destroyForcibly().waitFor()
+        if (!process.destroyForcibly().waitFor(2, MINUTES)) {
+            val survived = IllegalStateException("The child survived being killed.")
+            if (failure == null) throw survived else failure.addSuppressed(survived)
+        }
     }
 }
+
+/** How long [killChildWhenReady] waits for the child to say it is ready. */
+private const val READY_WITHIN_MINUTES = 2L
 
 /** Waits until the test kills this process. */
 fun awaitKill(): Nothing {
