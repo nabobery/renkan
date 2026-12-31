@@ -727,7 +727,7 @@ class DesktopEncryptedBackupsTest {
             desktop.await { it.schedule?.latest == CopyOutcome.Saved }
             assertEquals(listOf(name), keys.entries.keys.toList())
         } finally {
-            release.open()
+            release.release()
             desktop.close()
         }
     }

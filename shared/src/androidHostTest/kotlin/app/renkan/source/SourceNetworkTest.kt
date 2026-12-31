@@ -175,8 +175,9 @@ internal class SourceNetworkTest : SourceNetworkFixture() {
             val failure = assertFailsWith<IOException> { client(broker(deadline = 300.milliseconds)).newCall(get("/").build()).execute() }
             assertEquals(SourceProblem.TimedOut, failure.problem())
         } finally {
-            release.open()
+            release.release()
         }
+        release.open()
     }
 
     @Test
@@ -196,7 +197,8 @@ internal class SourceNetworkTest : SourceNetworkFixture() {
             assertTrue(!reader.isAlive, "The read was not released.")
             assertIs<IOException>(failure)
         } finally {
-            release.open()
+            release.release()
         }
+        release.open()
     }
 }

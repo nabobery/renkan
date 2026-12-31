@@ -307,10 +307,11 @@ class ChapterPagesTest {
             }
             assertEquals(2, archive.opened.get(), "The archive is opened again once, then kept for later pages.")
         } finally {
-            archive.release.open()
+            archive.release.release()
             reader.close()
             blocked.join()
         }
+        archive.release.open()
     }
 
     @Test
@@ -337,7 +338,7 @@ class ChapterPagesTest {
             assertContentEquals(pages[2].second, next.bytes.toByteArray())
             assertEquals(1, archive.opened.get())
         } finally {
-            archive.release.open()
+            archive.release.release()
             reader.close()
         }
     }

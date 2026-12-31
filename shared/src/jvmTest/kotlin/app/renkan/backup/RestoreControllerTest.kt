@@ -364,9 +364,10 @@ class RestoreControllerTest {
             }
             assertTrue(withTimeoutOrNull(2_000) { acquired.await() } != null, "Provider cleanup held the ownership lock")
         } finally {
-            release.open()
+            release.release()
             closing.join()
         }
+        release.open()
         captured.end()
         if (exit == Exit.Dispose || exit == Exit.Shutdown) {
             w.choose()

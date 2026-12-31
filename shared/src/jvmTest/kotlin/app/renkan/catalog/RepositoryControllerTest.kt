@@ -347,8 +347,9 @@ class RepositoryControllerTest {
                     repositories.refresh(id)
                     assertEquals(false, state.of(id)?.refreshing, end)
                 } finally {
-                    release.open()
+                    release.release()
                 }
+                release.open()
                 until { it.of(id)?.enabled != true }
                 assertEquals(1, transport.all.size, end)
 

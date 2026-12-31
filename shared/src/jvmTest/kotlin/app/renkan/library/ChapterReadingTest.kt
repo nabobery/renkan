@@ -199,8 +199,11 @@ class ChapterReadingTest {
         }
 
         override fun close() {
-            closed.open()
-            file.close()
+            try {
+                closed.open()
+            } finally {
+                file.close()
+            }
         }
     }
 
@@ -425,10 +428,11 @@ class ChapterReadingTest {
             assertEquals(0, resources.inputBytes.inUse)
             assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
         } finally {
-            release.open()
+            release.release()
             withTimeout(10_000) { back.join() }
             watching.cancel()
         }
+        release.open()
         assertNull(library.reader.value)
     }
 

@@ -138,7 +138,7 @@ class DesktopSourceSecretsTest {
             signOut.join()
         } finally {
             store.loading = {}
-            release.open()
+            release.release()
         }
         assertNull(secrets.read(one))
         assertNull(secrets().read(one))
@@ -331,9 +331,10 @@ class DesktopSourceSecretsTest {
             assertIs<IOException>(refused, "Counting characters needs neither the lock nor an encoded copy.")
         } finally {
             store.loading = {}
-            release.open()
+            release.release()
             held.join()
         }
+        release.open()
         assertEquals("secret", secrets.read(one))
         assertNull(secrets.read(two))
     }

@@ -433,8 +433,9 @@ class BackupControllerTest {
                 }
                 assertNotNull(withTimeoutOrNull(5_000) { others.join() }, "$name holds up the other calls")
             } finally {
-                slow.release.open()
+                slow.release.release()
             }
+            slow.release.open()
             withTimeout(10_000) { cancelling.join() }
             withTimeout(10_000) { backups.end() }
             assertEquals(BackupState.Idle(), backups.state.value, name)

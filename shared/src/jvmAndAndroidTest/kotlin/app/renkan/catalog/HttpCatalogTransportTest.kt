@@ -165,8 +165,9 @@ class HttpCatalogTransportTest {
             try {
                 assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
             } finally {
-                release.open()
+                release.release()
             }
+            release.open()
             server.address("/")
         }
         assertEquals(RefreshProblem.Unreachable, problem(closed))
@@ -182,8 +183,9 @@ class HttpCatalogTransportTest {
             try {
                 assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
             } finally {
-                release.open()
+                release.release()
             }
+            release.open()
         }
     }
 
