@@ -1175,7 +1175,10 @@ class ReaderSession internal constructor(
             }
             if (endSettled) lookUpBeforeTheReadMark(chapter)
             val waiting = WAITING_FOR_OTHER_WINDOWS.takeIf { place != null || checksWaiting > 0 }
-            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered(), waiting, hides)
+            state.value = ReaderView.Showing(
+                shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter),
+                claimedPageOffered(), waiting, hides, hidden,
+            )
         }
     }
 
@@ -1417,10 +1420,9 @@ class ReaderSession internal constructor(
     }
 
     /**
-     * Says what a check of [total] bytes may do: nothing once
-     * the view hid or joined the line since the check started or the session closed, wait in the
-     * queue while it fits beside the bands the view needs and what other views claim, and otherwise
-     * wait outside it.
+     * A check of [total] bytes stops if the session closed or the view hid or joined the line
+     * since the check started. It waits in the pixel queue if it fits beside the bands the view
+     * needs and what other views claim. Otherwise it waits outside the queue.
      *
      * @throws BudgetExceededException when it does not fit beside the bands the view needs.
      */

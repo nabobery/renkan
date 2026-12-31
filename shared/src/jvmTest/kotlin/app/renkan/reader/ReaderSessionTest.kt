@@ -1670,8 +1670,12 @@ class ReaderSessionTest {
             session.setViewport(400, 400)
             session.rendered(400)
             session.setHidden(true)
+            assertTrue(session.showing().hidden)
             assertEquals(PageTurn.None, session.turn(forward = true), "A minimized view turned.")
             session.setHidden(false)
+            val restored = session.showing()
+            assertTrue(!restored.hidden)
+            assertEquals(1, restored.hides)
             assertEquals(1, session.rendered(400).pages.single().number)
             assertTrue(!session.drawFramesUntil(300) { saves.attempts.get() > 0 }, "A turn while minimized was saved.")
         } finally {

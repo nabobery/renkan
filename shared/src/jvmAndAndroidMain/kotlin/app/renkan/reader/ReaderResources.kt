@@ -58,7 +58,7 @@ data class ReaderLimits(
  * What every reading session in the process shares: the budgets of [limits], a private directory
  * for pages kept in files, and the threads that decode. Create one per process. Files an earlier
  * process left in [pageStaging] are deleted before the first page is kept. While a visible band of
- * any session waits for pixel room, no other session keeps bands outside its view.
+ * any session waits in the pixel queue, no other session keeps bands outside its view.
  *
  * Each session showing a view claims the pixels its view needs. A session whose view cannot fit
  * beside what the others claim waits in a line, claiming and holding nothing, so it never holds up

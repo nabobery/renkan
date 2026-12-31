@@ -579,6 +579,40 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun partOfANotchWhileHiddenDoesNotCountAfterTheRestore() = runComposeUiTest {
+        val hidden = paged(ReadingDirection.TopToBottom).copy(hides = 1, hidden = true)
+        val reader = FakeReader("Ch. 7", hidden)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 4").onParent()
+
+        pages.performMouseInput { moveTo(center); scroll(0.4f) }
+        waitForIdle()
+        reader.view.value = hidden.copy(hidden = false)
+        waitForIdle()
+        pages.performMouseInput { scroll(0.7f) }
+        waitForIdle()
+        assertEquals(emptyList(), reader.turns, "Part of a notch gathered while hidden turned the page.")
+        pages.performMouseInput { scroll(0.4f) }
+        waitForIdle()
+        assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun aSwipeStartedWhileHiddenCannotTurnBeforeRestoreRecomposition() = runComposeUiTest {
+        val hidden = paged(ReadingDirection.TopToBottom).copy(hides = 1, hidden = true)
+        val reader = FakeReader("Ch. 7", hidden)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 4").onParent()
+
+        pages.performTouchInput { down(center); moveBy(Offset(0f, -height * 0.2f)) }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        reader.view.value = hidden.copy(hidden = false)
+        pages.performTouchInput { moveBy(Offset(0f, -height * 0.2f)); up() }
+        assertEquals(emptyList(), reader.turns, "A swipe begun while hidden turned the page.")
+    }
+
+    @Test
     fun partOfANotchOrASwipeBeforeAMinimizeDoesNotCountAfterTheRestore() {
         val reader = FakeReader("Ch. 7", paged(ReadingDirection.TopToBottom))
         runComposeUiTest {

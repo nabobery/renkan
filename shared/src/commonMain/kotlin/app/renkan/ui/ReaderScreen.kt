@@ -216,7 +216,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
     ) { innerPadding ->
         val overlayScroll = rememberScrollState()
         ReaderViewport(
-            reader, shown?.hides ?: 0,
+            reader, shown?.hides ?: 0, shown?.hidden == true,
             Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
@@ -292,12 +292,13 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
 private fun ReaderViewport(
     reader: ChapterReader,
     hides: Int,
+    hidden: Boolean,
     modifier: Modifier,
     content: @Composable BoxScope.(ScrollableState, () -> Boolean) -> Unit,
 ) {
-    key(reader, hides) {
-        // Input and animation frames can arrive before the new hide count reaches composition.
-        fun current() = (reader.view.value as? ReaderView.Showing)?.hides == hides
+    key(reader, hides, hidden) {
+        // A handler created while hidden may still receive input before the restore reaches composition.
+        fun current() = !hidden && (reader.view.value as? ReaderView.Showing)?.hides == hides
         val scrolling = rememberScrollableState { delta -> if (current()) reader.scrollBy(delta) else 0f }
         LaunchedEffect(scrolling, reader) {
             var wasScrolling = false
