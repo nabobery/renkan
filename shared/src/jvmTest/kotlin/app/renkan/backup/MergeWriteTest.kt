@@ -187,6 +187,7 @@ class MergeWriteTest {
         // An edit is made on the frame on show, and one replaced meanwhile by the preview of the previous edit is ignored.
         for (group in listOf(T, K, R, H)) {
             w.merge.change(MergeEdit.Group(group, false))
+            assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
             w.compared()
         }
         assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
