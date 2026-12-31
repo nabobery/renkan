@@ -79,7 +79,9 @@ Tests in `shared/src/androidDeviceTest` need a connected device or emulator. The
 ./gradlew :shared:connectedAndroidDeviceTest
 ```
 
-`PublishedExtensionTest` there also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
+In `WebsiteSourceTest`, the server returns 401 for `/private` and 403 for `/forbidden`, both with empty bodies. To repeat just that check against a local server with those responses, forward its port with `adb reverse tcp:8080 tcp:8080` and pass `-Pandroid.testInstrumentationRunnerArguments.class=app.renkan.source.WebsiteSourceTest#serverRefusalsAreRecordedOnlyForTheirOwnRequests -Pandroid.testInstrumentationRunnerArguments.renkan.refusalPort=8080` to the connected test task. Remove the mapping with `adb reverse --remove tcp:8080` afterwards. Without the port argument, the server runs inside the test.
+
+`PublishedExtensionTest` also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
 
 ```sh
 adb push komga.apk /data/local/tmp/komga.apk
