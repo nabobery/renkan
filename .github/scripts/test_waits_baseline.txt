@@ -1,0 +1,45 @@
+# Waits in tests that depend on scheduling and are not yet replaced. check_test_waits.py fails on any
+# occurrence missing here and on any line here the tree no longer has. Remove lines as you replace them; never add any.
+# Format: path<TAB>kind<TAB>code
+shared/src/androidDeviceTest/kotlin/app/renkan/backup/PickedFileProvider.kt	timed-await	if (closing.complete(Unit)) closedTwiceAtOnce.await(1, TimeUnit.SECONDS)
+shared/src/androidDeviceTest/kotlin/app/renkan/source/IsolatedSourcesTest.kt	sleep	"/silent" -> { stalled.complete(Unit); Thread.sleep(60_000) }
+shared/src/jvmAndAndroidTest/kotlin/app/renkan/backup/BackupControllerTest.kt	timed-await	assertTrue(withContext(Dispatchers.IO) { slow.cancelling.await(10, TimeUnit.SECONDS) }, name)
+shared/src/jvmTest/kotlin/app/renkan/backup/DesktopScheduledBackupsTest.kt	spin	while (!desktop.backups.state.value.backingUp && System.nanoTime() < deadline) Thread.onSpinWait()
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	"confirmation of the current session".takeIf { current?.privateField("reviewed") != null },
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	"confirmation of the session".takeIf { session.privateField("reviewed") != null },
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	"merge of the current session".takeIf { current?.privateField("merge") != null },
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	"merge of the session".takeIf { session.privateField("merge") != null },
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	assertIs<ReviewedImport>(controller.privateField("pending"))
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	assertNull(controller.privateField("session"))
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	private fun RestoreFixture.holdersOfTheFile(session: Any): List<String> = synchronized(checkNotNull(controller.privateField("lock"))) {
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val current = controller.privateField("session")
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val pending = controller.privateField("pending")
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val session = assertNotNull(controller.privateField("session"))
+shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt	reflection	val session = assertNotNull(controller.privateField("session"))
+shared/src/jvmTest/kotlin/app/renkan/backup/RenkanFolderTest.kt	timed-await	barrier.await(10, java.util.concurrent.TimeUnit.SECONDS)
+shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun Any.privateField(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
+shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun Any.privateField(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
+shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun LibraryController.claimsClosed(): Boolean = synchronized(checkNotNull(privateField("admission"))) { privateField("restoreWritesClosed") as Boolean }
+shared/src/jvmTest/kotlin/app/renkan/backup/RestoreControllerTest.kt	reflection	internal fun LibraryController.claimsClosed(): Boolean = synchronized(checkNotNull(privateField("admission"))) { privateField("restoreWritesClosed") as Boolean }
+shared/src/jvmTest/kotlin/app/renkan/backup/SecretStoreTest.kt	sleep	Thread.sleep(120_000)
+shared/src/jvmTest/kotlin/app/renkan/capacity/ExportCapacityTest.kt	sleep	Thread.sleep(2)
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryClosingTest.kt	reflection	runningAtClose.complete(fixture.library.privateField("running") as Job?)
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryControllerTest.kt	reflection	val edits = controller.privateField("edits") as Channel<*>
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryControllerTest.kt	reflection	val sessions = controller.privateField("sessions") as ReaderAdmission
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryControllerTest.kt	reflection	val sessions = controller.privateField("sessions") as ReaderAdmission
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryControllerTest.kt	reflection	val sessions = controller.privateField("sessions") as ReaderAdmission
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryShutdownTest.kt	reflection	private val LibraryController.sessions get() = privateField("sessions") as ReaderAdmission
+shared/src/jvmTest/kotlin/app/renkan/library/LibraryShutdownTest.kt	reflection	val action = controller.privateField("running") as Job
+shared/src/jvmTest/kotlin/app/renkan/library/SourceReadingTest.kt	reflection	val opening = synchronized(checkNotNull(library.privateField("sessions"))) {
+shared/src/jvmTest/kotlin/app/renkan/source/ScriptedHelper.kt	sleep	Thread.sleep(2)
+shared/src/jvmTest/kotlin/app/renkan/source/ScriptedHelper.kt	sleep	Thread.sleep(Long.MAX_VALUE)
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	(sources.privateField("publishing") as Mutex).withLock {
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	assertNull(sources.privateField("requested"))
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	dispatcher.restoring = sources.privateField("opening") as Job
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	synchronized(checkNotNull(sources.privateField("lock"))) {
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val covering = sources.privateField("covering")
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val job = synchronized(checkNotNull(sources.privateField("lock"))) { sources.privateField("opening") as Job }
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val job = synchronized(checkNotNull(sources.privateField("lock"))) { sources.privateField("opening") as Job }
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val lock = checkNotNull(sources.privateField("lock"))
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val publishing = sources.privateField("publishing") as Mutex
+shared/src/jvmTest/kotlin/app/renkan/source/SourceControllerTest.kt	reflection	val work = sources.privateField("work") as Job

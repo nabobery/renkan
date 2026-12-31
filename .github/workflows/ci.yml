@@ -26,7 +26,10 @@ jobs:
       - name: Check CodeRabbit references
         run: python3 .github/scripts/check_coderabbit_references.py
 
-      - name: Test the Windows library checker
+      - name: Check waits in tests
+        run: python3 .github/scripts/check_test_waits.py
+
+      - name: Test the CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Set up JDK 21
