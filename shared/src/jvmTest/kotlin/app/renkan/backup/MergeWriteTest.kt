@@ -179,10 +179,17 @@ class MergeWriteTest {
         w.merge.review()
         assertNotNull(w.merging { it.step == MergeStep.Checked }.preview)
         w.merge.confirm()
+        // The review shows that it checked before it gives back what it reserved to prepare, and nothing signals that.
+        until { controller.reservedBytes <= comparedBytes }
         assertEquals(comparedBytes, controller.reservedBytes)
         w.merge.review()
         w.merging { it.step == MergeStep.Checked }
-        for (group in listOf(T, K, R, H)) w.merge.change(MergeEdit.Group(group, false))
+        // An edit is made on the frame on show, and one replaced meanwhile by the preview of the previous edit is ignored.
+        for (group in listOf(T, K, R, H)) {
+            w.merge.change(MergeEdit.Group(group, false))
+            assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
+            w.compared()
+        }
         assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
         assertEquals(MergeResult.NothingSelected, w.compared().preview!!.result)
         w.merge.review()

@@ -210,8 +210,9 @@ internal class RestoreFixture(
 
 internal suspend fun RestoreWindow.shown(): RestoreFrame = frame.first { it.state is BackupState.Shown }
 
+/** Reviews the first frame that offers it, since one still checking a change ignores a review, and returns the actions of the frame that asks to confirm. */
 internal suspend fun RestoreWindow.review(): RestoreActions {
-    actions(shown()).review()
+    actions(frame.first { it.canReview }).review()
     return actions(frame.first { it.step == RestoreStep.Confirm })
 }
 
@@ -1168,12 +1169,17 @@ class RestoreControllerTest {
         val prior = b.review()
         val result = (shown.state as BackupState.Shown).result
         b.select(result, PreviewGroup.SavedSearches, true)
+        // A selection is made on the frame on show, and one replaced meanwhile by the checked revision is ignored.
+        b.frame.first { it.revision == 1L && it.canReview }
         b.select(result, PreviewGroup.SavedSearches, false)
-        b.frame.first { it.revision == 2L && it.state is BackupState.Shown }
+        b.frame.first { it.revision == 2L && it.state is BackupState.Shown && it.canReview }
         prior.confirm()
         assertEquals(0, maps)
         assertTrue(library.openDatabase().read { it.imports.isFresh() })
-        b.review().confirm()
+        val fresh = b.review()
+        prior.confirm()
+        assertEquals(RestoreStep.Confirm, b.frame.value.step)
+        fresh.confirm()
         controller.status.first { it is RestoreStatus.Imported }
         assertEquals(1, maps)
     }
