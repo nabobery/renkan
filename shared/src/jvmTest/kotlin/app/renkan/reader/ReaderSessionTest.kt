@@ -176,7 +176,8 @@ class ReaderSessionTest {
         private val extraBytes: Int = 0,
         private val extraBytesPerDecode: Long = 0,
         private val pageGates: Map<String, CountDownLatch> = emptyMap(),
-        private val onOpen: (String) -> Unit = {},
+        private val onOpen: (String, PageBytes) -> Unit = { _, _ -> },
+        private val onWorkingBytes: (String) -> Unit = {},
         private val during: (Decode) -> Unit = {},
     ) : PageImaging {
         /** One decode, by the decoder [opening] counts from 1 in the order they opened. */
@@ -201,14 +202,18 @@ class ReaderSessionTest {
 
         override fun open(bytes: PageBytes, image: CheckedImage): PageDecoder {
             val name = (bytes as PageBytes.InMemory).bytes.decodeToString()
-            onOpen(name)
+            onOpen(name, bytes)
             val opening = opened.incrementAndGet()
             mostOpen.accumulateAndGet(open.incrementAndGet(), ::maxOf)
             return object : PageDecoder {
                 override val width = image.shownWidth
                 override val height = image.shownHeight
                 override val extraBytesPerPixel = extraBytes
-                override val extraBytesPerDecode = this@FakeImaging.extraBytesPerDecode
+                override val extraBytesPerDecode: Long
+                    get() {
+                        onWorkingBytes(name)
+                        return this@FakeImaging.extraBytesPerDecode
+                    }
 
                 override fun decode(top: Int, bottom: Int, sample: Int): DecodedTile {
                     val decode = Decode(name, top, bottom, sample, width, opening)
@@ -1220,13 +1225,71 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun aCheckReservesAndDecodesNoFurtherBandOnceItsWindowJoinsTheLine() = runBlocking {
+        val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
+        val firstBandChecked = AtomicBoolean()
+        val betweenBands = CompletableDeferred<Unit>()
+        val gate = CountDownLatch(1)
+        val imaging = FakeImaging(onWorkingBytes = { page ->
+            if (page == "0.png" && firstBandChecked.get()) {
+                betweenBands.complete(Unit)
+                gate.await(10, TimeUnit.SECONDS)
+            }
+        }, during = { decode ->
+            if (decode.page == "0.png" && decode.sample == 1) firstBandChecked.set(true)
+        }).apply { failing = { it.page == "0.png" && it.sample == 2 } }
+        val first = session(listOf(page(0, 560, 1200)), resources = resources)
+        val second = session(
+            listOf(page(0, 400, 400), page(1, 400, 2400)), resources = resources, imaging = imaging,
+            chapterPages = FakePages(wholeImageBytesOf = mapOf("1.png" to 1_500_000)),
+            scope = CoroutineScope(scope.coroutineContext + resources.decoding),
+        )
+        try {
+            first.setViewport(400, 500)
+            first.rendered(500)
+            // One failed band at half resolution needs several bands on retry at full resolution.
+            second.setViewport(200, 200)
+            second.offeringRetry()
+            second.scrollBy(10_000f)
+            second.setViewport(400, 200)
+            second.retry()
+            second.showing { it.problem == null }
+            second.scrollBy(10_000f)
+            second.settle()
+            assertTrue(second.drawFramesUntil { betweenBands.isCompleted }, "The check never reached its second band.")
+
+            second.setViewport(400, 1000)
+            second.showing { it.waiting == waitingForOtherWindows }
+            withTimeout(5_000) { while (resources.decoders.inUse != 1L) delay(5) }
+            val pixels = resources.tileBytes
+            // Leave just one band free so even a transient reservation raises the peak.
+            val held = assertNotNull(pixels.tryReserve(pixels.capacity - pixels.inUse - resources.limits.tileBytesTarget))
+            try {
+                val peak = pixels.peak
+                gate.countDown()
+                resources.awaitNoDecoderHeld()
+                assertTrue(second.waitsForOtherWindows())
+                assertEquals(1, imaging.decodes.count { it.page == "0.png" && it.sample == 1 }, "The check decoded another band in line.")
+                assertEquals(peak, pixels.peak, "The check reserved another band in line.")
+            } finally {
+                held.release()
+            }
+        } finally {
+            gate.countDown()
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
     fun aPageQueuedForADecoderDoesNotOpenItWhileItsWindowWaitsInLine() = runBlocking {
         val resources = resources(decoders = 1, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
         val read = CompletableDeferred<Unit>()
         val opened = CompletableDeferred<Unit>()
         val gate = CountDownLatch(1)
         val openings = CopyOnWriteArrayList<String>()
-        val imaging = FakeImaging(onOpen = { name ->
+        val imaging = FakeImaging(onOpen = { name, _ ->
             openings += name
             if (name == "0.png") {
                 opened.complete(Unit)
@@ -1339,11 +1402,12 @@ class ReaderSessionTest {
             val saves = Saves()
             val number = windows.size
             val lastWait = ConcurrentHashMap<Int, Any>()
-            val openedInWait = ConcurrentHashMap<String, Any>()
+            // A check and the page's own work each read their own bytes and reuse them across openings.
+            val openedInWait = ConcurrentHashMap<Pair<String, PageBytes>, Any>()
             lateinit var reader: ReaderSession
-            val imaging = FakeImaging(onOpen = { page ->
+            val imaging = FakeImaging(onOpen = { page, bytes ->
                 val waitingAt = resources.roomState().claims[reader]?.waitingAt
-                if (waitingAt != null && openedInWait.put(page, waitingAt) === waitingAt) decodedInLine += "window $number opened $page again in line"
+                if (waitingAt != null && openedInWait.put(page to bytes, waitingAt) === waitingAt) decodedInLine += "window $number opened $page again in line"
             }, during = { decode ->
                 val waitingAt = resources.roomState().claims[reader]?.waitingAt
                 if (waitingAt != null && lastWait.put(decode.opening, waitingAt) === waitingAt) decodedInLine += "window $number decoded ${decode.page} again in line"

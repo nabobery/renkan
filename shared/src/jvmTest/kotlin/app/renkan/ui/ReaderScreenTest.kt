@@ -175,6 +175,22 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun aMouseDragCannotMoveOrSettleTheRestoredViewBeforeRecomposition() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 3")
+        pages.performMouseInput { moveTo(center); press(); moveBy(Offset(0f, -40f)) }
+        waitForIdle()
+        val moved = reader.scrolls.size
+        assertTrue(moved > 0)
+        mainClock.autoAdvance = false
+        reader.view.value = showing.copy(hides = 1)
+        pages.performMouseInput { moveBy(Offset(0f, -10f), 0); release() }
+        assertEquals(moved, reader.scrolls.size, "The old drag moved the restored view.")
+        assertEquals(0, reader.settles, "Releasing the old drag settled the restored view.")
+    }
+
+    @Test
     fun closingTheReaderInTheMiddleOfADragSettlesNothing() = runComposeUiTest {
         val reader = FakeReader("Ch. 7", showing)
         var open by mutableStateOf(true)
@@ -546,6 +562,20 @@ class ReaderScreenTest {
             assertEquals(listOf(true, false), reader.turns)
         }
         assertEquals(emptyList(), reader.scrolls)
+    }
+
+    @Test
+    fun aPartialNotchCannotTurnTheRestoredViewBeforeRecomposition() = runComposeUiTest {
+        val view = paged(ReadingDirection.TopToBottom)
+        val reader = FakeReader("Ch. 7", view)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 4").onParent()
+        pages.performMouseInput { moveTo(center); scroll(0.4f) }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        reader.view.value = view.copy(hides = 1)
+        pages.performMouseInput { scroll(0.7f) }
+        assertEquals(emptyList(), reader.turns, "The old wheel handler turned the restored view.")
     }
 
     @Test

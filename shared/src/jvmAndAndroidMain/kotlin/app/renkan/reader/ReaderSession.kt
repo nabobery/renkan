@@ -1368,17 +1368,23 @@ class ReaderSession internal constructor(
                 var waitedFor = 0L
                 try {
                     withDecoder(page, reference) { decoder ->
+                        val caller = currentCoroutineContext()
                         while (next < wanted.size) {
+                            caller.ensureActive()
                             val band = wanted[next]
                             val rows = SourceRows(bands.top(band), bands.bottom(band))
                             val working = decoder.workingBytes(page.image, bands.pixels(band))
                             val total = bands.bytes(band) + working
                             waitedFor = total
-                            val reservation = reserveRoom(total) { checkRoom(total, hidesAtStart) } ?: throw CancellationException("The view hid or the session closed.")
+                            val reservation = reserveRoom(total) { checkRoom(total, hidesAtStart, joinsAtStart) }
+                                ?: throw CancellationException("The view hid, joined the line or closed.")
                             // Kept outside the decoding call, whose result cancellation would otherwise discard.
                             var decoded: DecodedTile? = null
                             try {
-                                withContext(resources.decoding + NonCancellable) { decoded = decoder.decodeRows(rows, bands.sample) }
+                                withContext(resources.decoding + NonCancellable) {
+                                    caller.ensureActive()
+                                    decoded = decoder.decodeRows(rows, bands.sample)
+                                }
                             } finally {
                                 decoded?.dispose?.invoke()
                                 reservation.release()
@@ -1392,7 +1398,7 @@ class ReaderSession internal constructor(
                     }
                     return true
                 } catch (_: WaitingForOthers) {
-                    awaitRoomToCheck(waitedFor, hidesAtStart)
+                    awaitRoomToCheck(waitedFor, hidesAtStart, joinsAtStart)
                 }
             }
         } catch (failure: CancellationException) {
@@ -1412,17 +1418,18 @@ class ReaderSession internal constructor(
 
     /**
      * Takes hidden bands off every page, then says what a check of [total] bytes may do: nothing once
-     * the view hid since [hidesAtStart] or the session closed, wait in the queue while it fits beside
-     * the bands the view needs and what other views claim, and otherwise wait outside it.
+     * the view hid or joined the line since the check started or the session closed, wait in the
+     * queue while it fits beside the bands the view needs and what other views claim, and otherwise
+     * wait outside it.
      *
      * @throws BudgetExceededException when it does not fit beside the bands the view needs.
      */
-    private fun checkRoom(total: Long, hidesAtStart: Int): Room {
+    private fun checkRoom(total: Long, hidesAtStart: Int, joinsAtStart: Int): Room {
         val (given, needed) = synchronized(lock) {
-            pages.values.flatMap { it.detachHidden() } to (if (closed || hides != hidesAtStart) null else visibleBandBytes() + total)
+            if (closed || hides != hidesAtStart || lineJoins != joinsAtStart) return Room.Unwanted
+            pages.values.flatMap { it.detachHidden() } to (visibleBandBytes() + total)
         }
         if (given.isNotEmpty()) showThenDispose(given)
-        needed ?: return Room.Unwanted
         val capacity = resources.tileBytes.capacity
         if (needed > capacity) throw BudgetExceededException(needed, capacity)
         return if (resources.fitsBesideOthers(this, needed)) Room.Fits else Room.Waits
@@ -1432,11 +1439,11 @@ class ReaderSession internal constructor(
      * Waits, holding nothing and saying why, until [checkRoom] no longer says to wait outside the
      * queue, as it judges at each change of [ReaderResources.roomChanges].
      */
-    private suspend fun awaitRoomToCheck(total: Long, hidesAtStart: Int) {
+    private suspend fun awaitRoomToCheck(total: Long, hidesAtStart: Int, joinsAtStart: Int) {
         synchronized(lock) { checksWaiting++ }
         refresh()
         try {
-            resources.awaitRoom { checkRoom(total, hidesAtStart).takeUnless { it == Room.Waits } }
+            resources.awaitRoom { checkRoom(total, hidesAtStart, joinsAtStart).takeUnless { it == Room.Waits } }
         } finally {
             synchronized(lock) { checksWaiting-- }
             refresh()
