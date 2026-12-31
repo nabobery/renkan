@@ -1,14 +1,13 @@
 package app.renkan.catalog
 
 import app.renkan.library.storage.RefreshProblem
+import app.renkan.testing.Gate
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -161,10 +160,14 @@ class HttpCatalogTransportTest {
 
     @Test
     fun silentAndAbsentServersAreToldApart() {
-        val release = CountDownLatch(1)
-        val closed = Server { _, _ -> release.await(60, SECONDS) }.use { server ->
-            assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
-            release.countDown()
+        val release = Gate("the silent server")
+        val closed = Server { _, _ -> release.pass(60.seconds) }.use { server ->
+            try {
+                assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
+            } finally {
+                release.release()
+            }
+            release.open()
             server.address("/")
         }
         assertEquals(RefreshProblem.Unreachable, problem(closed))
@@ -172,13 +175,17 @@ class HttpCatalogTransportTest {
 
     @Test
     fun aBodyThatStopsArrivingTimesOut() {
-        val release = CountDownLatch(1)
+        val release = Gate("the stalled body")
         Server { _, socket ->
             socket.send("HTTP/1.1 200 OK\nContent-Length: 50", ByteArray(10))
-            release.await(60, SECONDS)
+            release.pass(60.seconds)
         }.use { server ->
-            assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
-            release.countDown()
+            try {
+                assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
+            } finally {
+                release.release()
+            }
+            release.open()
         }
     }
 
