@@ -2,6 +2,8 @@
 
 import contextlib
 import io
+import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -37,14 +39,32 @@ class Tree:
         self.errors = errors.getvalue()
         return status
 
+    def git(self, *arguments):
+        command = ["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        return subprocess.run([*command, *arguments], check=True, capture_output=True, text=True).stdout.strip()
+
     def commit(self):
         """Commits the tree as it is and returns the commit."""
-        git = ["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
         if not (self.root / ".git").exists():
-            subprocess.run([*git, "init", "-q"], check=True)
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "state"], check=True)
-        return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "state")
+        return self.git("rev-parse", "HEAD")
+
+    def run_for_event(self, name, event):
+        """Runs the check as CI does for a GitHub Actions event [name] whose payload is [event]."""
+        payload = self.root.parent / f"{self.root.name}-event.json"
+        payload.write_text(json.dumps(event), encoding="utf-8")
+        saved = {key: os.environ.get(key) for key in ("GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH")}
+        os.environ.update(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=str(payload))
+        try:
+            return self.run("--github-event")
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 TEST_FILE = "shared/src/jvmTest/kotlin/app/renkan/ExampleTest.kt"
@@ -74,6 +94,10 @@ class CheckTestWaitsTest(unittest.TestCase):
             ("timed-await", "thread { started.countDown(); release.await(5, TimeUnit.SECONDS) }"),
             ("timed-await", "Thread { release.await(5, TimeUnit.SECONDS) }.start()"),
             ("timed-await", "respond = { _ -> release.await(5, TimeUnit.SECONDS) }"),
+            ("timed-await", "val worker = thread { release.await(10, TimeUnit.SECONDS) }"),
+            ("timed-await", "val job = scope.launch { release.await(10, TimeUnit.SECONDS) }"),
+            ("timed-await", "val worker = Thread { release.await(10, TimeUnit.SECONDS) }"),
+            ("timed-await", "check(scope.launch(Dispatchers.IO) { release.await(10, TimeUnit.SECONDS) }.isActive)"),
             ("sleep", "val quote = '\"'; Thread.sleep(1)"),
             ("sleep", 'val text = "${name.trim()}"; Thread.sleep(1)'),
             ("reflection", 'val saves = ReaderSession::class.java.getDeclaredField("saves")'),
@@ -98,12 +122,43 @@ class CheckTestWaitsTest(unittest.TestCase):
             "assertTrue(withContext(Dispatchers.IO) { latch.await(10, TimeUnit.SECONDS) }, name)",
             "assertTrue(\n    latch.await(\n        1,\n        TimeUnit.SECONDS,\n    ),\n)",
             "val ok = run {\n    started.countDown()\n    latch.await(1, TimeUnit.SECONDS)\n}",
+            "val ok = latch?.await(1, TimeUnit.SECONDS)",
+            "assertTrue(holder!!.latch!!.await(1, TimeUnit.SECONDS))",
+            "val ok = withLock { latch.await(1, TimeUnit.SECONDS) }",
             "val barrier = CyclicBarrier(2)",
             "barrier.await(10, java.util.concurrent.TimeUnit.SECONDS)",
             "gate.await()",
             "gate.pass(10.seconds)",
         ]) + "\n")
         self.assertEqual([], self.tree.problems())
+
+    def test_a_barrier_is_exempt_only_where_its_declaration_reaches(self):
+        self.tree.source(TEST_FILE, "\n".join([
+            "class Example(private val shared: CyclicBarrier) {",
+            "    fun barrier() {",
+            "        val gate = CyclicBarrier(2)",
+            "        gate.await(10, TimeUnit.SECONDS)",
+            "        shared.await(1, TimeUnit.SECONDS)",
+            "    }",
+            "",
+            "    fun parameter(other: CyclicBarrier) {",
+            "        other.await(1, TimeUnit.SECONDS)",
+            "    }",
+            "",
+            "    fun latch() {",
+            "        val gate = CountDownLatch(1)",
+            "        gate.await(10, TimeUnit.SECONDS)",
+            "        val other = CountDownLatch(1)",
+            "        other.await(1, TimeUnit.SECONDS)",
+            "    }",
+            "}",
+        ]) + "\n")
+        problems = self.tree.problems()
+        self.assertEqual(
+            [f"{TEST_FILE}: new timed-await wait (1x): gate.await(10, TimeUnit.SECONDS)",
+             f"{TEST_FILE}: new timed-await wait (1x): other.await(1, TimeUnit.SECONDS)"],
+            problems,
+        )
 
     def test_waits_in_comments_strings_and_other_source_sets_pass(self):
         self.tree.source(TEST_FILE, "\n".join([
@@ -177,6 +232,53 @@ class CheckTestWaitsTest(unittest.TestCase):
         self.tree.commit()
         with self.assertRaises(SystemExit):
             self.tree.run("--base-ref", "no-such-ref")
+
+    def test_a_pull_request_is_compared_with_its_merge_commits_first_parent(self):
+        self.tree.commit()
+        self.assertEqual("HEAD^1", checker.base_ref_for_event(self.tree.root, "pull_request", {}))
+
+    def test_a_push_is_compared_with_the_commit_before_it_not_only_its_parent(self):
+        self.tree.source(TEST_FILE, "fun example() = Unit\n")
+        before = self.tree.commit()
+        self.tree.source(TEST_FILE, "Thread.sleep(100)\n")
+        self.tree.baseline(f"{TEST_FILE}\tsleep\tThread.sleep(100)\n")
+        self.tree.commit()
+        self.tree.source(TEST_FILE, "Thread.sleep(100)\n// A later commit of the same push.\n")
+        self.tree.commit()
+        event = {"before": before, "repository": {"default_branch": "main"}}
+        self.assertEqual(before, checker.base_ref_for_event(self.tree.root, "push", event))
+        self.assertEqual(1, self.tree.run_for_event("push", event))
+        self.assertIn("entry added since " + before, self.tree.errors)
+        self.assertEqual(0, self.tree.run("--base-ref", "HEAD^1"), "the parent alone misses the earlier commit")
+
+    def test_a_push_whose_commit_before_cannot_be_read_is_compared_with_where_it_left_the_default_branch(self):
+        self.tree.source(TEST_FILE, "fun example() = Unit\n")
+        fork = self.tree.commit()
+        self.tree.git("update-ref", "refs/remotes/origin/main", fork)
+        self.tree.git("checkout", "-q", "-b", "topic")
+        self.tree.source(TEST_FILE, "Thread.sleep(100)\n")
+        self.tree.baseline(f"{TEST_FILE}\tsleep\tThread.sleep(100)\n")
+        self.tree.commit()
+        for before in ["0" * 40, "1" * 40, None]:
+            with self.subTest(before=before):
+                event = {"before": before, "repository": {"default_branch": "main"}}
+                self.assertEqual(fork, checker.base_ref_for_event(self.tree.root, "push", event))
+                self.assertEqual(1, self.tree.run_for_event("push", event))
+                self.assertIn("entry added since " + fork, self.tree.errors)
+
+    def test_a_push_on_the_default_branch_whose_commit_before_cannot_be_read_fails(self):
+        self.tree.source(TEST_FILE, "fun example() = Unit\n")
+        head = self.tree.commit()
+        self.tree.git("update-ref", "refs/remotes/origin/main", head)
+        for before in ["0" * 40, "1" * 40]:
+            with self.subTest(before=before):
+                with self.assertRaises(SystemExit):
+                    checker.base_ref_for_event(self.tree.root, "push", {"before": before, "repository": {"default_branch": "main"}})
+
+    def test_other_events_have_no_base_and_fail(self):
+        self.tree.commit()
+        with self.assertRaises(SystemExit):
+            checker.base_ref_for_event(self.tree.root, "workflow_dispatch", {})
 
     def test_a_malformed_baseline_line_stops_the_check(self):
         self.tree.baseline("not a baseline line\n")

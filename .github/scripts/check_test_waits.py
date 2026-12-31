@@ -9,24 +9,36 @@ Scans the Kotlin files under shared/src/*Test/, outside comments and string lite
   reflection      getDeclaredField(...) or privateField(...)
 
 A timed await is read as a whole expression, across lines. Its result counts as used when it is an argument, an
-operand, an assignment or a return value, or the last expression of a lambda whose call is itself used, as in
-assertTrue(withContext(Dispatchers.IO) { latch.await(1, TimeUnit.SECONDS) }). CyclicBarrier's timed await throws
-instead of returning, so it is not counted.
+operand, an assignment or a return value, or the last expression of a lambda passed to a call that returns the
+lambda's value (run, withContext, async and the like, listed in VALUE_LAMBDAS) whose own result is used, as in
+assertTrue(withContext(Dispatchers.IO) { latch.await(1, TimeUnit.SECONDS) }). A lambda passed to anything else,
+such as thread, Thread or launch, drops its value whatever the call's own result is used for. A timed await on a
+name declared as a CyclicBarrier, where that declaration is in scope, throws instead of returning, so it is not
+counted.
 
 Existing occurrences are listed in test_waits_baseline.txt beside this script, one per line as
 path<TAB>kind<TAB>code, where code is the line the occurrence starts on with its indentation removed. A line may
 appear more than once. The check fails on an occurrence the baseline does not list and on a baseline line the tree
-no longer has. With --base-ref it also fails on a baseline line, or a copy of one, that the baseline at that commit
-does not have, so the baseline only ever loses lines. See .agents/skills/renkan-concurrency-tests/SKILL.md for what
-to write instead.
+no longer has. With a base commit it also fails on a baseline line, or a copy of one, that the baseline at that
+commit does not have, so the baseline only ever loses lines. See .agents/skills/renkan-concurrency-tests/SKILL.md
+for what to write instead.
 
   check_test_waits.py                     Checks the repository this script is in against its baseline.
   check_test_waits.py --base-ref REF      Also checks that the baseline lists nothing the baseline at REF does not.
+  check_test_waits.py --github-event      As --base-ref, with the base chosen from the GitHub Actions event:
+                                          a pull request's merge commit is compared with its first parent, the
+                                          base branch; a push with the commit the branch held before it. When
+                                          that commit cannot be read, as after a force push or for a new branch,
+                                          the push is compared with where it left the default branch, and the
+                                          check fails when the push is on the default branch itself, since
+                                          nothing before it is known.
   check_test_waits.py --root DIR          Checks DIR, with DIR/.github/scripts/test_waits_baseline.txt.
   check_test_waits.py --current           Prints what the tree holds in the baseline's format.
 """
 
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
@@ -42,6 +54,12 @@ PATTERNS = (
     ("spin", re.compile(r"\bThread\s*\.\s*onSpinWait\s*\(")),
     ("reflection", re.compile(r"\b(?:getDeclaredField|privateField)\s*\(")),
 )
+ZEROS = re.compile(r"0+")
+# Calls whose result is the value of the lambda they take, so that a lambda's last expression is used when they are.
+VALUE_LAMBDAS = frozenset({
+    "async", "coroutineScope", "let", "run", "runBlocking", "runCatching", "runInterruptible", "supervisorScope",
+    "synchronized", "use", "with", "withContext", "withLock", "withTimeout", "withTimeoutOrNull",
+})
 CYCLIC_BARRIER = re.compile(r"\b(\w+)\s*(?::\s*(?:[\w.]+\.)?CyclicBarrier\b|=\s*(?:[\w.]+\.)?CyclicBarrier\s*\()")
 # What may stand before an expression whose value is then used: an argument, an operand, an assignment or a return.
 USED_BEFORE = re.compile(r"(?:[(\[,=!]|&&|\|\||\?:|\breturn)$")
@@ -191,9 +209,45 @@ def is_used(text, start, end, through_lambda=False, depth=0):
     if opened is None:
         return False
     call = expression_start(text, opened)
-    if call == opened:
+    if call == opened or callee(text, opened) not in VALUE_LAMBDAS:
         return False
     return is_used(text, call, close + 1, through_lambda=True, depth=depth + 1)
+
+
+def callee(text, brace):
+    """The name of the function called with the lambda that opens at [brace], or None if it is not an argument."""
+    i = skip_space_back(text, brace)
+    if i > 0 and text[i - 1] == ")":
+        opened = matching(text, i - 1)
+        if opened is None:
+            return None
+        i = skip_space_back(text, opened)
+    name = re.search(r"(\w+)$", text[:i])
+    return name.group(1) if name else None
+
+
+def declaration_scope(code, at):
+    """The offsets between which a name declared at [at] can be seen: the rest of its block, or a function's body."""
+    i, depth = at - 1, 0
+    while i >= 0:
+        if code[i] in CLOSING:
+            depth += 1
+        elif code[i] in OPENING:
+            if depth == 0:
+                break
+            depth -= 1
+        i -= 1
+    if i < 0:
+        return at, len(code)
+    if code[i] == "{":
+        end = matching(code, i)
+        return at, len(code) if end is None else end
+    if code[i] == "(":
+        close = matching(code, i)
+        body = -1 if close is None else code.find("{", close)
+        end = None if body < 0 else matching(code, body)
+        return at, len(code) if end is None else end
+    return at, len(code)
 
 
 def top_level_arguments(inside):
@@ -216,7 +270,7 @@ def top_level_arguments(inside):
 
 def discarded_timed_awaits(code):
     """The offsets in [code], already blanked, of timed awaits whose result nothing uses."""
-    barriers = set(CYCLIC_BARRIER.findall(code))
+    barriers = [(match.group(1), declaration_scope(code, match.start())) for match in CYCLIC_BARRIER.finditer(code)]
     found = []
     for match in AWAIT.finditer(code):
         open_paren = match.end() - 1
@@ -226,9 +280,12 @@ def discarded_timed_awaits(code):
         arguments = top_level_arguments(code[open_paren + 1 : close_paren])
         if len(arguments) != 2 or not UNIT.fullmatch(arguments[1]):
             continue
-        start = expression_start(code, match.start())
-        receiver = re.findall(r"\w+", code[start : match.start()])
-        if receiver and receiver[-1] in barriers:
+        dot = match.start()
+        if dot > 0 and code[dot - 1] == "?":
+            dot -= 1
+        start = expression_start(code, dot)
+        receiver = re.findall(r"\w+", code[start:dot])
+        if receiver and any(name == receiver[-1] and first <= dot < last for name, (first, last) in barriers):
             continue
         if not is_used(code, start, close_paren + 1):
             found.append(match.start())
@@ -281,6 +338,31 @@ def baseline_at(root, ref):
     raise SystemExit(f"Cannot read {ref}, to compare the baseline with: {shown.stderr.strip()}")
 
 
+def git(root, *arguments):
+    return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, encoding="utf-8")
+
+
+def base_ref_for_event(root, event_name, event):
+    """The commit whose baseline the tree's may only lose lines from, for a GitHub Actions [event_name] and [event]."""
+    if event_name in ("pull_request", "pull_request_target"):
+        return "HEAD^1"
+    if event_name != "push":
+        raise SystemExit(f"No commit to compare the waits baseline with for a {event_name} event.")
+    before = event.get("before") or ""
+    if before and not ZEROS.fullmatch(before) and git(root, "cat-file", "-e", f"{before}^{{commit}}").returncode == 0:
+        return before
+    default = (event.get("repository") or {}).get("default_branch") or "main"
+    merge_base = git(root, "merge-base", "HEAD", f"origin/{default}")
+    head = git(root, "rev-parse", "HEAD")
+    if merge_base.returncode != 0 or merge_base.stdout.strip() == head.stdout.strip():
+        raise SystemExit(
+            f"The commit before this push ({before or 'none'}) cannot be read and the push is already on origin/{default}, "
+            "so nothing shows what the waits baseline held before it. Check that the push removed no waits from the "
+            "check, then run this again once a later push has a readable commit before it."
+        )
+    return merge_base.stdout.strip()
+
+
 def format_entry(entry):
     return "\t".join(entry)
 
@@ -306,7 +388,9 @@ def check(root, baseline_path, base=None, base_ref=None):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
-    parser.add_argument("--base-ref", help="a commit whose baseline this one may only lose lines from")
+    bases = parser.add_mutually_exclusive_group()
+    bases.add_argument("--base-ref", help="a commit whose baseline this one may only lose lines from")
+    bases.add_argument("--github-event", action="store_true", help="choose that commit from the GitHub Actions event")
     parser.add_argument("--current", action="store_true", help="print the tree's occurrences in the baseline's format")
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -315,6 +399,12 @@ def main(argv):
             print(format_entry(entry))
         return 0
     base = None
+    if args.github_event:
+        name = os.environ.get("GITHUB_EVENT_NAME", "")
+        event_path = os.environ.get("GITHUB_EVENT_PATH")
+        event = json.loads(Path(event_path).read_text(encoding="utf-8")) if event_path else {}
+        args.base_ref = base_ref_for_event(root, name, event)
+        print(f"Comparing the waits baseline with {args.base_ref} for the {name} event.", file=sys.stderr)
     if args.base_ref:
         base = baseline_at(root, args.base_ref)
         if base is None:
