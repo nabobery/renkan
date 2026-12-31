@@ -301,11 +301,12 @@ class ReaderSessionTest {
 
     private fun VisiblePage.covers(viewHeight: Float): Boolean = coversRows(maxOf(0f, -top), minOf(height, viewHeight - top))
 
-    /** Whether bands cover the page from [from] to [to], in view pixels from its top, without failures. */
+    private fun VisiblePage.coversAllRows(): Boolean = coversRows(0f, height)
+
     private fun VisiblePage.coversRows(from: Float, to: Float): Boolean {
-        var reached = from
-        for (tile in tiles.sortedBy { it.top }) if (tile.top <= reached + 0.5f) reached = maxOf(reached, tile.top + tile.height)
-        return failure == null && reached >= to - 0.5f
+        var covered = from
+        for (tile in tiles.sortedBy { it.top }) if (tile.top <= covered + 0.5f) covered = maxOf(covered, tile.top + tile.height)
+        return failure == null && covered >= to - 0.5f
     }
 
     private val pages = (0 until 8).map { page(it) }
@@ -758,16 +759,22 @@ class ReaderSessionTest {
         val resources = resources(decoders = 2, tileBytes = 5L shl 19, tileBytesTarget = 1L shl 17)
         val pages = (0 until 8).map { page(it, 800, 1200) }
         val imaging = FakeImaging()
-        val first = session(pages, imaging = imaging, resources = resources)
+        // A visible band admitted without room for it drops the bands decoded ahead of the view. The second page is read once the first view is
+        // shown and the scroll brings its top rows into view, so its visible band is admitted before its bands ahead are decoded.
+        val readSecondPage = CompletableDeferred<Unit>()
+        val first = session(pages, chapterPages = FakePages(held = mapOf("1.png" to readSecondPage)), imaging = imaging, resources = resources)
         val second = session(pages, imaging = imaging, resources = resources)
         try {
             first.setViewport(400, 600)
             first.rendered(600)
-            // Bands ahead decoded beside visible ones are not kept, so moving the view asks for them again once nothing visible waits.
             first.scrollBy(10f)
+            readSecondPage.complete(Unit)
             first.rendered(600)
-            // Nothing signals that the bands ahead are done, so wait until they fill the budget.
-            val filled = withTimeoutOrNull(5_000) { while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5) }
+            val filled = withTimeoutOrNull(5_000) {
+                // The second page shows its first rows, and its bands below them are decoded ahead of the view.
+                first.view.first { it is ReaderView.Showing && it.pages.single { page -> page.number == 2 }.coversAllRows() }
+                while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5)
+            }
             assertNotNull(filled, "Only ${resources.tileBytes.inUse} bytes were decoded, ${resources.tileBytes.peak} at most.")
 
             second.setViewport(400, 600)
@@ -777,6 +784,7 @@ class ReaderSessionTest {
             assertTrue(first.view.value.let { it is ReaderView.Showing && it.pages.all { page -> page.covers(600f) } }, "The first view lost bands it shows.")
             assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
         } finally {
+            readSecondPage.complete(Unit)
             first.close()
             second.close()
         }
