@@ -126,14 +126,12 @@ jobs:
 
       # Kotlin/Native links with 4 threads by default, more than the runner's processors.
       - name: Give Kotlin/Native one thread per processor
-        run: echo "kotlin.native.parallelThreads=$(sysctl -n hw.ncpu)" >> ~/.gradle/gradle.properties
+        run: |
+          mkdir -p ~/.gradle
+          echo "kotlin.native.parallelThreads=$(sysctl -n hw.ncpu)" >> ~/.gradle/gradle.properties
 
       - name: Run the shared tests on Kotlin/Native
         run: ./gradlew --console=plain :shared:iosSimulatorArm64Test "-Prenkan.iosSimulator=$SIMULATOR"
-
-      # The tests run the simulator on their own, so it boots only now, while Xcode builds the app.
-      - name: Start booting the simulator
-        run: xcrun simctl boot "$SIMULATOR"
 
       - name: Build the iOS app
         run: >-
