@@ -72,6 +72,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -1563,8 +1565,8 @@ class SourceControllerTest {
     }
 
     private suspend fun Fixture.awaitOpening(): OpenedTitle {
-        val job = synchronized(checkNotNull(sources.privateField("lock"))) { sources.privateField("opening") as Job }
-        withTimeout(20_000) { job.join() }
+        val opening = checkNotNull(sources.currentOpeningEnd)
+        withTimeout(20_000) { opening() }
         return sources.state.value.browsing!!.opened!!
     }
 
@@ -2558,14 +2560,16 @@ class SourceControllerTest {
                 go.await()
             }
         }
+        val started = TimeSource.Monotonic.markNow()
         sources.add()
         withTimeout(20_000) { adding.await() }
+        val add = assertNotNull(sources.currentOpeningEnd)
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
         until { state -> state.sources.single { it.id == source.id }.standing == SourceStanding.ExtensionDamaged }
         go.complete(Unit)
-        // Nothing says the refused add ended, so give it time to show a question it should not.
-        kotlinx.coroutines.delay(500)
+        // The add's end shares the wait for its start with the half second its end was once watched for.
+        withTimeout(20_500.milliseconds - started.elapsedNow()) { add() }
         val opened = sources.state.value.browsing!!.opened!!
         assertFalse(opened.added)
         assertEquals(1, library.openDatabase().read { it.series() }.size)
