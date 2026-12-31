@@ -323,9 +323,7 @@ class SourceController(
         if (source != null) search.stop()
         forget()
         describing?.cancel()
-        covering.cancel()
-        covering = SupervisorJob(work)
-        covers.forget()
+        forgetCovers()
         mutableState.update {
             it.copy(
                 linkSourceSelection = it.linkSourceSelection.takeIf { source == null },
@@ -1024,6 +1022,13 @@ class SourceController(
             if (refusal != null) say(refusal)
             withContext(NonCancellable) { settle() }
         }
+    }
+
+    /** Ends what is asked for covers and keeps none of them. Called while holding [lock]. */
+    private fun forgetCovers() {
+        covering.cancel()
+        covering = SupervisorJob(work)
+        covers.forget()
     }
 
     /** Stops what is asked for the source browsed before. Called under [lock]. */
