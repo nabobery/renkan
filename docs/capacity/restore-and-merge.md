@@ -261,7 +261,7 @@ One phone, measured with the [normal-heap test build](../../tools/capacity/READM
 | Runs | 5 fresh runs of `restore` and `merge` in all four shapes at 1,000 and 20,000 chapters, 80 in all, every one passing and every log matched to its result |
 | Conditions | Charging over USB, 33–34 °C, thermal status 0 throughout, at least 142 GB free on the data volume |
 
-The phone isn't a disposable test device, so neither batch ran a full disk or a run under heat. This first batch covers restore and merge at 1,000 and 20,000 chapters. Every figure is the worst of the five runs.
+The two December 24 batches used a phone with ample free space and no thermal throttling. This first batch covers restore and merge at 1,000 and 20,000 chapters. Every figure is the worst of the five runs.
 
 | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -313,7 +313,7 @@ Three more batches ran on the same phone on 2026-12-30 from 19:29 to 19:58 UTC, 
 
 The first was a diagnostic batch with the [SQLite profile](../../tools/capacity/README.md#profiling-sqlite): restore and merge in all four shapes at 1,000 and 20,000 chapters, two runs each, 32 runs, all passing. The probe slows the write, so its timings are kept out of the tables above. They are under [where the write spends time](#where-the-write-spends-time).
 
-The second ran restore and merge in all four shapes at 20,000 chapters back to back, five runs each, 40 runs in 9 minutes, all passing. The thermal status stayed 0 throughout: the CPU read 41–46 °C, the skin 33–35 °C and the battery 32–33 °C. This load doesn't make the phone throttle, so no run under throttling was measured. Every figure is the worst of the five runs.
+The second ran restore and merge in all four shapes at 20,000 chapters back to back, five runs each, 40 runs in 9 minutes, all passing. Thermal status stayed at 0 throughout. The CPU read 40–46 °C, the skin 33–35 °C and the battery 32–33 °C. We observed no throttling. Each table entry shows the worst of the five runs in its group.
 
 | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -326,9 +326,11 @@ The second ran restore and merge in all four shapes at 20,000 chapters back to b
 | merge | uniform | 20,000 | 5/5 | merged | 4590 | - | 728 | - | 613 | - | 2275 / 1015 | 23 | 20 | 122 |
 | merge | widetext | 20,000 | 5/5 | merged | 4738 | - | 729 | - | 608 | - | 2324 / 975 | 24 | 21 | 106 |
 
-Every group again fails only the 2 s write and wait gates, by less than in the first batch: writes take 3.8–4.7 s and a save waits up to 4.9 s.
+Individual writes took 3,701–4,738 ms. The slowest write in each group took 3.8–4.7 s. All eight groups missed the 2 s write target. Restores also missed the 2 s targets for a competing save and post-commit publication. The longest save wait was 4,898 ms.
 
-The third merged a 20,000 chapter backup into a library of 2,000 while the data volume was full. A filler in the test package's own storage took the volume to what an app may write, the system then cleared other caches, and the filler was topped up and 9 MiB of it released. The merge started with 9.4 MB free. Its write grew the database from 2.2 MB to 7.7 MB, with a 0.9 MB journal, then ran out of room and ended as `NotApplied`. The library kept afterwards held exactly the earlier import: 20 editions, 2,000 chapters and the 100 local chapters with their bindings, and it passed the integrity and foreign-key checks. Removing the filler left 1.2 GB more free than at the start, because of the caches the system had cleared. The harness checks no free space before a write, so this is the rollback the desktop's 72 MiB check exists to avoid, not a refusal before writing.
+The third batch attempted to merge a 20,000 chapter backup into a library of 2,000 on a nearly full data volume. The test filled its own storage, topped up the filler after Android cleared caches, then released 9 MiB. The harness records usable space before the scenario and evaluates the disk gate from the measured database and journal growth. It doesn't enforce the gate before writing. The gate failed with 9,400,320 bytes free against 44,376,642 bytes needed. The database reached 7.7 MB and the journal 0.9 MB. The merge returned `NotApplied` and the instrumentation run failed.
+
+A separate inspection of the retained 2.2 MB database found one import with 20 editions and 2,000 chapters, plus all 100 local chapters with their bindings. The database passed both the integrity and foreign-key checks. Removing the filler left 1.2 GB more free than at the start. The desktop's 72 MiB check would have refused the write up front.
 
 ### What the results say
 
@@ -353,15 +355,15 @@ On the desktop:
 
 On the phone:
 
-- Every restore and merge at 1,000 and 20,000 chapters completes in all four shapes, and memory is far from any limit. At 20,000 chapters the Java peak is at most 23 MiB of the 256 MiB class, native memory at most 20 MiB, and the process's PSS at most 116 MiB.
-- Every 1,000 chapter run passes every defined gate. Native headroom has no budget yet, so it stays undefined.
-- Every 20,000 chapter restore and merge fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
-- A merge's mixed rescan takes up to 3.0 s and its local-only rescan up to 1.1 s. Neither has a gate.
+- Across all five batches at 20,000 chapters, the highest readings were 23.84 MiB of Java heap (256 MiB class), 20.56 MiB of native memory and 122.20 MiB of PSS. The sustained batch recorded both heap maxima and reached 122.08 MiB of PSS. The SQLite diagnostic batch recorded the highest PSS.
+- In the original matrix, every 1,000 chapter run passed every defined gate. Native headroom has no budget yet, so it stays undefined.
+- In the original matrix and sustained batch, restores and merges completed in all four shapes at 20,000 chapters. Individual restore writes took 3,701–5,006 ms and merge writes took 4,245–5,620 ms. A competing save waited up to 5,807 ms. Only the 2 s write and wait gates failed. The first listing, relist, reopen and a restore's rescan with nothing connected stayed under their gates.
+- Across the 1,000 and 20,000 chapter merges in those batches, the longest mixed rescan took 2,958 ms and the longest local-only rescan took 1,146 ms. Neither has a gate.
 - A cold reopen takes at most 92 ms at 1,000 chapters and 785 ms at 20,000. A rollback into a database that cannot grow past its first title left no rows at 1,000 and 20,000 chapters, and both refusals stop before anything is written.
 - The preview limits refuse every 200,000 chapter restore, merge, rollback and cold run before a write. The highest peaks of those refusals are 46 MiB of Java heap and 173 MiB of PSS.
-- Run back to back for 9 minutes, 20,000 chapter restores and merges wrote in 3.8–4.7 s and still failed only the 2 s gates. The phone stayed at thermal status 0.
-- SQLite's page cache held at most 2.1 MB a connection, its default setting, at every size and shape.
-- A merge that ran out of room on a full data volume left the library as it was before the merge.
+- During 9 minutes of sustained load, individual writes took 3,701–4,738 ms. The phone stayed at thermal status 0.
+- The highest SQLite page cache sample on the library connection was 2,111,975 bytes. Usage could have peaked between samples.
+- The full-disk merge failed. A later inspection found the earlier import and local chapters intact.
 
 All three agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
 
@@ -401,7 +403,7 @@ This profile proposes limits. The desktop app applies its 20,000 chapter cap, an
 
 Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
 
-The emulator rows are emulator results. On the one phone measured, only 1,000 chapters passes every defined gate, with native headroom still undefined, and 20,000 chapters fails only the 2 s write and wait gates. No Android limit is set until the 2 s target is either kept, with a shorter write, or relaxed for phones.
+The emulator rows are emulator results. In the phone's original matrix, restores and merges passed every defined gate at 1,000 chapters. At 20,000 chapters they missed only the 2 s write and wait targets in both the original matrix and the sustained batch. Native headroom remains undefined. No Android limit is set until the 2 s target is either kept, with a shorter write, or relaxed for phones.
 
 ### Desktop limits in use
 
@@ -449,9 +451,10 @@ samples of the library connection's current usage. They can miss spikes, overlap
 and PSS, and say nothing about the phone's cache. The earlier phone runs have no such samples.
 
 On the [phone](#sustained-load-sqlites-cache-and-a-full-disk), the diagnostic batch ran each
-restore and merge twice, in all four shapes, at 1,000 and 20,000 chapters. The probe costs more
-there: diagnostic 20,000 chapter writes took 6.5–19.2 s, against 3.8–4.7 s in the ordinary batch
-that followed. So read the shares, not the totals. Times are the range of the two runs, in ms.
+restore and merge twice, in all four shapes, at 1,000 and 20,000 chapters. Individual writes
+at 20,000 chapters took 6,530–19,209 ms with the probe and 3,701–4,738 ms in the sustained
+batch that followed. Use the diagnostic runs to compare shares of the write time. The table
+shows the range of the two runs in each group, in ms.
 
 | Scenario | Shape | Chapters | Write | Chapter prepares | Chapter steps | Other prepares and steps | COMMIT step | Remainder |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -472,10 +475,12 @@ chapters says preparation is the largest cost the change
 could remove: statement reuse, keeping row checks, receipts and the single atomic write, is the
 change to try next. The 2 s target is still undecided. Android restore and merge remain unavailable.
 
-The largest pager cache reading on the phone was 2,111,975 bytes, in both the write and the
-first listing of every 20,000 chapter run, and 1.50–1.84 MB at 1,000 chapters. That is SQLite's
-default cache of 2,000 KiB per connection, full, and about 400 bytes below the desktop reading.
-The cache is bounded by its setting rather than by the library's size.
+In every 20,000 chapter diagnostic run on the phone, the highest pager cache sample was
+2,111,975 bytes during both the write and the first listing. At 1,000 chapters the highest
+samples ranged from 1.49 to 1.84 MB. The probe samples the library connection every 512
+statements and just before COMMIT. SQLite reports approximate current usage with no high-water
+mark for this counter, so the probe can miss a peak between samples. SQLite's `cache_size`
+suggests a limit. These readings cannot establish that the cache was full.
 
 ### A native reserve
 
@@ -486,7 +491,8 @@ figures, a reserve of **32 MiB** of native memory beside the Java budget would h
 - A process that has only started holds 12–14 MiB of native memory.
 - The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, and a preview the limits
   refused at 200,000 chapters at 30 MiB.
-- SQLite's page cache, at most 2.1 MB a connection, is inside those peaks, which overlap PSS.
+- SQLite page cache usage overlaps native memory and PSS. The highest sample on the library
+  connection was 2,111,975 bytes. Higher usage between samples could have gone unrecorded.
 
 Before encoding it, decide where it applies: a native gate in `tools/capacity/summarize.py`, a
 deduction from what Android gives a restore, or both. It rests on one phone with a 256 MiB class.
