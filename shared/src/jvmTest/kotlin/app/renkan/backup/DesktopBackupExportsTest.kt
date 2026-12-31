@@ -9,7 +9,7 @@ import app.renkan.library.storage.assertReplayed
 import app.renkan.library.storage.exportLimits
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.query
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.library.storage.seed
 import app.renkan.reader.ResourceBudget
 import java.nio.file.FileSystemException
@@ -397,7 +397,7 @@ class DesktopBackupExportsTest {
         val desktop = Desktop(path)
         try {
             val review = desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
-            rawExecute(path, "DELETE FROM chapter_bookmark")
+            desktop.library.rawExecuteBetweenTransactions(path, "DELETE FROM chapter_bookmark")
             assertEquals(ExportStep.Refused(ExportProblem.Changed), desktop.saved(folder.resolve("export.tachibk")))
             assertTrue(names(folder).isEmpty())
             assertNull(desktop.exports.state.value.step.let { it as? ExportStep.Reviewed })
