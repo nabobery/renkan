@@ -494,6 +494,8 @@ Each pull request and each push to `main` run these workflows:
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests and an upgrade between two MSIs that differ only in version, described below | `shared`, `desktopApp`, Gradle files, the workflow or its scripts |
 
+Every Gradle job uses the enhanced cache provider of `gradle/actions/setup-gradle`, which stops the Gradle daemons before it saves, so Windows can save too. Only runs on `main` save the cache; pull requests, tags and other branches restore it without writing. Once the repository has a `GRADLE_ENCRYPTION_KEY` secret (`openssl rand -base64 16`), the cache also keeps Gradle's configuration cache, encrypted with that key. Without the secret the jobs run the same and only rebuild the configuration.
+
 The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the same commit, and writes the SHA-256 of each, the commit and the runner's Windows version and architecture to the job summary. It checks that each MSI installs for the current user: its Property table sets no `ALLUSERS`, the Word Count in its summary information says it needs no elevation, and its Manufacturer is Renkan. It then:
 
 1. Installs 1.0.0, opens it on a new library, and checks that the library has the current schema version.
