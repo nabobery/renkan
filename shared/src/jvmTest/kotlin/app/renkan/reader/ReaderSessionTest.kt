@@ -1264,11 +1264,11 @@ class ReaderSessionTest {
         val resources = resources(decoders = 2, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
         val firstBandChecked = AtomicBoolean()
         val betweenBands = CompletableDeferred<Unit>()
-        val gate = CountDownLatch(1)
+        val gate = Gate("between bands")
         val imaging = FakeImaging(onWorkingBytes = { page ->
             if (page == "0.png" && firstBandChecked.get()) {
                 betweenBands.complete(Unit)
-                gate.await(10, TimeUnit.SECONDS)
+                gate.pass(10.seconds)
             }
         }, during = { decode ->
             if (decode.page == "0.png" && decode.sample == 1) firstBandChecked.set(true)
@@ -1301,7 +1301,7 @@ class ReaderSessionTest {
             val held = assertNotNull(pixels.tryReserve(pixels.capacity - pixels.inUse - resources.limits.tileBytesTarget))
             try {
                 val peak = pixels.peak
-                gate.countDown()
+                gate.open()
                 resources.awaitNoDecoderHeld()
                 assertTrue(second.waitsForOtherWindows())
                 assertEquals(1, imaging.decodes.count { it.page == "0.png" && it.sample == 1 }, "The check decoded another band in line.")
@@ -1310,7 +1310,7 @@ class ReaderSessionTest {
                 held.release()
             }
         } finally {
-            gate.countDown()
+            gate.release()
             first.close()
             second.close()
         }
@@ -1322,13 +1322,13 @@ class ReaderSessionTest {
         val resources = resources(decoders = 1, tileBytes = 4L shl 20, tileBytesTarget = 1L shl 17)
         val read = CompletableDeferred<Unit>()
         val opened = CompletableDeferred<Unit>()
-        val gate = CountDownLatch(1)
+        val gate = Gate("opening 0.png")
         val openings = CopyOnWriteArrayList<String>()
         val imaging = FakeImaging(onOpen = { name, _ ->
             openings += name
             if (name == "0.png") {
                 opened.complete(Unit)
-                gate.await(10, TimeUnit.SECONDS)
+                gate.pass(10.seconds)
             }
         })
         val first = session(listOf(page(0, 560, 1200)), resources = resources)
@@ -1343,7 +1343,7 @@ class ReaderSessionTest {
             withTimeout(5_000) { opened.await() }
             read.complete(Unit)
             withTimeout(5_000) { while (!resources.decoders.isContended) delay(5) }
-            gate.countDown()
+            gate.open()
             second.showing { it.waiting == waitingForOtherWindows }
             resources.awaitNoDecoderHeld()
             assertEquals(listOf("0.png"), openings.toList(), "The queued page opened a decoder while in line.")
@@ -1354,7 +1354,7 @@ class ReaderSessionTest {
             second.rendered(400)
             assertTrue("1.png" in openings)
         } finally {
-            gate.countDown()
+            gate.release()
             first.close()
             second.close()
         }
