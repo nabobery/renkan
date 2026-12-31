@@ -96,6 +96,8 @@ class TitleListing internal constructor(
     val inLibrary: Boolean = false,
     /** The sites the source was allowed to use when it was asked, which a link checks again. */
     val sites: Set<SiteOrigin> = emptySet(),
+    /** For a website, the account its session made the request as, which a link is stored only while it still does. */
+    internal val websiteAccount: AccountToken? = null,
 )
 
 /** The library has another edition titled [title], which may be the same one from elsewhere. */
@@ -196,14 +198,15 @@ class SourceGateway(
         )
     }
 
-    /** The chapters of [title]. Stores nothing. */
-    suspend fun chapters(source: SourceInstanceId, title: ListedTitle, connection: Long? = null): TitleListing = listing(source, title, permission = null, connection).let { found ->
-        TitleListing(
-            found.ticket, found.listing, found.account, found.details,
-            load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) },
-            sites(source),
-        )
-    }
+    /** The chapters of [title]. Stores nothing. [admit] runs once the source is held, before it is asked. */
+    suspend fun chapters(source: SourceInstanceId, title: ListedTitle, connection: Long? = null, admit: suspend () -> Unit = {}): TitleListing =
+        listing(source, title, permission = null, connection, admit = admit).let { found ->
+            TitleListing(
+                found.ticket, found.listing, found.account, found.details,
+                load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) },
+                sites(source), found.websiteAccount,
+            )
+        }
 
     internal suspend fun reviewReconnection(
         title: TitleListing,
@@ -241,6 +244,8 @@ class SourceGateway(
             }
             if (current != link.ticket) throw SourceLinkSourceChangedException()
             if (!writer.remote.siteOrigins(link.source).containsAll(link.sites)) throw SourceLinkSourceChangedException()
+            // An answer of the site may have ended the sign-in the title was found as, which begins no other account.
+            if (link.websiteAccount != null && siteSessions.known(link.source)?.token != link.websiteAccount) throw SourceLinkSourceChangedException()
             write(writer)
         }
     }
@@ -612,6 +617,9 @@ class SourceGateway(
         }
     }
 
+    /** Whether [source] is signed in now, as its open session says without waiting, or null before it was opened. */
+    internal fun knownSignedIn(source: SourceInstanceId): Boolean? = siteSessions.known(source)?.let { !it.cookies.isEmpty }
+
     /** Whether [source] is signed in to any of its sites, as far as its answers said. */
     @Throws(IOException::class)
     suspend fun isSignedIn(source: SourceInstanceId): Boolean = siteSessions.isSignedIn(source)
@@ -905,7 +913,13 @@ class SourceGateway(
         val (account, pin) = accounts.withLock {
             accountOf(source).let { it to if (priority == SourcePriority.Background) Pin(it, currentAccount(source, server).token, server) else null }
         }
-        val asking = suspend { ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, pin = pin, admit = admit) { it.chapters(title) } }
+        // The account a website's session asks as once the source is held, which is the one the answer belongs to.
+        var asked: AccountToken? = null
+        val admitted: suspend () -> Unit = {
+            admit()
+            asked = websites[source]?.session?.token
+        }
+        val asking = suspend { ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, pin = pin, admit = admitted) { it.chapters(title) } }
         // Ending the source for another account fails what it was asked, which then says so.
         val answer = if (pin != null) pinnedTo(source, pin, asking) else asking()
         val listing = try {
@@ -919,7 +933,7 @@ class SourceGateway(
         } catch (failure: IllegalArgumentException) {
             throw refused(failure)
         }
-        return TitleListing(answer.ticket, listing, account, answer.value.details)
+        return TitleListing(answer.ticket, listing, account, answer.value.details, websiteAccount = asked)
     }
 
     /**
@@ -969,7 +983,11 @@ class SourceGateway(
 
     /** Keeps renewed cookies, for which nobody waits. */
     private fun keep(source: SourceInstanceId, session: SiteSession) {
-        if (session.cookies.isEmpty) mutableLostSignIns.update { it + (source to (it[source] ?: 0) + 1) }
+        if (session.cookies.isEmpty) {
+            // What runs may keep what it found as the account that ended, so the next request starts it again.
+            sessions.retire { (it as SourceTicket).sourceId == source }
+            mutableLostSignIns.update { it + (source to (it[source] ?: 0) + 1) }
+        }
         sessions.scope.launch {
             save(session)
             if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
@@ -1047,6 +1065,8 @@ class SourceGateway(
         return SourcePreparation {
             if (pin != null) requirePinnedAccount(instance.id, pin)
             if (load { it.remote.sourceTicket(instance.id) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
+            // Signing in or out meanwhile began another session, which the source starts with next time.
+            if (site != null && siteSessions.known(instance.id) !== site) throw SourceFailure(SourceProblem.Unavailable, notStarted = true)
             SourceStart(active.code, configuration.sourceId, settings, server ?: website(instance.id, checkNotNull(site)))
         }
     }
@@ -1059,8 +1079,9 @@ class SourceGateway(
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }?.let(ServerKey::decode)?.key ?: throw SourceFailure(SourceProblem.SignInNeeded)
 
+    /** The session [source] starts with: one already open, which waits for nothing being stored, or the one kept. */
     private suspend fun siteSession(source: SourceInstanceId): SiteSession = try {
-        siteSessions.open(source)
+        siteSessions.known(source) ?: siteSessions.open(source)
     } catch (failure: SourceSecretsUnavailableException) {
         throw keyStoreFailure(source, failure)
     } catch (failure: IOException) {

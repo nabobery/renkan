@@ -474,7 +474,8 @@ class WebsiteGatewayTest {
         gateway.titles(source, SourceQuery.Popular, 1)
         withTimeout(10.seconds) { deleted.await() }
         assertEquals(emptyMap(), secrets.kept.toMap())
-        assertEquals(1, runner.started.size)
+        // What ran as the sign-in that ended may keep what it found as it, so the next request starts it again.
+        assertEquals(2, runner.started.size)
     }
 
     @Test

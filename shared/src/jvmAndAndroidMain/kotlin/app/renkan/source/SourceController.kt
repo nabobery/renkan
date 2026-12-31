@@ -150,6 +150,10 @@ class SourceController(
 
     /** The account each source of the search was asked as, once its first page was. Guarded by [lock]. */
     private val searchedAs = HashMap<SourceInstanceId, AccountStamp>()
+
+    /** The sources whose ended sign-in the notice names while it is shown, and the notice that names them. Guarded by [lock]. */
+    private var endedSources = emptyList<SourceInstanceId>()
+    private var endedNotice: String? = null
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -189,7 +193,7 @@ class SourceController(
                 seen = now
                 // At once, since what the site shows a person signed out may be all the key store waits for.
                 revalidate()
-                for (source in ended) mutableState.value.sources.firstOrNull { it.id == source }?.let { say(signInEnded(it.name)) }
+                sayEnded(ended)
             }
         }
         // Another account is not the one that found the title, so the visit that was under way ends.
@@ -427,7 +431,30 @@ class SourceController(
      * Ends what was found as an account its source no longer asks as: the visit browsed, which another one replaces or
      * which closes when it showed only a found title, what the search found there, and the link that visit was for.
      */
-    private fun revalidate() = synchronized(lock) { endStale() }.forEach { it() }
+    private fun revalidate() = synchronized(lock) {
+        // Read before the visit is checked, so a sign-in shown as ended has ended what was found as it.
+        val now = mutableState.value.sources.signedInNow()
+        endStale().also { if (now != mutableState.value.sources) mutableState.update { it.copy(sources = now) } }
+    }.forEach { it() }
+
+    /** These, each website signed in as its open session is now, which a later answer of the key store cannot undo. */
+    private fun List<ConfiguredSource>.signedInNow(): List<ConfiguredSource> = map { source ->
+        val website = source.website ?: return@map source
+        val now = gateway.knownSignedIn(source.id) ?: return@map source
+        if (now == website.signedIn) source else source.copy(website = website.copy(signedIn = now))
+    }
+
+    /** Says once that the sign-ins of [ended] ended, with those the notice shown named, but not of one signed in again since. */
+    private fun sayEnded(ended: Set<SourceInstanceId>) = synchronized(lock) {
+        val state = mutableState.value
+        val now = ended.filter { source -> gateway.knownSignedIn(source) != true && state.sources.any { it.id == source } }
+        if (now.isEmpty()) return@synchronized
+        val shown = endedSources.takeIf { endedNotice != null && state.notice == endedNotice }.orEmpty()
+        endedSources = (shown + now).distinct()
+        val notice = signInEnded(endedSources.mapNotNull { source -> state.sources.firstOrNull { it.id == source }?.name })
+        endedNotice = notice
+        say(notice)
+    }
 
     /** Called under [lock]. Returns what to start once it is released. */
     private fun endStale(): List<() -> Unit> {
@@ -441,7 +468,8 @@ class SourceController(
         if (current?.account == null || gateway.isCurrent(current.account)) return emptyList()
         if (mutableState.value.browsing?.titleOnly == true) {
             endBrowsing()
-            return listOf { search.resume() }
+            search.resume()
+            return emptyList()
         }
         return prepareVisit(current.source, current.connection, current.website).map { job -> { job.start() } }
     }
@@ -625,7 +653,12 @@ class SourceController(
             val pending = mutableState.value.link
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val asking = browseAnswer { bound(visit)?.let { asked -> asked to gateway.chapters(browsing.source, title, browsing.connection) } }
+                val asking = browseAnswer {
+                    bound(visit)?.let { asked ->
+                        // Checked again once the source is held, since its site may have ended the sign-in meanwhile.
+                        asked to gateway.chapters(browsing.source, title, browsing.connection) { if (!synchronized(lock) { asked.isLive() }) throw SourceFailure(SourceProblem.Unavailable) }
+                    }
+                }
                 val asked = asking.getOrNull()?.first
                 if (asking.isSuccess && asked == null) return@launch
                 val answer = asking.map { checkNotNull(it).second }
@@ -665,12 +698,15 @@ class SourceController(
     }
 
     override fun retry(visit: Long) {
-        val browsing = mutableState.value.browsing?.takeIf { it.visit == visit } ?: return
-        val title = browsing.opened
-        when {
-            title != null -> if (title.problem != null) open(title.title, visit)
-            browsing.problem != null -> next()
-        }
+        synchronized(lock) {
+            val browsing = mutableState.value.browsing?.takeIf { it.visit == visit } ?: return
+            val title = browsing.opened
+            when {
+                title != null -> null.also { if (title.problem != null) open(title.title, visit) }
+                browsing.problem != null -> prepareNext()
+                else -> null
+            }
+        }?.start()
     }
 
     override fun add(allowSameTitle: Boolean) = request(TitleAction.Add(allowSameTitle))
@@ -960,7 +996,7 @@ class SourceController(
     }
 
     private fun requestFor(pending: PendingSourceLink, listed: TitleListing, shown: SourceLinkCounts) =
-        SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown)
+        SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown, listed.websiteAccount)
 
     private fun SourcesState.readyToLink(source: SourceInstanceId): Boolean =
         sources.any { it.id == source && it.standing == SourceStanding.Ready }
@@ -1045,12 +1081,8 @@ class SourceController(
 
     private suspend fun searched(source: SearchedSource, text: String, page: Int): SearchReply<ListedTitle> {
         val link = linkIn(text)
-        changingKeys.first { source.id !in it }
         val website = mutableState.value.sources.firstOrNull { it.id == source.id }?.website != null
-        val settled = gateway.settledAccount(source.id, website)
-        // Its first page is asked as the account the source asks as once its key is kept, and each later one as that too.
-        val account = synchronized(lock) { searchedAs.getOrPut(source.id) { settled } }
-        if (account != settled) throw SourceFailure(SourceProblem.Unavailable)
+        val account = searchedAccount(source.id, website, currentCoroutineContext()[Job])
         val reply = try {
             if (link == null) {
                 gateway.titles(source.id, SourceQuery.Search(text), page, source.connection).let { SearchReply.Page(it.titles, it.hasMore) }
@@ -1072,6 +1104,23 @@ class SourceController(
             throw SourceFailure(SourceProblem.Unavailable)
         }
         return reply
+    }
+
+    /**
+     * The account the search asks [source] as: the one its first page was asked as, or for that page the one the source
+     * asks as once its key is kept and no other account begins. Only [fetching] while it is the search's binds it.
+     */
+    private suspend fun searchedAccount(source: SourceInstanceId, website: Boolean, fetching: Job?): AccountStamp {
+        while (true) {
+            changingKeys.first { source !in it }
+            val settled = gateway.settledAccount(source, website)
+            synchronized(lock) {
+                // A search that replaced this one ended it, and what it binds belongs to the one that replaced it.
+                if (fetching?.isActive == false) throw CancellationException("The search was replaced.")
+                searchedAs[source]?.let { bound -> return bound.takeIf(gateway::isCurrent) ?: throw SourceFailure(SourceProblem.Unavailable) }
+                if (gateway.isCurrent(settled)) return settled.also { searchedAs[source] = it }
+            }
+        }
     }
 
     private fun ConfiguredSource.titleKey(link: String): String? = ServerSignIn.of(packageName)?.titleKey(server, link)
@@ -1286,6 +1335,9 @@ class SourceController(
         }
         val recovered = recheck?.let { matchesFor(it, sources) }
         val (lookup, after) = synchronized(lock) {
+            // Read before the visit is checked, so a sign-in shown as ended has already ended what was found as it.
+            val shown = sources.signedInNow()
+            val after = endStale()
             val checking = opened?.takeIf { mutableState.value.browsing?.opened?.matchLookup == MatchLookup.Checking }
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
@@ -1305,7 +1357,7 @@ class SourceController(
                         },
                     ))
                 }
-                state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
+                state.copy(loaded = true, available = known.available, unread = false, sources = shown, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }
             // Connected again, turned off or on, given another extension, or allowed another site: the
@@ -1317,7 +1369,7 @@ class SourceController(
                     now.website?.sites.orEmpty().toSet() != visit.sites
                 )
             if (changed) endVisit()
-            checking?.let { afterLookup(it, skipped = it === recheck && recovered == null) } to endStale()
+            checking?.let { afterLookup(it, skipped = it === recheck && recovered == null) } to after
         }
         lookup?.start()
         after.forEach { it() }
@@ -1396,8 +1448,9 @@ class SourceController(
             KeyStoreProblem.Unavailable -> "this device's key store can't be used."
         }
 
-        /** Said once for a sign-in that the site of [source] ended by itself. */
-        fun signInEnded(source: String) = "Your sign-in to $source ended."
+        /** Said once for the sign-ins that the sites of the sources [names] ended by themselves. */
+        fun signInEnded(names: List<String>) =
+            if (names.size == 1) "Your sign-in to ${names.single()} ended." else "Your sign-ins to ${names.dropLast(1).joinToString(", ")} and ${names.last()} ended."
 
         const val BACKUP_CHECK_FAILED = "Renkan couldn't check this title against your backups, so nothing was stored. Try again."
 

@@ -97,6 +97,11 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
 
         val usable: Boolean get() = !closed && !source.ended
 
+        /** Lets nobody take it from now on. Whoever takes its key next ends it and starts another. */
+        fun retire() {
+            closed = true
+        }
+
         suspend fun end() = withContext(NonCancellable) {
             closed = true
             ending.withLock {
@@ -389,6 +394,17 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
 
     /** [trial] that waits for running sources to end and keeps others from starting meanwhile. */
     fun apart(trial: PackageTrial): PackageTrial = PackageTrial { tried, runtime -> alone { trial.run(tried, runtime) } }
+
+    /**
+     * Lets nobody take what runs now any more if [unwanted] says so of its key, while what uses it goes on until the next
+     * start ends it. Waits for nothing, so it can be called while holding a lock.
+     */
+    fun retire(unwanted: (Any) -> Boolean) = synchronized(lock) {
+        running?.takeIf { unwanted(it.key) }?.let {
+            it.retire()
+            changed()
+        }
+    }
 
     /** Ends what runs or starts now if [unwanted] says so of its key, also while it is used, and returns once it ended. */
     suspend fun end(unwanted: suspend (Any) -> Boolean) {

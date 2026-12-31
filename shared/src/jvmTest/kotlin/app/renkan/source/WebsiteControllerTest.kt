@@ -16,6 +16,7 @@ import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.RemoteLinks
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -29,6 +30,8 @@ import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkFixture
+import app.renkan.library.storage.SourceLinkRequest
+import app.renkan.library.storage.SourceLinkSourceChangedException
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.SourceProfileId
 import app.renkan.reader.DesktopPageImaging
@@ -40,7 +43,11 @@ import app.renkan.source.SourceFixture.approveExtension
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -55,13 +62,17 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /** What the person does with a website source, through the real gateway, library and database. */
@@ -97,11 +108,27 @@ class WebsiteControllerTest {
 
         /** Runs once the file of the active version was checked. */
         @Volatile var whenChecked: suspend () -> Unit = {}
+        /** Runs whenever the gateway turns to the library. */
+        @Volatile var beforeLibrary: suspend () -> Unit = {}
+        /** Runs before a link the person confirmed is handed to the gateway's write, and with what came of that write. */
+        @Volatile var beforeLink: suspend () -> Unit = {}
+        @Volatile var afterLink: (Result<*>) -> Unit = {}
         /** The sessions of the gateway the sources run through, which a restart ends. */
         private var sessions = SourceSessions(runner, scope)
-        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, sessions, { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
+        var gateway: SourceGateway = gateway(secrets)
+            private set
+
+        private fun gateway(secrets: SourceSecrets) =
+            SourceGateway({ beforeLibrary(); library.openDatabase() }, sessions, { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
+
+        private val links = object : RemoteLinks {
+            override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T {
+                beforeLink()
+                return runCatching { gateway.linkFrom(link, write) }.also(afterLink).getOrThrow()
+            }
+        }
         private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
-        val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
+        val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, reading, gateway, links)
         @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
         val installed = MutableStateFlow(ExtensionsState(loaded = true))
         private val controllerScope = CoroutineScope(scope.coroutineContext + dispatcher)
@@ -118,7 +145,7 @@ class WebsiteControllerTest {
             sources.close()
             sessions.end { true }
             sessions = SourceSessions(runner, scope)
-            val gateway = SourceGateway({ library.openDatabase() }, sessions, { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
+            gateway = gateway(secrets)
             sources = controller(gateway, secrets)
         }
 
@@ -660,9 +687,12 @@ class WebsiteControllerTest {
         source { it.website!!.signedIn }
         sources.browse(source.id)
         listed()
+        val forgotten = CompletableDeferred<Unit>()
+        secrets.deletedOne = { forgotten.complete(Unit) }
         server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
         sources.list(SourceQuery.Latest)
         source { !it.website!!.signedIn }
+        withTimeout(20_000) { forgotten.await() }
         assertEquals(emptyMap(), secrets.kept.toMap())
     }
 
@@ -812,11 +842,14 @@ class WebsiteControllerTest {
             val listings = AtomicInteger()
             server.titles = { _, _ -> listings.incrementAndGet(); ListedTitles(listOf(ListedTitle("/s/1", "Title")), hasMore = false) }
             dispatcher.hold()
-            endSignIn()
-            // The person browses the source again before the controller hears that the site ended the sign-in.
-            sources.browse(source.id)
-            val begun = visit()
-            dispatcher.release()
+            val begun = try {
+                endSignIn()
+                // The person browses the source again before the controller hears that the site ended the sign-in.
+                sources.browse(source.id)
+                visit()
+            } finally {
+                dispatcher.release()
+            }
             assertEquals("Your sign-in to ${source.name} ended.", notice())
             assertEquals(begun, listed().visit)
             assertEquals(1, listings.get())
@@ -870,18 +903,27 @@ class WebsiteControllerTest {
     }
 
     @Test
-    fun whatTheSearchFoundBeforeAnAnswerEndedTheSignInIsNotOpened() = websiteTest {
-        val source = setUp()
-        signedIn(source)
-        sources.browse(null)
-        sources.search("secret")
-        val result = withTimeout(20_000) { sources.found.first { it.sources.singleOrNull()?.entries?.isNotEmpty() == true } }.sources.single()
+    fun whatTheSearchFoundBeforeAnAnswerEndedTheSignInIsNotOpened() {
+        val dispatcher = CountingDispatcher()
+        websiteTest(dispatcher) {
+            val source = setUp()
+            signedIn(source)
+            sources.browse(null)
+            sources.search("secret")
+            val result = withTimeout(20_000) { sources.found.first { it.sources.singleOrNull()?.entries?.isNotEmpty() == true } }.sources.single()
 
-        endSignIn()
-        source { !it.website!!.signedIn }
-        sources.openFound(result.source, result.entries.single())
-        assertNull(sources.state.value.browsing)
-        withTimeout(20_000) { sources.found.first { it.sources.isEmpty() } }
+            dispatcher.hold()
+            try {
+                endSignIn()
+                // The controller has not heard of it, so the search still shows what it found as the account that ended.
+                assertEquals(result, sources.found.value.sources.single())
+                sources.openFound(result.source, result.entries.single())
+                assertNull(sources.state.value.browsing)
+            } finally {
+                dispatcher.release()
+            }
+            withTimeout(20_000) { sources.found.first { it.sources.isEmpty() } }
+        }
     }
 
     @Test
@@ -905,7 +947,12 @@ class WebsiteControllerTest {
     }
 
     @Test
-    fun searchAskedForWhileASignInIsStoredFindsAsThatAccount() = websiteTest {
+    fun searchAskedForWhileASignInIsStoredFindsAsThatAccount() {
+        val dispatcher = CountingDispatcher()
+        websiteTest(dispatcher) { searchWhileASignInIsStored(dispatcher) }
+    }
+
+    private suspend fun Fixture.searchWhileASignInIsStored(dispatcher: CountingDispatcher) {
         val source = setUp()
         sources.browse(null)
         val storing = CompletableDeferred<Unit>()
@@ -916,6 +963,8 @@ class WebsiteControllerTest {
         withTimeout(20_000) { storing.await() }
         server.titles = { _, _ -> ListedTitles(listOf(ListedTitle(if (access.session.header(site) != null) "/s/private" else "/s/public", "Title")), hasMore = false) }
         sources.search("after")
+        // Nothing says when the search's request begins to wait for the sign-in, but nothing else of the controller runs then.
+        withTimeout(20_000) { while (!dispatcher.isIdle) delay(5) }
         go.complete(Unit)
         val found = withTimeout(20_000) { sources.found.first { it.sources.singleOrNull()?.entries?.isNotEmpty() == true } }.sources.single()
         assertEquals(listOf("/s/private"), found.entries.map(ListedTitle::key))
@@ -1024,10 +1073,13 @@ class WebsiteControllerTest {
         source { it.website!!.signedIn }
         sources.browse(source.id)
         listed()
-        secrets.deleting = { throw IOException("broken") }
+        val tried = CompletableDeferred<Unit>()
+        secrets.deleting = { tried.complete(Unit); throw IOException("broken") }
         server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
         sources.list(SourceQuery.Latest)
         source { !it.website!!.signedIn }
+        withTimeout(20_000) { tried.await() }
+        withTimeout(20_000) { gateway.endedSignIns.first { it > 0 } }
         assertEquals(setOf(source.id), secrets.kept.keys.toSet())
     }
 
@@ -1129,5 +1181,160 @@ class WebsiteControllerTest {
         assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
         assertNull(until { it.link == null }.link)
         chosen.agreement.awaitInvalidation()
+    }
+
+    @Test
+    fun linkConfirmedBeforeAnAnswerEndedTheSignInIsNotStoredAfterIt() {
+        val dispatcher = CountingDispatcher()
+        websiteTest(dispatcher) {
+            val source = setUp()
+            val edition = seedImported(source)
+            signIn = { cookies }
+            sources.signIn(source.id)
+            source { it.website!!.signedIn }
+            val version = withTimeout(20_000) { library.state.first { it.loaded }.listingVersion }
+            sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+            until { it.linkSourceSelection == LinkSourceSelection.Choosing }
+            sources.chooseLinkSource(source.id)
+            sources.open(ListedTitle("/s/1", "Title"), listed().visit)
+            linked()
+            val writing = CompletableDeferred<Unit>()
+            val write = CompletableDeferred<Unit>()
+            val written = CompletableDeferred<Result<*>>()
+            beforeLink = { writing.complete(Unit); write.await() }
+            afterLink = { written.complete(it) }
+            sources.confirmLink()
+            withTimeout(20_000) { writing.await() }
+
+            // The write goes on while the controller has not heard that the site ended the sign-in.
+            dispatcher.hold()
+            val outcome = try {
+                endSignIn()
+                write.complete(Unit)
+                withTimeout(20_000) { written.await() }
+            } finally {
+                dispatcher.release()
+            }
+            assertIs<SourceLinkSourceChangedException>(outcome.exceptionOrNull())
+            assertNull(library.openDatabase().read { it.imports.importedLink(edition) })
+        }
+    }
+
+    @Test
+    fun nothingTheSourceKeptAsTheSignInThatEndedIsListedInTheNextVisit() = websiteTest {
+        val source = setUp()
+        // As an extension that keeps what it listed until it starts again.
+        val kept = ConcurrentHashMap<SourceAccess, ListedTitles>()
+        server.titles = { _, _ ->
+            kept.getOrPut(access) { ListedTitles(listOf(ListedTitle(if (access.session.header(site) != null) "/s/private" else "/s/public", "Title")), hasMore = false) }
+        }
+        val before = signedIn(source)
+        assertEquals(listOf("/s/private"), before.titles.map(ListedTitle::key))
+
+        endSignIn()
+        assertEquals(listOf("/s/public"), listedAfter(before.visit).titles.map(ListedTitle::key))
+    }
+
+    @Test
+    fun sourceIsShownSignedOutAtOnceAndOnlyOnceItsVisitIsOver() = websiteTest {
+        val source = setUp()
+        val before = signedIn(source)
+        val forgotten = CompletableDeferred<Unit>()
+        secrets.deleting = { forgotten.await() }
+        // Started before the sign-in ends, and so sees what is shown first once it has.
+        val signedOut = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { sources.state.first { !it.sources.single().website!!.signedIn } }
+
+        endSignIn()
+        val shown = withTimeout(20_000) { signedOut.await() }
+        assertTrue(shown.browsing!!.visit != before.visit)
+        assertNull(shown.browsing!!.opened)
+        forgotten.complete(Unit)
+    }
+
+    @Test
+    fun searchReplacedWhileItsSessionIsReadAsksNothingAndBindsNothingOfTheOneThatReplacedIt() = websiteTest {
+        val source = setUp()
+        signedIn(source)
+        restart(secrets)
+        source { it.standing == SourceStanding.Ready && it.website!!.signedIn }
+        val reading = CountDownLatch(1)
+        val read = CountDownLatch(1)
+        val armed = AtomicBoolean(true)
+        // Held where cancelling cannot reach it, so the first search goes on once the one that replaces it began.
+        secrets.reading = { if (armed.compareAndSet(true, false)) { reading.countDown(); check(read.await(20, TimeUnit.SECONDS)) } }
+        val cancelledAsked = AtomicBoolean()
+        beforeLibrary = { if (currentCoroutineContext()[Job]?.isCancelled == true) cancelledAsked.set(true) }
+
+        sources.search("secret")
+        assertTrue(withContext(Dispatchers.IO) { reading.await(20, TimeUnit.SECONDS) })
+        sources.search("secret")
+        read.countDown()
+        val found = withTimeout(20_000) { sources.found.first { it.sources.singleOrNull()?.status == PageStatus.Complete } }.sources.single()
+        assertTrue(found.entries.isNotEmpty())
+        assertFalse(cancelledAsked.get())
+        // The account the replacement found as is the one the source asks as, so what it found can be opened.
+        sources.openFound(found.source, found.entries.first())
+        assertNotNull(sources.state.value.browsing)
+    }
+
+    @Test
+    fun titleAskedForWhenAnAnswerEndsTheSignInIsNotAskedAsIt() = websiteTest {
+        val source = setUp()
+        val before = signedIn(source)
+        val asked = CopyOnWriteArrayList<String>()
+        server.chapters = { asked += it.key; ListedChapters(it.title, listOf(ListedChapter("/b/1", "One", 1f))) }
+        val holding = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        val armed = AtomicBoolean(true)
+        // The first thing the opening asks of the library, before it holds the source. Whether the visit ending cancels it or the
+        // check once it holds the source refuses it depends on which comes first.
+        beforeLibrary = { if (armed.compareAndSet(true, false)) { holding.complete(Unit); go.await() } }
+
+        sources.open(before.titles.single(), before.visit)
+        withTimeout(20_000) { holding.await() }
+        endSignIn()
+        go.complete(Unit)
+        assertNull(listedAfter(before.visit).opened)
+        assertEquals(emptyList(), asked)
+    }
+
+    @Test
+    fun retryOfAVisitThatIsOverListsNothing() = websiteTest {
+        val source = setUp()
+        server.titles = { _, _ -> throw SourceFailure(SourceProblem.Failed) }
+        sources.browse(source.id)
+        val failed = until { it.browsing?.let { browsing -> browsing.problem != null && !browsing.loading } == true }.browsing!!
+        sources.browse(source.id)
+        val next = until { it.browsing?.let { browsing -> browsing.visit != failed.visit && browsing.problem != null && !browsing.loading } == true }.browsing!!
+
+        // The visit after also failed, and only its own retry asks again.
+        sources.retry(failed.visit)
+        val after = sources.state.value.browsing!!
+        assertEquals(Triple(next.visit, false, next.problem), Triple(after.visit, after.loading, after.problem))
+        sources.retry(next.visit)
+        assertTrue(sources.state.value.browsing!!.loading)
+    }
+
+    @Test
+    fun signInsThatEndBeforeThePersonReadTheNoticeAreToldTogether() = websiteTest {
+        val first = setUp()
+        val second = library.openDatabase().write {
+            val stored = it.remote.source(first.id)!!
+            it.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), it.activation.record(packageName).active!!.let { active -> SourceOrigin(active.repositoryId!!, active.signer) }, stored.labels.copy(name = "Second"), setOf(site))
+        }
+        sources.setEnabled(SourceInstanceId("none"), true)
+        notice()
+        val names = until { it.sources.size == 2 }.sources.associate { it.id to it.name }
+        signIn = { cookies }
+        for (source in listOf(first.id, second)) {
+            sources.signIn(source)
+            until { state -> state.sources.single { it.id == source }.website!!.signedIn }
+        }
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(emptyList(), hasMore = false) }
+
+        gateway.titles(first.id, SourceQuery.Popular, 1)
+        until { it.notice == "Your sign-in to ${names.getValue(first.id)} ended." }
+        gateway.titles(second, SourceQuery.Popular, 1)
+        until { it.notice == "Your sign-ins to ${names.getValue(first.id)} and ${names.getValue(second)} ended." }
     }
 }
