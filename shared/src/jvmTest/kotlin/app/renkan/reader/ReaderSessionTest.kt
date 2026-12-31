@@ -837,10 +837,11 @@ class ReaderSessionTest {
         val firstHolding = AtomicBoolean()
         val holding = CountDownLatch(1)
         val swept = CountDownLatch(1)
+        val heldUntilSwept = CompletableDeferred<Boolean>()
         resources.beforeHolding = {
             if (firstHolding.compareAndSet(false, true)) {
                 holding.countDown()
-                swept.await(10, TimeUnit.SECONDS)
+                heldUntilSwept.complete(swept.await(10, TimeUnit.SECONDS))
             }
         }
         resources.swept = { swept.countDown() }
@@ -854,6 +855,7 @@ class ReaderSessionTest {
 
             val shown = second.coveredOrFailed(600)
 
+            assertTrue(heldUntilSwept.await(), "The band ahead was registered before the visible band looked for room.")
             assertTrue(shown.pages.all { it.failure == null })
             assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
         } finally {
