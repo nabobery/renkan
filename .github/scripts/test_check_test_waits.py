@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 import check_test_waits as checker
@@ -15,10 +16,11 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 class Tree:
-    """A repository with test sources and a baseline of its own."""
+    """A repository with test sources and a baseline of its own, in [directory]/tree, with room beside it for files it does not hold."""
 
-    def __init__(self, root):
-        self.root = Path(root)
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.root = self.directory / "tree"
         (self.root / ".github/scripts").mkdir(parents=True)
         self.baseline("")
 
@@ -53,7 +55,7 @@ class Tree:
 
     def run_for_event(self, name, event):
         """Runs the check as CI does for a GitHub Actions event [name] whose payload is [event]."""
-        payload = self.root.parent / f"{self.root.name}-event.json"
+        payload = self.directory / "event.json"
         payload.write_text(json.dumps(event), encoding="utf-8")
         saved = {key: os.environ.get(key) for key in ("GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH")}
         os.environ.update(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=str(payload))
@@ -98,6 +100,9 @@ class CheckTestWaitsTest(unittest.TestCase):
             ("timed-await", "val job = scope.launch { release.await(10, TimeUnit.SECONDS) }"),
             ("timed-await", "val worker = Thread { release.await(10, TimeUnit.SECONDS) }"),
             ("timed-await", "check(scope.launch(Dispatchers.IO) { release.await(10, TimeUnit.SECONDS) }.isActive)"),
+            ("timed-await", "val failure = runCatching { latch.await(10, TimeUnit.SECONDS) }.exceptionOrNull()"),
+            ("timed-await", "runCatching { latch.await(10, TimeUnit.SECONDS) }.onFailure { println(it) }"),
+            ("timed-await", "assertTrue(runCatching { latch.await(10, TimeUnit.SECONDS) }.isSuccess)"),
             ("sleep", "val quote = '\"'; Thread.sleep(1)"),
             ("sleep", 'val text = "${name.trim()}"; Thread.sleep(1)'),
             ("reflection", 'val saves = ReaderSession::class.java.getDeclaredField("saves")'),
@@ -125,12 +130,34 @@ class CheckTestWaitsTest(unittest.TestCase):
             "val ok = latch?.await(1, TimeUnit.SECONDS)",
             "assertTrue(holder!!.latch!!.await(1, TimeUnit.SECONDS))",
             "val ok = withLock { latch.await(1, TimeUnit.SECONDS) }",
+            "assertEquals(true, runCatching { latch.await(1, TimeUnit.SECONDS) }.getOrNull())",
+            "val opened = runCatching { latch.await(1, TimeUnit.SECONDS) }.getOrElse { false }",
+            "fun opened(): Boolean = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
+            "fun opened() = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
             "val barrier = CyclicBarrier(2)",
             "barrier.await(10, java.util.concurrent.TimeUnit.SECONDS)",
             "gate.await()",
             "gate.pass(10.seconds)",
         ]) + "\n")
         self.assertEqual([], self.tree.problems())
+
+    def test_a_function_that_drops_its_body_drops_the_await(self):
+        self.tree.source(TEST_FILE, "\n".join([
+            "fun declaredUnit(): Unit = runBlocking { latch.await(10, TimeUnit.SECONDS) }",
+            "",
+            "@Test",
+            "fun aTest() = runBlocking {",
+            "    started.countDown()",
+            "    latch.await(10, TimeUnit.SECONDS)",
+            "}",
+            "",
+            "fun kept(): Boolean = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
+        ]) + "\n")
+        kinds = Counter(code for _, kind, code in checker.occurrences(self.tree.root) if kind == "timed-await")
+        self.assertEqual(Counter({
+            "fun declaredUnit(): Unit = runBlocking { latch.await(10, TimeUnit.SECONDS) }": 1,
+            "latch.await(10, TimeUnit.SECONDS)": 1,
+        }), kinds)
 
     def test_a_barrier_is_exempt_only_where_its_declaration_reaches(self):
         self.tree.source(TEST_FILE, "\n".join([
@@ -159,6 +186,28 @@ class CheckTestWaitsTest(unittest.TestCase):
              f"{TEST_FILE}: new timed-await wait (1x): other.await(1, TimeUnit.SECONDS)"],
             problems,
         )
+
+    def test_a_barrier_exempts_only_a_bare_receiver_its_nearest_declaration_names(self):
+        self.tree.source(TEST_FILE, "\n".join([
+            "class Fixture(val gate: CyclicBarrier) {",
+            "    fun waitFor(gate: CountDownLatch) {",
+            "        gate.await(1, TimeUnit.SECONDS)",
+            "    }",
+            "",
+            "    fun member() {",
+            "        this.gate.await(1, TimeUnit.SECONDS)",
+            "        gate.await(1, TimeUnit.SECONDS)",
+            "    }",
+            "",
+            "    fun other(other: Holder) {",
+            "        val gate = CyclicBarrier(2)",
+            "        gate.await(1, TimeUnit.SECONDS)",
+            "        other.gate.await(2, TimeUnit.SECONDS)",
+            "    }",
+            "}",
+        ]) + "\n")
+        kinds = Counter(code for _, kind, code in checker.occurrences(self.tree.root) if kind == "timed-await")
+        self.assertEqual(Counter({"gate.await(1, TimeUnit.SECONDS)": 1, "other.gate.await(2, TimeUnit.SECONDS)": 1}), kinds)
 
     def test_waits_in_comments_strings_and_other_source_sets_pass(self):
         self.tree.source(TEST_FILE, "\n".join([

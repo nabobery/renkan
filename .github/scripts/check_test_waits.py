@@ -12,9 +12,10 @@ A timed await is read as a whole expression, across lines. Its result counts as 
 operand, an assignment or a return value, or the last expression of a lambda passed to a call that returns the
 lambda's value (run, withContext, async and the like, listed in VALUE_LAMBDAS) whose own result is used, as in
 assertTrue(withContext(Dispatchers.IO) { latch.await(1, TimeUnit.SECONDS) }). A lambda passed to anything else,
-such as thread, Thread or launch, drops its value whatever the call's own result is used for. A timed await on a
-name declared as a CyclicBarrier, where that declaration is in scope, throws instead of returning, so it is not
-counted.
+such as thread, Thread or launch, drops its value whatever the call's own result is used for, and so does a
+runCatching whose Result is asked only whether it failed, or a body of a function declared to return Unit or of a
+test. A timed await on a bare name, or this.name, whose nearest declaration in scope is a CyclicBarrier throws
+instead of returning, so it is not counted.
 
 Existing occurrences are listed in test_waits_baseline.txt beside this script, one per line as
 path<TAB>kind<TAB>code, where code is the line the occurrence starts on with its indentation removed. A line may
@@ -60,7 +61,18 @@ VALUE_LAMBDAS = frozenset({
     "async", "coroutineScope", "let", "run", "runBlocking", "runCatching", "runInterruptible", "supervisorScope",
     "synchronized", "use", "with", "withContext", "withLock", "withTimeout", "withTimeoutOrNull",
 })
-CYCLIC_BARRIER = re.compile(r"\b(\w+)\s*(?::\s*(?:[\w.]+\.)?CyclicBarrier\b|=\s*(?:[\w.]+\.)?CyclicBarrier\s*\()")
+# Members of the Result that runCatching returns which hand back the lambda's value; any other only says whether it threw.
+RESULT_VALUES = frozenset({"getOrDefault", "getOrElse", "getOrNull", "getOrThrow"})
+# A function whose expression body ends just before the "=" this matches up to, with its annotations and return type.
+FUNCTION_BODY = re.compile(
+    r"(?P<head>(?:@\w+(?:\([^()]*\))?\s+|\b(?:private|internal|public|protected|override|open|suspend|inline)\s+)*)"
+    r"\bfun\b[^{};=]*\)\s*(?::\s*(?P<type>[^{};=]+?)\s*)?=$",
+    re.S,
+)
+# A name declared by val or var, or as a parameter.
+DECLARATION = re.compile(r"\b(?:val|var)\s+(\w+)|[(,]\s*(?:(?:val|var)\s+)?(\w+)\s*:(?!:)")
+# What follows a declared name when it is a CyclicBarrier, by its type or what it is set to.
+BARRIER_TYPE = re.compile(r"\s*(?::\s*(?:[\w.]+\.)?CyclicBarrier\b|(?::\s*[\w.<>?]+\s*)?=\s*(?:[\w.]+\.)?CyclicBarrier\s*\()")
 # What may stand before an expression whose value is then used: an argument, an operand, an assignment or a return.
 USED_BEFORE = re.compile(r"(?:[(\[,=!]|&&|\|\||\?:|\breturn)$")
 # What may follow such an expression.
@@ -198,7 +210,7 @@ def is_used(text, start, end, through_lambda=False, depth=0):
     """Whether the value of the expression text[start:end] is used, following a lambda's value out to its call."""
     before = text[: skip_space_back(text, start)]
     if USED_BEFORE.search(before):
-        return True
+        return not returned_from_a_unit_function(before)
     after = text[end:].lstrip()
     if USED_AFTER.search(after) or (not through_lambda and USED_AFTER_DIRECTLY.search(after)):
         return True
@@ -209,9 +221,44 @@ def is_used(text, start, end, through_lambda=False, depth=0):
     if opened is None:
         return False
     call = expression_start(text, opened)
-    if call == opened or callee(text, opened) not in VALUE_LAMBDAS:
+    name = callee(text, opened)
+    if call == opened or name not in VALUE_LAMBDAS:
         return False
+    if name == "runCatching":
+        return result_value_is_used(text, call, close + 1, depth)
     return is_used(text, call, close + 1, through_lambda=True, depth=depth + 1)
+
+
+def returned_from_a_unit_function(before):
+    """Whether [before] ends with the "=" of a function body whose value is dropped: declared Unit, or a test's."""
+    if not before.endswith("=") or before.endswith(("==", "!=", "<=", ">=")):
+        return False
+    function = FUNCTION_BODY.search(before[-2000:])
+    if function is None:
+        return False
+    declared = function.group("type")
+    if declared is not None:
+        return declared.strip() in ("Unit", "kotlin.Unit")
+    return re.search(r"@Test\b", function.group("head")) is not None
+
+
+def result_value_is_used(text, call, end, depth):
+    """Whether the value inside the Result that the runCatching call text[call:end] returns is taken out and used."""
+    member = re.match(r"\s*\??\.\s*(\w+)", text[end:])
+    if member is None:
+        return is_used(text, call, end, through_lambda=True, depth=depth + 1)
+    if member.group(1) not in RESULT_VALUES:
+        return False
+    stop = end + member.end()
+    for bracket in "({":
+        rest = text[stop:]
+        if rest.lstrip()[:1] != bracket:
+            continue
+        closing = matching(text, stop + len(rest) - len(rest.lstrip()))
+        if closing is None:
+            return False
+        stop = closing + 1
+    return is_used(text, call, stop, depth=depth + 1)
 
 
 def callee(text, brace):
@@ -268,9 +315,28 @@ def top_level_arguments(inside):
     return arguments[:-1] if len(arguments) > 1 and not arguments[-1] else arguments
 
 
+def declarations(code):
+    """Each name [code] declares, as (name, first, last, is a CyclicBarrier), where first and last bound its scope."""
+    found = []
+    for match in DECLARATION.finditer(code):
+        group = 1 if match.group(1) else 2
+        first, last = declaration_scope(code, match.start(group))
+        found.append((match.group(group), first, last, BARRIER_TYPE.match(code, match.end(group)) is not None))
+    return found
+
+
+def is_a_barrier(declared, receiver, at):
+    """Whether [receiver], the text before a timed await at [at], names a CyclicBarrier where it stands."""
+    bare = re.fullmatch(r"(?:this\.)?(\w+)\??", re.sub(r"\s+", "", receiver).replace("!!", ""))
+    if bare is None:
+        return False
+    visible = [declaration for declaration in declared if declaration[0] == bare.group(1) and declaration[1] <= at < declaration[2]]
+    return bool(visible) and max(visible, key=lambda declaration: declaration[1])[3]
+
+
 def discarded_timed_awaits(code):
     """The offsets in [code], already blanked, of timed awaits whose result nothing uses."""
-    barriers = [(match.group(1), declaration_scope(code, match.start())) for match in CYCLIC_BARRIER.finditer(code)]
+    declared = declarations(code)
     found = []
     for match in AWAIT.finditer(code):
         open_paren = match.end() - 1
@@ -284,8 +350,7 @@ def discarded_timed_awaits(code):
         if dot > 0 and code[dot - 1] == "?":
             dot -= 1
         start = expression_start(code, dot)
-        receiver = re.findall(r"\w+", code[start:dot])
-        if receiver and any(name == receiver[-1] and first <= dot < last for name, (first, last) in barriers):
+        if is_a_barrier(declared, code[start:dot], dot):
             continue
         if not is_used(code, start, close_paren + 1):
             found.append(match.start())
