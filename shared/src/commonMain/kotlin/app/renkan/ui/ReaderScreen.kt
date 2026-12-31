@@ -20,6 +20,7 @@ import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -61,6 +62,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -178,14 +180,6 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             else -> Unit
         }
     }
-    val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
-    LaunchedEffect(scrolling, reader) {
-        var wasScrolling = false
-        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress ->
-            if (wasScrolling && !inProgress) reader.settle()
-            wasScrolling = inProgress
-        }
-    }
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -220,12 +214,14 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
-        Box(
+        val overlayScroll = rememberScrollState()
+        ReaderViewport(
+            reader, shown?.hides ?: 0,
             Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
-        ) {
+        ) { scrolling ->
             Pages(reader, shown, viewHeight, focus, questionOpen || modeOpen, scrolling, turn, onBack)
             val retry: () -> Unit = {
                 reader.retry()
@@ -233,7 +229,6 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             }
             if (view == ReaderView.Opening) CircularProgressIndicator(Modifier.align(Alignment.Center))
             val failed = view as? ReaderView.Failed
-            val overlayScroll = rememberScrollState()
             val overflows = overlayScroll.canScrollForward || overlayScroll.canScrollBackward
             Column(
                 modifier = Modifier.align(if (failed == null) Alignment.BottomCenter else Alignment.Center)
@@ -289,6 +284,24 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
     }
     if (modeOpen && shown != null) {
         ReadingModeSheet(shown.mode, shown.direction, onChoose = reader::setLayout, close = { modeOpen = false })
+    }
+}
+
+/** Recreate both scrollable inputs with their state so a fling cannot move or settle a restored view. */
+@Composable
+private fun ReaderViewport(reader: ChapterReader, hides: Int, modifier: Modifier, content: @Composable BoxScope.(ScrollableState) -> Unit) {
+    key(reader, hides) {
+        // An animation frame can run before the new hide count reaches composition.
+        fun current() = (reader.view.value as? ReaderView.Showing)?.hides == hides
+        val scrolling = rememberScrollableState { delta -> if (current()) reader.scrollBy(delta) else 0f }
+        LaunchedEffect(scrolling, reader) {
+            var wasScrolling = false
+            snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress ->
+                if (wasScrolling && !inProgress && current()) reader.settle()
+                wasScrolling = inProgress
+            }
+        }
+        Box(modifier) { content(scrolling) }
     }
 }
 

@@ -99,6 +99,32 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun minimizingDuringAContinuousFlingStopsMovementAndSettlementAfterRestore() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        onNodeWithContentDescription("Page 3").performTouchInput { swipeUp(durationMillis = 150) }
+        mainClock.advanceTimeBy(64)
+        val moved = reader.scrolls.size
+        mainClock.advanceTimeByFrame()
+        assertTrue(reader.scrolls.size > moved, "The fling was not moving.")
+        assertEquals(0, reader.settles)
+
+        val restored = reader.scrolls.size
+        reader.view.value = showing.copy(hides = 1)
+        mainClock.advanceTimeBy(2_000)
+        assertEquals(restored, reader.scrolls.size, "The old fling moved the restored window.")
+        assertEquals(0, reader.settles, "The old fling settled after the minimize.")
+
+        mainClock.autoAdvance = true
+        onNodeWithContentDescription("Page 3").performTouchInput { swipeUp() }
+        waitForIdle()
+        assertTrue(reader.scrolls.size > restored)
+        assertTrue(reader.settles > 0)
+    }
+
+    @Test
     fun mouseWheelMovesThroughTheChapterAndSettlesAfterwards() {
         val reader = FakeReader("Ch. 7", showing)
         runComposeUiTest {
