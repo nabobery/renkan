@@ -1,5 +1,6 @@
 package app.renkan.source
 
+import app.renkan.testing.Gate
 import com.sun.net.httpserver.HttpServer
 import eu.kanade.tachiyomi.network.NetworkHelper
 import java.io.IOException
@@ -19,6 +20,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -167,28 +169,34 @@ internal class SourceNetworkTest : SourceNetworkFixture() {
 
     @Test
     fun stalledServerEndsAtTheDeadline() {
-        val release = CountDownLatch(1)
-        respond = { release.await(20, TimeUnit.SECONDS) }
-        val failure = assertFailsWith<IOException> { client(broker(deadline = 300.milliseconds)).newCall(get("/").build()).execute() }
-        assertEquals(SourceProblem.TimedOut, failure.problem())
-        release.countDown()
+        val release = Gate("the stalled response")
+        respond = { release.pass(20.seconds) }
+        try {
+            val failure = assertFailsWith<IOException> { client(broker(deadline = 300.milliseconds)).newCall(get("/").build()).execute() }
+            assertEquals(SourceProblem.TimedOut, failure.problem())
+        } finally {
+            release.open()
+        }
     }
 
     @Test
     fun cancellingReleasesAReadOfABodyThatStalls() {
-        val release = CountDownLatch(1)
-        respond = { it.sendResponseHeaders(200, 0); it.responseBody.write(1); it.responseBody.flush(); release.await(20, TimeUnit.SECONDS) }
-        val call = client().newCall(get("/").build())
-        val reading = CountDownLatch(1)
-        var failure: Throwable? = null
-        val reader = thread {
-            failure = runCatching { call.execute().use { val body = it.body.byteStream(); body.read(); reading.countDown(); body.read() } }.exceptionOrNull()
+        val release = Gate("the stalled body")
+        respond = { it.sendResponseHeaders(200, 0); it.responseBody.write(1); it.responseBody.flush(); release.pass(20.seconds) }
+        try {
+            val call = client().newCall(get("/").build())
+            val reading = CountDownLatch(1)
+            var failure: Throwable? = null
+            val reader = thread {
+                failure = runCatching { call.execute().use { val body = it.body.byteStream(); body.read(); reading.countDown(); body.read() } }.exceptionOrNull()
+            }
+            assertTrue(reading.await(10, TimeUnit.SECONDS))
+            call.cancel()
+            reader.join(5_000)
+            assertTrue(!reader.isAlive, "The read was not released.")
+            assertIs<IOException>(failure)
+        } finally {
+            release.open()
         }
-        assertTrue(reading.await(10, TimeUnit.SECONDS))
-        call.cancel()
-        reader.join(5_000)
-        assertTrue(!reader.isAlive, "The read was not released.")
-        assertIs<IOException>(failure)
-        release.countDown()
     }
 }

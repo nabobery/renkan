@@ -20,7 +20,7 @@ import app.renkan.library.storage.ImportRecord
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
@@ -65,6 +65,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
+import app.renkan.testing.Gate
 
 /**
  * Runs what it is given on [Dispatchers.Default], and tells whether any of it is still waiting to run or running. Between
@@ -328,14 +330,14 @@ class RestoreControllerTest {
     private fun cancellationBarrier(exit: Exit) = fixture {
         val reading = CompletableDeferred<Unit>()
         val cancelling = CompletableDeferred<Unit>()
-        val release = java.util.concurrent.CountDownLatch(1)
+        val release = Gate("the provider's cancellation")
         val w = controller.openWindow { entry ->
             check(entry.claim())
             object : PickedBackup {
                 override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T = suspendCancellableCoroutine { provider ->
                     provider.invokeOnCancellation {
                         cancelling.complete(Unit)
-                        release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                        release.pass(10.seconds)
                     }
                     reading.complete(Unit)
                 }
@@ -362,7 +364,7 @@ class RestoreControllerTest {
             }
             assertTrue(withTimeoutOrNull(2_000) { acquired.await() } != null, "Provider cleanup held the ownership lock")
         } finally {
-            release.countDown()
+            release.open()
             closing.join()
         }
         captured.end()
@@ -1489,7 +1491,7 @@ class RestoreControllerTest {
             val merged = assertIs<RestoreStatus.Imported>(w.mergeResult())
             assertNotEquals(seeded.counts, merged.counts)
             val earlier = seeded.at.toEpochMilliseconds() - 1
-            rawExecute(path, "UPDATE import_receipt SET applied_at = $earlier WHERE mode = 'merge'")
+            library.rawExecuteBetweenTransactions(path, "UPDATE import_receipt SET applied_at = $earlier WHERE mode = 'merge'")
             driver.beforeReceipt = { throw java.io.IOException() }
             starting(library) { starting, _ ->
                 assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)

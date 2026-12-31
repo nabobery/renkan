@@ -95,6 +95,9 @@ class SourceController(
     private var listed = 0
     private var opening: Job? = null
     private var opened: TitleListing? = null
+
+    /** The work of the latest opening of a title or action on it, which a later one replaces without waiting for it. */
+    internal val currentOpening: Job? get() = synchronized(lock) { opening }
     private var failedBackupCheck: TitleListing? = null
 
     private sealed interface TitleAction {

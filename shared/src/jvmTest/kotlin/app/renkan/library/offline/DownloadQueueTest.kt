@@ -17,10 +17,9 @@ import app.renkan.source.DownloadSource
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceProblem
 import app.renkan.source.StreamingFakeSources
+import app.renkan.testing.Gate
 import java.io.IOException
 import java.nio.file.Files
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -548,24 +547,28 @@ class DownloadQueueTest {
         val body = stalled(1)
         respond = { _, index -> if (index == 1) body.image(QueueFixture.IMAGES[1].size.toLong()) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
         val closing = CompletableDeferred<Unit>()
-        val cleanup = CountDownLatch(1)
+        val cleanup = Gate("the download's cleanup")
         onClose {
             closing.complete(Unit)
-            cleanup.await(10, TimeUnit.SECONDS)
+            cleanup.pass(10.seconds)
         }
         enqueue(one)
         val running = start()
-        withTimeout(10.seconds) { body.stalled.await() }
+        try {
+            withTimeout(10.seconds) { body.stalled.await() }
 
-        running.cancel()
-        withTimeout(10.seconds) { closing.await() }
-        val ran = CompletableDeferred<Unit>()
-        scope.launch { queue.stopping(one) { ran.complete(Unit) } }
+            running.cancel()
+            withTimeout(10.seconds) { closing.await() }
+            val ran = CompletableDeferred<Unit>()
+            scope.launch { queue.stopping(one) { ran.complete(Unit) } }
 
-        delay(QueueFixture.QUIET)
-        assertFalse(ran.isCompleted, "the download still holds its opening")
-        cleanup.countDown()
-        withTimeout(10.seconds) { ran.await() }
+            delay(QueueFixture.QUIET)
+            assertFalse(ran.isCompleted, "the download still holds its opening")
+            cleanup.open()
+            withTimeout(10.seconds) { ran.await() }
+        } finally {
+            cleanup.open()
+        }
     }
 
     @Test

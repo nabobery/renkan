@@ -3,6 +3,7 @@ package app.renkan.source
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.testing.Gate
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -25,6 +26,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -118,21 +120,26 @@ class DesktopSourceSecretsTest {
     fun aSignOutDuringARenewalWaitsForItAndWins() = runBlocking {
         val secrets = secrets()
         val loading = CountDownLatch(1)
-        val release = CountDownLatch(1)
+        val release = Gate("the renewal's key")
         store.loading = {
             loading.countDown()
-            release.await(10, TimeUnit.SECONDS)
+            release.pass(10.seconds)
         }
         val renewal = launch(Dispatchers.Default) { secrets.write(one, "renewed") }
-        assertTrue(loading.await(10, TimeUnit.SECONDS))
-        val signOut = launch(Dispatchers.Default) { secrets.delete(one) }
-        delay(200)
-        assertFalse(signOut.isCompleted, "The sign-out waits for the renewal that began first.")
+        try {
+            assertTrue(loading.await(10, TimeUnit.SECONDS))
+            val signOut = launch(Dispatchers.Default) { secrets.delete(one) }
+            delay(200)
+            assertFalse(signOut.isCompleted, "The sign-out waits for the renewal that began first.")
 
-        store.loading = {}
-        release.countDown()
-        renewal.join()
-        signOut.join()
+            store.loading = {}
+            release.open()
+            renewal.join()
+            signOut.join()
+        } finally {
+            store.loading = {}
+            release.open()
+        }
         assertNull(secrets.read(one))
         assertNull(secrets().read(one))
         assertEquals(emptyList(), files())
@@ -311,10 +318,10 @@ class DesktopSourceSecretsTest {
     fun aSecretWithTooManyCharactersIsRefusedBeforeItWaitsOrIsEncoded() = runBlocking {
         val secrets = secrets()
         val loading = CountDownLatch(1)
-        val release = CountDownLatch(1)
+        val release = Gate("the first write's key")
         store.loading = {
             loading.countDown()
-            release.await(10, TimeUnit.SECONDS)
+            release.pass(10.seconds)
         }
         val held = launch(Dispatchers.Default) { secrets.write(one, "secret") }
         try {
@@ -324,7 +331,7 @@ class DesktopSourceSecretsTest {
             assertIs<IOException>(refused, "Counting characters needs neither the lock nor an encoded copy.")
         } finally {
             store.loading = {}
-            release.countDown()
+            release.open()
             held.join()
         }
         assertEquals("secret", secrets.read(one))

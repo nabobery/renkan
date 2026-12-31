@@ -2543,12 +2543,12 @@ class SourceControllerTest {
         }
         sources.add()
         withTimeout(20_000) { adding.await() }
+        val add = assertNotNull(sources.currentOpening)
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
         until { state -> state.sources.single { it.id == source.id }.standing == SourceStanding.ExtensionDamaged }
         go.complete(Unit)
-        // Nothing says the refused add ended, so give it time to show a question it should not.
-        kotlinx.coroutines.delay(500)
+        withTimeout(20_000) { add.join() }
         val opened = sources.state.value.browsing!!.opened!!
         assertFalse(opened.added)
         assertEquals(1, library.openDatabase().read { it.series() }.size)

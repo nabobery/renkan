@@ -17,8 +17,6 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -44,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import app.renkan.testing.Gate
 
 /** Drives the controller with the library's real controller and database, and a scripted network. */
 class RepositoryControllerTest {
@@ -341,12 +340,15 @@ class RepositoryControllerTest {
         for (end in listOf("disable", "remove")) libraryTest { path ->
             app(path) {
                 val id = addWith(one, catalog("app.kept"))
-                val release = CountDownLatch(1)
-                repositories.choose { choices -> choices.also { release.await(30, TimeUnit.SECONDS) } }
-                if (end == "disable") repositories.setEnabled(id, false) else repositories.remove(id)
-                repositories.refresh(id)
-                assertEquals(false, state.of(id)?.refreshing, end)
-                release.countDown()
+                val release = Gate("choosing what to change")
+                repositories.choose { choices -> choices.also { release.pass(30.seconds) } }
+                try {
+                    if (end == "disable") repositories.setEnabled(id, false) else repositories.remove(id)
+                    repositories.refresh(id)
+                    assertEquals(false, state.of(id)?.refreshing, end)
+                } finally {
+                    release.open()
+                }
                 until { it.of(id)?.enabled != true }
                 assertEquals(1, transport.all.size, end)
 

@@ -7,6 +7,7 @@ import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.PickOwners
 import app.renkan.library.storage.CategoryId
 import app.renkan.reader.ResourceBudget
+import app.renkan.testing.Gate
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -26,6 +27,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -397,14 +399,14 @@ class BackupControllerTest {
     private class CancelsSlowly : PickedBackup {
         val reading = CompletableDeferred<Unit>()
         val cancelling = CountDownLatch(1)
-        val release = CountDownLatch(1)
+        val release = Gate("the slow cancellation")
         @Volatile var onCancel: () -> Unit = {}
 
         override suspend fun <T> read(block: suspend (stream: InputStream, size: Long?) -> T): T = suspendCancellableCoroutine { waiting ->
             waiting.invokeOnCancellation {
                 cancelling.countDown()
                 onCancel()
-                release.await(10, TimeUnit.SECONDS)
+                release.pass(10.seconds)
             }
             reading.complete(Unit)
         }
@@ -431,7 +433,7 @@ class BackupControllerTest {
                 }
                 assertNotNull(withTimeoutOrNull(5_000) { others.join() }, "$name holds up the other calls")
             } finally {
-                slow.release.countDown()
+                slow.release.open()
             }
             withTimeout(10_000) { cancelling.join() }
             withTimeout(10_000) { backups.end() }
@@ -451,7 +453,7 @@ class BackupControllerTest {
         )
         for (overlap in overlaps) {
             var opened = 0
-            val slow = CancelsSlowly().apply { release.countDown() }
+            val slow = CancelsSlowly().apply { release.open() }
             val backups = controller(slow, Picked(sample.size.toLong()) { opened++; ByteArrayInputStream(sample) })
             backups.choose()
             withTimeout(10_000) { slow.reading.await() }

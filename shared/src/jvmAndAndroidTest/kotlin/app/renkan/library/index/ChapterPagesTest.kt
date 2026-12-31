@@ -9,6 +9,7 @@ import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageReference
+import app.renkan.testing.Gate
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -18,13 +19,12 @@ import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,6 +34,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /** Reads pages of indexed chapters again through [ChapterPages], as a reader does. */
 class ChapterPagesTest {
@@ -228,11 +229,16 @@ class ChapterPagesTest {
         val bytes = TestZip.archive(large.map { (name, data) -> TestZip.Entry(name, data, TestZip.STORED) })
         val index = LocalChapterIndexer().indexArchive(null, TrackedArchive(bytes)::open)
         val reading = CompletableDeferred<Unit>()
+        // Once a megabyte is read, the read waits until closing closes the archive under it.
+        val closed = Gate("closing the archive")
         val reader = LocalChapterIndexer().archivePages {
-            TrackingChannel(bytes) { channel ->
-                if (channel.bytesRead > 1_000_000) {
-                    reading.complete(Unit)
-                    Thread.sleep(5)
+            val raw = TrackingChannel(bytes) { channel ->
+                if (channel.bytesRead > 1_000_000 && reading.complete(Unit)) closed.pass(5.seconds)
+            }
+            object : SeekableByteChannel by raw {
+                override fun close() {
+                    raw.close()
+                    closed.open()
                 }
             }
         }
@@ -248,6 +254,7 @@ class ChapterPagesTest {
 
         assertTrue(read.await().isFailure)
         assertTrue(runCatching { reader.read(reference(index, 0), Collect()) }.isFailure)
+        closed.open()
     }
 
     /**
@@ -257,7 +264,7 @@ class ChapterPagesTest {
     private class StallingArchive(private val bytes: ByteArray) {
         val opened = AtomicInteger()
         val reading = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
+        val release = Gate("the stalled archive read")
         @Volatile var armed = false
 
         fun open(): SeekableByteChannel {
@@ -265,13 +272,13 @@ class ChapterPagesTest {
             if (opened.incrementAndGet() > 1) return raw
             return object : SeekableByteChannel by raw {
                 override fun read(dst: ByteBuffer): Int {
-                    if (armed && reading.complete(Unit)) release.await(5, TimeUnit.SECONDS)
+                    if (armed && reading.complete(Unit)) release.pass(5.seconds)
                     return raw.read(dst)
                 }
 
                 override fun close() {
                     raw.close()
-                    release.countDown()
+                    release.open()
                 }
             }
         }
@@ -300,7 +307,7 @@ class ChapterPagesTest {
             }
             assertEquals(2, archive.opened.get(), "The archive is opened again once, then kept for later pages.")
         } finally {
-            archive.release.countDown()
+            archive.release.open()
             reader.close()
             blocked.join()
         }
@@ -318,10 +325,10 @@ class ChapterPagesTest {
         val first = async(Dispatchers.Default) { reader.read(reference(index, 1), active) }
         try {
             withTimeout(3_000) { archive.reading.await() }
-            val queued = async(Dispatchers.Default) { reader.read(reference(index, 2), Collect()) }
-            delay(100)
+            // The read runs here until it first waits, which is for the active read's turn.
+            val queued = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { reader.read(reference(index, 2), Collect()) }
             queued.cancelAndJoin()
-            archive.release.countDown()
+            archive.release.open()
 
             first.await()
             assertContentEquals(pages[1].second, active.bytes.toByteArray())
@@ -330,7 +337,7 @@ class ChapterPagesTest {
             assertContentEquals(pages[2].second, next.bytes.toByteArray())
             assertEquals(1, archive.opened.get())
         } finally {
-            archive.release.countDown()
+            archive.release.open()
             reader.close()
         }
     }
