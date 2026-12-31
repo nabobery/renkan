@@ -57,6 +57,7 @@ import app.renkan.source.SourceFixture.listExtension
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -86,6 +87,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -813,25 +815,40 @@ class SourceControllerTest {
     }
 
     @Test
-    fun requestHeldUpBeforeItReachedTheSourceIsNotMadeUnderTheNewKey() = sourcesTest {
-        val source = setUp()
-        val asked = CopyOnWriteArrayList<String>()
-        server.chapters = { asked += it.key; ListedChapters(it.title, emptyList()) }
-        val heldUp = CompletableDeferred<Unit>()
-        val go = CompletableDeferred<Unit>()
-        val reached = CompletableDeferred<Unit>()
-        beforeLibrary = {
-            if (heldUp.complete(Unit)) withContext(NonCancellable) { go.await(); reached.complete(Unit) }
+    fun requestHeldUpBeforeItReachedTheSourceIsNotMadeUnderTheNewKey() {
+        // The open's own job, the one new job that opening a title dispatches on the caller's thread.
+        val dispatched: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+        val opener = AtomicReference<Thread?>()
+        val opening = AtomicReference<Job?>()
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                context[Job]?.let { job -> if (dispatched.add(job) && opener.get() === Thread.currentThread()) opening.set(job) }
+                Dispatchers.Default.dispatch(context, block)
+            }
         }
-        sources.open(ListedTitle("/old", "Old"))
-        withTimeout(20_000) { heldUp.await() }
-        sources.changeKey(source.id, "another-key")
-        withTimeout(20_000) { while (secrets.key(source.id) != "another-key") kotlinx.coroutines.yield() }
-        go.complete(Unit)
-        withTimeout(20_000) { reached.await() }
-        sources.browse(source.id)
-        browsing { it.titles.isNotEmpty() && !it.loading }
-        assertEquals(emptyList(), asked)
+        sourcesTest(dispatcher = dispatcher) {
+            val source = setUp()
+            val asked = CopyOnWriteArrayList<String>()
+            server.chapters = { asked += it.key; ListedChapters(it.title, emptyList()) }
+            val heldUp = CompletableDeferred<Unit>()
+            val go = CompletableDeferred<Unit>()
+            // What setting up left running turns to the library too, so only the open is held.
+            beforeLibrary = {
+                if (currentCoroutineContext()[Job] === opening.get() && heldUp.complete(Unit)) withContext(NonCancellable) { go.await() }
+            }
+            opener.set(Thread.currentThread())
+            sources.open(ListedTitle("/old", "Old"))
+            opener.set(null)
+            withTimeout(20_000) { heldUp.await() }
+            sources.changeKey(source.id, "another-key")
+            withTimeout(20_000) { while (secrets.key(source.id) != "another-key") kotlinx.coroutines.yield() }
+            go.complete(Unit)
+            // Whatever became of it, before browsing again could end it.
+            withTimeout(20_000) { checkNotNull(opening.get()).join() }
+            sources.browse(source.id)
+            browsing { it.titles.isNotEmpty() && !it.loading }
+            assertEquals(emptyList(), asked)
+        }
     }
 
     @Test
