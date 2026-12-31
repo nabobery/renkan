@@ -112,6 +112,18 @@ It allows each further site the source asks for, and logs every step it reached 
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
+### Physical Android checks
+
+On a Nothing Phone (A142), Android 17 (API 37), with WebView 159, the connected suite finished with 116 passes, no failures and two picker tests skipped without folder arguments. Some tests return immediately without their opt-in arguments. The sign-in checks used local pages. A local server reached through USB returned 401 and 403 in successive calls. Only 401 requested sign-in, and only 403 supported a permission refusal. The two bind tests simulated a thrown `SecurityException` and a false return from `bindService`. A real account sign-in remains unchecked.
+
+With TalkBack 17 enabled, a temporary test activity showed the Compose screens with synthetic state. Keyboard focus moved through the grouped source actions and from Back through Sites, Add to library and the first chapter. The title stayed scrolled when the refused-site count changed. The reader offered no Retry for an empty action set and focused Retry when available. The title layout dialog exposed the three layouts and enabled direction choices for paged reading. Canceling Add and Rename by touch returned to Categories. TalkBack focus returned to the heading. With TalkBack off, neither button took keyboard focus on touch dismissal.
+
+The title sent accessibility content changes for a new refusal but none for an identical repeat. Two consecutive, identical repository failures each produced content changes. The logs did not expose the words spoken for these screens. Spoken order and announcement counts still need a listener.
+
+In the debug app the system picker granted access to a folder of three synthetic CBZ chapters. After one file moved, Rescan identified that chapter. Relinking it through the file picker and restarting kept read access to the document and the tree needed by the other two chapters. Moving and relinking the same file again released the previous document grant and preserved the saved place.
+
+In continuous mode an injected short swipe saved a position on page 1. A fling reached page 4. With a simulated drag still down, switching the system rotation to landscape and back preserved the settled position. A subsequent backward scroll changed the resume position without reducing furthest progress. Physical rotation by hand remains unchecked.
+
 ## Helper scripts
 
 `tools/gradle.sh` runs the Gradle wrapper with a JDK 21, offline unless you pass `--online`, with two workers and a plain console. It writes the whole output to a log in `build/gradle-logs/`, prints the failing tasks, compiler errors, test counts and the result, and returns Gradle's own exit status. Arguments reach Gradle unchanged.
