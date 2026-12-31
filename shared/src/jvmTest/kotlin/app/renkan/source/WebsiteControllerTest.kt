@@ -640,6 +640,57 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun coverShownWhileSignedInIsAskedForAgainOnceAnAnswerEndedTheSignIn() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        val asked = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        server.cover = {
+            val signedIn = access.session.header(site) != null
+            asked += signedIn
+            if (signedIn) TestImages.png(30, 40) else TestImages.png(40, 30)
+        }
+        val first = assertNotNull(sources.cover(source.id, "https://manga.example/1.png"))
+        assertEquals(30 to 40, first.width to first.height)
+
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
+        sources.list(SourceQuery.Latest)
+        source { !it.website!!.signedIn }
+        until { it.browsing?.let { browsing -> !browsing.loading && browsing.titles.map(ListedTitle::key) == listOf("/s/2") } == true }
+        val second = assertNotNull(sources.cover(source.id, "https://manga.example/1.png"))
+        assertEquals(40 to 30, second.width to second.height)
+        assertEquals(listOf(true, false), asked)
+    }
+
+    @Test
+    fun coverAskedForWhileSignedInIsDroppedOnceAnAnswerEndedTheSignIn() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.cover = {
+            asked.complete(Unit)
+            answer.await()
+            TestImages.png(30, 40)
+        }
+        val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
+        withTimeout(20_000) { asked.await() }
+
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
+        sources.list(SourceQuery.Latest)
+        source { !it.website!!.signedIn }
+        answer.complete(Unit)
+        assertNull(withTimeout(20_000) { cover.await() })
+    }
+
+    @Test
     fun signInThatAnAnswerEndedIsNoLongerShownAlsoWhenItCannotBeForgotten() = websiteTest {
         val source = setUp()
         signIn = { cookies }

@@ -154,7 +154,13 @@ class SourceController(
                 settle()
             }
         }
-        for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
+        scope.launch(work) { gateway.refusals.drop(1).collect { publish() } }
+        scope.launch(work) {
+            gateway.endedSignIns.drop(1).collect {
+                forgetCoversOfEndedSignIn()
+                publish()
+            }
+        }
         // Another account is not the one that found the title, so the visit that was under way ends.
         scope.launch(work) { gateway.accountsChanged.drop(1).collect { endVisit() } }
     }
@@ -1030,6 +1036,23 @@ class SourceController(
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
+    }
+
+    /**
+     * Forgets the covers of the website source browsed now once it is signed in no more, since they were asked for as the
+     * account it lost. Covers are kept only for the source browsed, so another one has none to forget.
+     */
+    private suspend fun forgetCoversOfEndedSignIn() {
+        val browsed = synchronized(lock) {
+            val source = mutableState.value.browsing?.source
+            source?.takeIf { mutableState.value.sources.firstOrNull { it.id == source }?.website != null }
+        } ?: return
+        val signedIn = try {
+            gateway.isSignedIn(browsed)
+        } catch (_: IOException) {
+            false
+        }
+        if (!signedIn) synchronized(lock) { if (mutableState.value.browsing?.source == browsed) forgetCovers() }
     }
 
     /** Stops what is asked for the source browsed before. Called under [lock]. */
