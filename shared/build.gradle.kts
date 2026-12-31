@@ -131,12 +131,23 @@ kotlin {
     }
 }
 
+// The configuration cache checks this count again on every build, so a cached configuration from a host
+// with another number of processors is not reused.
+abstract class ProcessorCount : ValueSource<Int, ValueSourceParameters.None> {
+    override fun obtain(): Int = Runtime.getRuntime().availableProcessors()
+}
+
 // Test classes run in up to this many JVMs at once, one per processor unless -Prenkan.testForks says otherwise.
 // Gradle's --max-workers caps it too. Each fork keeps Gradle's default test heap.
-val testForks = providers.gradleProperty("renkan.testForks").map(String::toInt)
-    .orElse(Runtime.getRuntime().availableProcessors())
+val testForks = providers.gradleProperty("renkan.testForks")
+    .map { value ->
+        val forks = value.toIntOrNull()
+        require(forks != null && forks >= 1) { "renkan.testForks must be a whole number of at least 1, not '$value'" }
+        forks
+    }
+    .orElse(providers.of(ProcessorCount::class) {})
 tasks.withType<Test>().configureEach {
-    maxParallelForks = testForks.get().also { require(it >= 1) { "renkan.testForks must be at least 1, not $it" } }
+    maxParallelForks = testForks.get()
 }
 
 // One shard of jvmTest: -Prenkan.jvmTestOnly=<file> runs only the classes the file lists, and
@@ -257,11 +268,13 @@ providers.gradleProperty("renkan.realKeychain").orNull?.let { realKeychain ->
     }
 }
 
+// Measurements run in one JVM so other test classes stay off the measured run.
 if (providers.environmentVariable("RENKAN_CAPACITY_SQLITE").isPresent ||
     providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
     providers.environmentVariable("RENKAN_EXPORT_SAMPLES").orNull == "1"
 ) {
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+        maxParallelForks = 1
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }
@@ -271,6 +284,7 @@ if (providers.environmentVariable("RENKAN_CAPACITY_SQLITE").isPresent ||
 if (providers.environmentVariable("RENKAN_AIDOKU_EXPORT_CHAPTERS").isPresent) {
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
         maxHeapSize = "1g"
+        maxParallelForks = 1
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }

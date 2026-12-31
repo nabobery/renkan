@@ -42,13 +42,26 @@ jobs:
 
       # ~/.konan holds the Kotlin/Native compiler, its LLVM and the compiled caches of every
       # library the test binary and the framework link. Building those caches is most of a cold
-      # link. The library versions in the catalog decide what it holds.
+      # link. The Xcode build and the library versions in the catalog decide what it holds.
+      # Kotlin/Native keeps the caches of older library versions beside new ones, so a push to
+      # main that misses the exact key starts empty and saves only what this build compiled.
+      # Pull requests save nothing and may restore the newest entry for this Kotlin and Xcode.
       - name: Name the Kotlin/Native cache
         id: konan
+        env:
+          SAVES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           kotlin=$(sed -n 's/^kotlin = "\(.*\)"$/\1/p' gradle/libs.versions.toml)
           [ -n "$kotlin" ] || { echo "::error::No kotlin version in gradle/libs.versions.toml"; exit 1; }
-          echo "prefix=konan-$RUNNER_OS-$RUNNER_ARCH-$kotlin-" >> "$GITHUB_OUTPUT"
+          xcode=$(xcodebuild -version | awk '/^Build version / { print $3 }')
+          [ -n "$xcode" ] || { echo "::error::xcodebuild -version printed no build version"; exit 1; }
+          prefix="konan-$RUNNER_OS-$RUNNER_ARCH-$kotlin-xcode-$xcode-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          if [ "$SAVES" = true ]; then
+            echo "restore-keys=" >> "$GITHUB_OUTPUT"
+          else
+            echo "restore-keys=$prefix" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore the Kotlin/Native cache
         id: konan-cache
@@ -56,7 +69,7 @@ jobs:
         with:
           path: ~/.konan
           key: ${{ steps.konan.outputs.prefix }}${{ hashFiles('gradle/libs.versions.toml') }}
-          restore-keys: ${{ steps.konan.outputs.prefix }}
+          restore-keys: ${{ steps.konan.outputs.restore-keys }}
 
       - name: Create an iPhone simulator
         id: simulator
@@ -79,14 +92,12 @@ jobs:
 
       # Kotlin/Native links with 4 threads by default, more than the runner's processors.
       - name: Give Kotlin/Native one thread per processor
-        run: echo "kotlin.native.parallelThreads=$(sysctl -n hw.ncpu)" >> ~/.gradle/gradle.properties
+        run: |
+          mkdir -p ~/.gradle
+          echo "kotlin.native.parallelThreads=$(sysctl -n hw.ncpu)" >> ~/.gradle/gradle.properties
 
       - name: Run the shared tests on Kotlin/Native
         run: ./gradlew --console=plain :shared:iosSimulatorArm64Test "-Prenkan.iosSimulator=$SIMULATOR"
-
-      # The tests run the simulator on their own, so it boots only now, while Xcode builds the app.
-      - name: Start booting the simulator
-        run: xcrun simctl boot "$SIMULATOR"
 
       - name: Build the iOS app
         run: >-
