@@ -1239,16 +1239,28 @@ class WebsiteControllerTest {
     fun sourceIsShownSignedOutAtOnceAndOnlyOnceItsVisitIsOver() = websiteTest {
         val source = setUp()
         val before = signedIn(source)
+        sources.open(before.titles.single(), before.visit)
+        assertNotNull(until { it.browsing?.opened?.chapters != null }.browsing!!.opened)
         val forgotten = CompletableDeferred<Unit>()
         secrets.deleting = { forgotten.await() }
+        // What the next visit lists waits, so nothing listed signed out can stand in for what the visit before showed.
+        val listing = CompletableDeferred<Unit>()
+        val listed = CompletableDeferred<Unit>()
+        server.titles = { _, _ -> listing.complete(Unit); listed.await(); ListedTitles(listOf(ListedTitle("/s/public", "Public")), hasMore = false) }
         // Started before the sign-in ends, and so sees what is shown first once it has.
         val signedOut = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { sources.state.first { !it.sources.single().website!!.signedIn } }
 
-        endSignIn()
-        val shown = withTimeout(20_000) { signedOut.await() }
-        assertTrue(shown.browsing!!.visit != before.visit)
-        assertNull(shown.browsing!!.opened)
-        forgotten.complete(Unit)
+        try {
+            endSignIn()
+            val shown = withTimeout(20_000) { signedOut.await() }.browsing!!
+            assertTrue(shown.visit != before.visit)
+            assertNull(shown.opened)
+            assertEquals(emptyList(), shown.titles)
+            withTimeout(20_000) { listing.await() }
+        } finally {
+            listed.complete(Unit)
+            forgotten.complete(Unit)
+        }
     }
 
     @Test
@@ -1311,8 +1323,16 @@ class WebsiteControllerTest {
         sources.retry(failed.visit)
         val after = sources.state.value.browsing!!
         assertEquals(Triple(next.visit, false, next.problem), Triple(after.visit, after.loading, after.problem))
-        sources.retry(next.visit)
-        assertTrue(sources.state.value.browsing!!.loading)
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.titles = { _, _ -> asked.complete(Unit); answer.await(); throw SourceFailure(SourceProblem.Failed) }
+        try {
+            sources.retry(next.visit)
+            withTimeout(20_000) { asked.await() }
+            assertTrue(sources.state.value.browsing!!.loading)
+        } finally {
+            answer.complete(Unit)
+        }
     }
 
     @Test
@@ -1360,5 +1380,54 @@ class WebsiteControllerTest {
         assertEquals(listOf("/s/public"), listedAfter(begun).titles.map(ListedTitle::key))
         assertTrue(runner.started.size - before >= 2)
         assertFalse(runner.started[before].alive)
+    }
+
+    @Test
+    fun signInThatEndedWhileAnotherWasStoredIsNotSaidToHaveEndedOnceThatOneIs() = websiteTest {
+        val source = setUp()
+        signedIn(source)
+        val before = access
+        val storing = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        secrets.keeping = { storing.complete(Unit); go.await() }
+        signIn = { SiteCookies.signedIn(mapOf(site to "session=two")) }
+        sources.signIn(source.id)
+        withTimeout(20_000) { storing.await() }
+
+        // The source as it ran before answers meanwhile, and that ends the sign-in it ran as.
+        try {
+            assertTrue(before.renew(site, "session", null))
+            until { it.notice == "Your sign-in to ${source.name} ended." }
+            source { !it.website!!.signedIn }
+        } finally {
+            go.complete(Unit)
+        }
+        source { it.website!!.signedIn }
+        assertNull(sources.state.value.notice)
+    }
+
+    @Test
+    fun noticeOfEndedSignInsLeavesOutOneSignedInAgainSince() = websiteTest {
+        val first = setUp()
+        val second = library.openDatabase().write {
+            val stored = it.remote.source(first.id)!!
+            it.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), it.activation.record(packageName).active!!.let { active -> SourceOrigin(active.repositoryId!!, active.signer) }, stored.labels.copy(name = "Second"), setOf(site))
+        }
+        sources.setEnabled(SourceInstanceId("none"), true)
+        notice()
+        val names = until { it.sources.size == 2 }.sources.associate { it.id to it.name }
+        signIn = { cookies }
+        for (source in listOf(first.id, second)) {
+            sources.signIn(source)
+            until { state -> state.sources.single { it.id == source }.website!!.signedIn }
+        }
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(emptyList(), hasMore = false) }
+        gateway.titles(first.id, SourceQuery.Popular, 1)
+        until { it.notice == "Your sign-in to ${names.getValue(first.id)} ended." }
+
+        // Signed in again while the notice still names it, then the other one's sign-in ends.
+        gateway.signIn(first.id, first.connection, cookies)
+        gateway.titles(second, SourceQuery.Popular, 1)
+        assertEquals("Your sign-in to ${names.getValue(second)} ended.", until { it.notice?.contains(names.getValue(second)) == true }.notice)
     }
 }

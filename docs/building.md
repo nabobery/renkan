@@ -427,6 +427,7 @@ If you choose **Use new pages**, Renkan can release the earlier copy once the ne
 - Renkan deletes everything the sign-in page stored on the device before and after each use. A web view that is too old for that shows no page: update Android System WebView or Chrome in your app store, then try again. You can go on reading without signing in.
 - If the app ends while the sign-in page is open, Renkan stores no sign-in and removes what the page kept the next time it starts.
 - A website that no longer accepts how you are signed in offers **Sign in again…**. **Sign out** deletes the cookies. Each source has its own.
+- When a website ends your sign-in by itself, Renkan says so once and shows the source signed out. What you were browsing there goes: the source lists its popular titles again as you are now, a title you had open closes, and a title you opened from a search of all sources goes back to that search, without the source's results. Renkan does not link a title it found before the sign-in ended.
 - A website you allowed can learn what you search for and read there, and can tell the extension who is signed in.
 
 ### What website sources cannot do

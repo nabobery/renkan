@@ -339,6 +339,8 @@ class SourceController(
             } finally {
                 changingKeys.update { it - source }
             }
+            // An answer of the sign-in before may have ended it while this one was stored.
+            synchronized(lock) { reconcileEnded() }
             null
         }
     }
@@ -446,12 +448,34 @@ class SourceController(
 
     /** Says once that the sign-ins of [ended] ended, with those the notice shown named, but not of one signed in again since. */
     private fun sayEnded(ended: Set<SourceInstanceId>) = synchronized(lock) {
-        val state = mutableState.value
-        val now = ended.filter { source -> gateway.knownSignedIn(source) != true && state.sources.any { it.id == source } }
+        val now = ended.filter(::hasEnded)
         if (now.isEmpty()) return@synchronized
-        val shown = endedSources.takeIf { endedNotice != null && state.notice == endedNotice }.orEmpty()
-        endedSources = (shown + now).distinct()
-        val notice = signInEnded(endedSources.mapNotNull { source -> state.sources.firstOrNull { it.id == source }?.name })
+        showEnded((shownEnded().filter(::hasEnded) + now).distinct())
+    }
+
+    /** Takes from the notice shown the sources signed in again since, and the notice itself once none is left. Called under [lock]. */
+    private fun reconcileEnded() {
+        val shown = shownEnded()
+        val still = shown.filter(::hasEnded)
+        if (still == shown) return
+        if (still.isNotEmpty()) return showEnded(still)
+        val notice = endedNotice
+        endedSources = emptyList()
+        endedNotice = null
+        mutableState.update { if (it.notice == notice) it.copy(notice = null) else it }
+    }
+
+    /** The sources the notice shown names as signed out, or none while it shows another. Called under [lock]. */
+    private fun shownEnded(): List<SourceInstanceId> = endedSources.takeIf { endedNotice != null && mutableState.value.notice == endedNotice }.orEmpty()
+
+    /** Whether [source] is still shown and its open session has no sign-in. Called under [lock]. */
+    private fun hasEnded(source: SourceInstanceId): Boolean = gateway.knownSignedIn(source) != true && mutableState.value.sources.any { it.id == source }
+
+    /** Says that the sign-ins of [sources] ended. Called under [lock]. */
+    private fun showEnded(sources: List<SourceInstanceId>) {
+        val shown = mutableState.value.sources
+        val notice = signInEnded(sources.mapNotNull { source -> shown.firstOrNull { it.id == source }?.name })
+        endedSources = sources
         endedNotice = notice
         say(notice)
     }
