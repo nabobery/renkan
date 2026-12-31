@@ -1958,7 +1958,8 @@ class LibraryController internal constructor(
 
     private fun showReaders(listed: Listing) {
         for (owner in outsideReaders()) {
-            owner.edition.value = listed.unlisted[owner.outside]?.withAvailability()?.withLayoutRequest()
+            val listedEdition = listed.unlisted[owner.outside]?.withAvailability()
+            owner.edition.update { listedEdition?.withLayoutRequest() }
         }
     }
 

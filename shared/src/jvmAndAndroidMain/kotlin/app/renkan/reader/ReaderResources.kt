@@ -83,6 +83,7 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
      */
     private class Claim(var visible: Long, var needs: Long) {
         var place: Place? = null
+        var mayHoldBands = false
     }
 
     /** One wait of [session] in the line, which only that wait can end. */
@@ -218,12 +219,33 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     }
 
     /**
+     * Runs first in [holdsBands], with the lock of the session it is given held, before that session
+     * counts as holding bands. Does nothing unless a test sets it.
+     */
+    @Volatile
+    internal var beforeHolding: (ReaderSession) -> Unit = {}
+
+    /**
+     * Runs after each pass of [makeRoomForVisible] over the sessions holding bands. Does nothing
+     * unless a test sets it.
+     */
+    @Volatile
+    internal var swept: () -> Unit = {}
+
+    internal fun holdsBands(session: ReaderSession) {
+        beforeHolding(session)
+        synchronized(room) { claims.getValue(session).mayHoldBands = true }
+    }
+
+    /**
      * Until cancelled, while a visible band of [waiting] waits for room: now and at every change of
      * [roomChanges], every other session drops the bands it holds outside its view.
      */
     internal suspend fun makeRoomForVisible(waiting: ReaderSession) {
         roomChanges.collect {
-            for (session in synchronized(room) { claims.keys.toList() }) if (session !== waiting) session.dropBandsOutsideView()
+            val holding = synchronized(room) { claims.mapNotNull { (session, claim) -> session.takeIf { claim.mayHoldBands } } }
+            for (session in holding) if (session !== waiting) session.dropBandsOutsideView()
+            swept()
         }
     }
 

@@ -71,6 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.AfterTest
@@ -315,11 +316,14 @@ class ReaderSessionTest {
     private suspend fun ReaderSession.offeringRetry(): ReaderView.Showing =
         showing { ReaderAction.Retry in it.problem?.actions.orEmpty() }
 
-    private fun VisiblePage.covers(viewHeight: Float): Boolean {
-        var from = maxOf(0f, -top)
-        val to = minOf(height, viewHeight - top)
-        for (tile in tiles.sortedBy { it.top }) if (tile.top <= from + 0.5f) from = maxOf(from, tile.top + tile.height)
-        return failure == null && from >= to - 0.5f
+    private fun VisiblePage.covers(viewHeight: Float): Boolean = coversRows(maxOf(0f, -top), minOf(height, viewHeight - top))
+
+    private fun VisiblePage.coversAllRows(): Boolean = coversRows(0f, height)
+
+    private fun VisiblePage.coversRows(from: Float, to: Float): Boolean {
+        var covered = from
+        for (tile in tiles.sortedBy { it.top }) if (tile.top <= covered + 0.5f) covered = maxOf(covered, tile.top + tile.height)
+        return failure == null && covered >= to - 0.5f
     }
 
     private val pages = (0 until 8).map { page(it) }
@@ -772,16 +776,22 @@ class ReaderSessionTest {
         val resources = resources(decoders = 2, tileBytes = 5L shl 19, tileBytesTarget = 1L shl 17)
         val pages = (0 until 8).map { page(it, 800, 1200) }
         val imaging = FakeImaging()
-        val first = session(pages, imaging = imaging, resources = resources)
+        // A visible band admitted without room for it drops the bands decoded ahead of the view. The second page is read once the first view is
+        // shown and the scroll brings its top rows into view, so its visible band is admitted before its bands ahead are decoded.
+        val readSecondPage = CompletableDeferred<Unit>()
+        val first = session(pages, chapterPages = FakePages(held = mapOf("1.png" to readSecondPage)), imaging = imaging, resources = resources)
         val second = session(pages, imaging = imaging, resources = resources)
         try {
             first.setViewport(400, 600)
             first.rendered(600)
-            // Bands ahead decoded beside visible ones are not kept, so moving the view asks for them again once nothing visible waits.
             first.scrollBy(10f)
+            readSecondPage.complete(Unit)
             first.rendered(600)
-            // Nothing signals that the bands ahead are done, so wait until they fill the budget.
-            val filled = withTimeoutOrNull(5_000) { while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5) }
+            val filled = withTimeoutOrNull(5_000) {
+                // The second page shows its first rows, and its bands below them are decoded ahead of the view.
+                first.view.first { it is ReaderView.Showing && it.pages.single { page -> page.number == 2 }.coversAllRows() }
+                while (resources.tileBytes.inUse < 1_800_000 || resources.tileBytes.isContended) delay(5)
+            }
             assertNotNull(filled, "Only ${resources.tileBytes.inUse} bytes were decoded, ${resources.tileBytes.peak} at most.")
 
             second.setViewport(400, 600)
@@ -791,6 +801,7 @@ class ReaderSessionTest {
             assertTrue(first.view.value.let { it is ReaderView.Showing && it.pages.all { page -> page.covers(600f) } }, "The first view lost bands it shows.")
             assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
         } finally {
+            readSecondPage.complete(Unit)
             first.close()
             second.close()
         }
@@ -1704,6 +1715,49 @@ class ReaderSessionTest {
         assertReleased(resources)
     }
 
+    /**
+     * A's first band is one it decodes ahead while the read of its visible page is held. B's visible band starts to wait,
+     * and looks for sessions holding bands, as A's decoding finishes, which A must see or be seen by. Each page is one band
+     * of 960,000 bytes, and B's decoding also works with 4.5 MB, which fits the 6 MB budget only without A's band.
+     */
+    @Test
+    fun bandDecodedAheadAsAVisibleBandOfAnotherSessionStartsToWaitGivesWayToIt() = runBlocking {
+        val band = 400L * 600 * 4
+        val resources = resources(decoders = 2, tileBytes = 6_000_000, tileBytesTarget = band)
+        val readVisible = CompletableDeferred<Unit>()
+        val firstHolding = AtomicBoolean()
+        val holding = CountDownLatch(1)
+        val swept = CountDownLatch(1)
+        val heldUntilSwept = CompletableDeferred<Boolean>()
+        resources.beforeHolding = {
+            if (firstHolding.compareAndSet(false, true)) {
+                holding.countDown()
+                heldUntilSwept.complete(swept.await(10, TimeUnit.SECONDS))
+            }
+        }
+        resources.swept = { swept.countDown() }
+        val first = session(listOf(page(0, 400, 600), page(1, 400, 600)), chapterPages = FakePages(held = mapOf("0.png" to readVisible)), resources = resources)
+        val second = session(listOf(page(0, 400, 600)), chapterPages = FakePages(wholeImageBytes = 4_500_000), resources = resources)
+        try {
+            first.setViewport(400, 600)
+            assertTrue(withContext(Dispatchers.IO) { holding.await(5, TimeUnit.SECONDS) }, "The band ahead was never decoded.")
+            second.setViewport(400, 600)
+            assertTrue(withContext(Dispatchers.IO) { swept.await(5, TimeUnit.SECONDS) }, "The visible band never waited for room.")
+
+            val shown = second.coveredOrFailed(600)
+
+            assertTrue(heldUntilSwept.await(), "The band ahead was registered before the visible band looked for room.")
+            assertTrue(shown.pages.all { it.failure == null })
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            swept.countDown()
+            readVisible.complete(Unit)
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
     @Test
     fun decodingReservesTheBytesTheDecoderWorksWithUntilTheBandIsReady() = runBlocking {
         val resources = resources(ReaderLimits.Desktop)
@@ -1956,6 +2010,54 @@ class ReaderSessionTest {
             stripRead.complete(Unit)
             session.close()
             elsewhere.release()
+        }
+        assertReleased(resources)
+    }
+
+    /**
+     * A page 400 × 3000 in bands of 100 rows, opened three quarters down a view 400 × 600, which keeps rows 1950 to
+     * 3000 decoded. Moved back 450 rows, the view needs the band from row 1800 while rows 2400 to 3000 lie ahead of it.
+     */
+    private val tallPage = listOf(page(0, 400, 3000))
+    private val threeQuartersDown = PageAnchor(PageId("p0"), 0.75)
+    private val hundredRows = 400L * 100 * 4
+
+    @Test
+    fun bandsDecodedAheadStayWhenABandComesIntoViewWithRoomForIt() = runBlocking {
+        val resources = resources(tileBytesTarget = hundredRows)
+        val imaging = FakeImaging()
+        val session = session(tallPage, start = threeQuartersDown, imaging = imaging, resources = resources)
+        try {
+            session.setViewport(400, 600)
+            session.showing { it.pages.single().coversRows(1950f, 3000f) }
+            assertEquals(-450f, session.scrollBy(-450f))
+
+            val shown = session.showing { it.pages.single().coversRows(1500f, 2400f) }.pages.single()
+            assertTrue(shown.coversRows(2400f, 3000f), "Bands decoded ahead were dropped: ${shown.tiles.map { it.top to it.bottom }}")
+            assertEquals(imaging.decodes.size, imaging.decodes.distinctBy { it.top }.size, "A band was decoded twice.")
+        } finally {
+            session.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun bandsDecodedAheadGiveWayToABandThatComesIntoViewWithoutRoomForIt() = runBlocking {
+        val resources = resources(tileBytes = 16 * hundredRows, tileBytesTarget = hundredRows)
+        val session = session(tallPage, start = threeQuartersDown, resources = resources)
+        var elsewhere: ResourceBudget.Reservation? = null
+        try {
+            session.setViewport(400, 600)
+            session.showing { it.pages.single().coversRows(1950f, 3000f) }
+            elsewhere = assertNotNull(resources.tileBytes.tryReserve(resources.tileBytes.capacity - resources.tileBytes.inUse))
+            assertEquals(-450f, session.scrollBy(-450f))
+
+            val shown = session.showing { it.pages.single().coversRows(1500f, 2400f) }.pages.single()
+            assertTrue(shown.tiles.all { it.bottom <= 2400f }, "Bands decoded ahead kept their room: ${shown.tiles.map { it.top to it.bottom }}")
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            session.close()
+            elsewhere?.release()
         }
         assertReleased(resources)
     }
@@ -3472,7 +3574,9 @@ class ReaderSessionTest {
 
     @Test
     fun pageEndingLessThanHalfARowIntoTheViewStillNeedsItsBandsWithoutFailing() = runBlocking {
-        val imaging = FakeImaging().apply { failing = { it.page == "0.png" && it.bottom == 1536 } }
+        val lastBand = CountDownLatch(1)
+        val imaging = FakeImaging(during = { if (it.page == "0.png" && it.bottom == 1536) lastBand.await(10, TimeUnit.SECONDS) })
+            .apply { failing = { it.page == "0.png" && it.bottom == 1536 } }
         val saves = Saves()
         val session = session(listOf(page(0, 1024, 1536), page(1, 4096, 3071)), imaging = imaging, resources = resources(ReaderLimits.Android), saves = saves)
         try {
@@ -3480,9 +3584,14 @@ class ReaderSessionTest {
             session.coveredOrFailed(768)
             session.scrollBy(2_000f)
             session.settle()
-            assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
+            // The first page draws no row at the end, so its last band decodes only as one near the view, and a frame
+            // drawn before that decode fails may complete the chapter. The failure is what this test is about.
+            lastBand.countDown()
+            session.showing { it.pages.first().number == 1 && it.pages.first().failure != null }
             assertTrue(imaging.decodes.any { imaging.failing(it) }, "The first page's last band never failed to decode.")
+            assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
         } finally {
+            lastBand.countDown()
             session.close()
         }
     }
