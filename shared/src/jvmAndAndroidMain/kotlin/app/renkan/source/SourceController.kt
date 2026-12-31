@@ -13,6 +13,7 @@ import app.renkan.discovery.SourceSearch
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
 import app.renkan.library.SourceLinkOutcome
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkOffer
 import app.renkan.library.storage.SourceLinkRefusal
@@ -134,6 +135,9 @@ class SourceController(
     /** What asks for the covers of the source browsed. */
     private var covering = SupervisorJob(work)
 
+    /** The website account of the source browsed as its covers were last asked for again, if known. Guarded by [lock]. */
+    private var coversAccount: AccountToken? = null
+
     /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
     private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
 
@@ -154,11 +158,18 @@ class SourceController(
                 settle()
             }
         }
-        scope.launch(work) { gateway.refusals.drop(1).collect { publish() } }
+        for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
+        // Covers shown as an account that an answer took away are asked for again.
         scope.launch(work) {
-            gateway.endedSignIns.drop(1).collect {
-                forgetCoversOfEndedSignIn()
-                publish()
+            gateway.siteAccounts.drop(1).collect {
+                synchronized(lock) {
+                    val browsed = mutableState.value.browsing?.source ?: return@synchronized
+                    val now = gateway.knownSiteAccount(browsed)
+                    if (now != coversAccount) {
+                        coversAccount = now
+                        show { it.copy(coverRound = it.coverRound + 1) }
+                    }
+                }
             }
         }
         // Another account is not the one that found the title, so the visit that was under way ends.
@@ -330,6 +341,7 @@ class SourceController(
         forget()
         describing?.cancel()
         forgetCovers()
+        coversAccount = source?.let(gateway::knownSiteAccount)
         mutableState.update {
             it.copy(
                 linkSourceSelection = it.linkSourceSelection.takeIf { source == null },
@@ -422,8 +434,19 @@ class SourceController(
         shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing.mayGoOn }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
     }.first { it == null || it.isNotEmpty() }
 
-    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> =
-        answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }
+    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> = answerOf {
+        withKey(source) {
+            // A website's cover is the one its account sees, and an answer can take that account away at any time.
+            val website = mutableState.value.sources.firstOrNull { it.id == source }?.website != null
+            val account = if (website) gateway.siteAccount(source) else null
+            val cover = covers.cover(CoverKey(source, connection, address, account)) { gateway.cover(source, address, connection) }
+            if (account != null && gateway.siteAccount(source) != account) throw SourceFailure(SourceProblem.Unavailable)
+            cover
+        }
+    }
+
+    /** What a cover is kept by: where and over which connection it was asked for, and as which website account if any. */
+    private data class CoverKey(val source: SourceInstanceId, val connection: Long, val address: String, val account: AccountToken?)
 
     override fun list(query: SourceQuery) {
         synchronized(lock) {
@@ -937,6 +960,7 @@ class SourceController(
             search.stop()
             forget()
             enterLinkSource(source.id)
+            coversAccount = gateway.knownSiteAccount(source.id)
             mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection)) }
             open(title)
         }
@@ -1036,23 +1060,6 @@ class SourceController(
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
-    }
-
-    /**
-     * Forgets the covers of the website source browsed now once it is signed in no more, since they were asked for as the
-     * account it lost. Covers are kept only for the source browsed, so another one has none to forget.
-     */
-    private suspend fun forgetCoversOfEndedSignIn() {
-        val browsed = synchronized(lock) {
-            val source = mutableState.value.browsing?.source
-            source?.takeIf { mutableState.value.sources.firstOrNull { it.id == source }?.website != null }
-        } ?: return
-        val signedIn = try {
-            gateway.isSignedIn(browsed)
-        } catch (_: IOException) {
-            false
-        }
-        if (!signedIn) synchronized(lock) { if (mutableState.value.browsing?.source == browsed) forgetCovers() }
     }
 
     /** Stops what is asked for the source browsed before. Called under [lock]. */

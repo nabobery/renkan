@@ -143,6 +143,7 @@ class SourceGateway(
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
+    private val mutableSiteAccounts = MutableStateFlow(0L)
 
     /** What became of each website source's requests, also of those before it last started. */
     private val requests = ConcurrentHashMap<SourceInstanceId, SiteRequests>()
@@ -575,6 +576,15 @@ class SourceGateway(
     /** Counts the sign-ins that an answer of their site ended. */
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
 
+    /** Counts the answers that took a website's account away, as they did and before that is stored. */
+    val siteAccounts: StateFlow<Long> = mutableSiteAccounts.asStateFlow()
+
+    /** The account website source [source] makes its requests as now, without waiting for what is being stored. */
+    internal suspend fun siteAccount(source: SourceInstanceId): AccountToken = siteSession(source).token
+
+    /** The account of website source [source] as far as it is known without asking the key store, or null. */
+    internal fun knownSiteAccount(source: SourceInstanceId): AccountToken? = siteSessions.known(source)?.token
+
     /** Whether [source] is signed in to any of its sites, as far as its answers said. */
     @Throws(IOException::class)
     suspend fun isSignedIn(source: SourceInstanceId): Boolean = siteSessions.isSignedIn(source)
@@ -925,6 +935,7 @@ class SourceGateway(
 
     /** Keeps renewed cookies, for which nobody waits. */
     private fun keep(session: SiteSession) {
+        if (session.cookies.isEmpty) mutableSiteAccounts.update { it + 1 }
         sessions.scope.launch {
             save(session)
             if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }

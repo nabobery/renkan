@@ -560,19 +560,20 @@ private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Cover(browsing.source, title.cover, sources, Modifier.size(48.dp, 72.dp), browsing.connection)
+        Cover(browsing.source, title.cover, sources, Modifier.size(48.dp, 72.dp), browsing.connection, browsing.coverRound)
         Text(title.title.ifBlank { title.key }, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
     }
 }
 
 /**
- * The cover at [address], or an empty place while it is asked for and when it cannot be shown.
+ * The cover at [address], or an empty place while it is asked for and when it cannot be shown. It is asked for again
+ * in each [round] of covers.
  */
 @Composable
-private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?) {
+private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?, round: Int) {
     Box(modifier.clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh)) {
         if (address == null) return@Box
-        val cover by key(sources, source, address, from) {
+        val cover by key(sources, source, address, from, round) {
             produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from) }
         }
         cover?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
@@ -580,14 +581,14 @@ private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, 
 }
 
 @Composable
-private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, sources: Sources) {
+private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, round: Int, sources: Sources) {
     val details = opened.details
     val cover = details.cover ?: opened.title.cover
     Row(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.medium).padding(12.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        if (cover != null) Cover(source.id, cover, sources, Modifier.size(96.dp, 144.dp), from)
+        if (cover != null) Cover(source.id, cover, sources, Modifier.size(96.dp, 144.dp), from, round)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(source.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             Text(name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
@@ -785,7 +786,7 @@ private fun SourceTitleContent(
         }
         val chapters = opened.chapters
         val details = opened.details
-        item(key = "details") { Details(name, opened, source, browsing?.connection, sources) }
+        item(key = "details") { Details(name, opened, source, browsing?.connection, browsing?.coverRound ?: 0, sources) }
         item(key = "actions") {
             FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (chapters != null) {

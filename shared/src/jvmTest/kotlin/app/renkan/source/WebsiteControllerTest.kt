@@ -691,6 +691,71 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun coverAskedForOnceAnAnswerEndedTheSignInIsTheSignedOutOneAlsoBeforeThatIsStored() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        val asked = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        server.cover = {
+            val signedIn = access.session.header(site) != null
+            asked += signedIn
+            if (signedIn) TestImages.png(30, 40) else TestImages.png(40, 30)
+        }
+        assertEquals(30 to 40, assertNotNull(sources.cover(source.id, "https://manga.example/1.png")).let { it.width to it.height })
+        val round = sources.state.value.browsing!!.coverRound
+        val forgetting = CompletableDeferred<Unit>()
+        val forgotten = CompletableDeferred<Unit>()
+        secrets.deleting = { forgetting.complete(Unit); forgotten.await() }
+
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
+        sources.list(SourceQuery.Latest)
+        withTimeout(20_000) { forgetting.await() }
+        until { it.browsing?.let { browsing -> !browsing.loading && browsing.titles.map(ListedTitle::key) == listOf("/s/2") } == true }
+        // The cookies are not forgotten on the device yet, and what is shown asks for its covers again.
+        until { it.browsing?.let { browsing -> browsing.coverRound != round } == true }
+        assertEquals(40 to 30, assertNotNull(sources.cover(source.id, "https://manga.example/1.png")).let { it.width to it.height })
+        assertEquals(listOf(true, false), asked)
+        forgotten.complete(Unit)
+        source { !it.website!!.signedIn }
+    }
+
+    @Test
+    fun coverOfAnotherWebsiteStaysAskedForWhenAnAnswerEndsASignIn() = websiteTest {
+        val first = setUp()
+        val second = library.openDatabase().write {
+            val stored = it.remote.source(first.id)!!
+            it.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), it.activation.record(packageName).active!!.let { active -> SourceOrigin(active.repositoryId!!, active.signer) }, stored.labels, setOf(site))
+        }
+        sources.setEnabled(SourceInstanceId("none"), true)
+        notice()
+        until { it.sources.size == 2 }
+        signIn = { cookies }
+        sources.signIn(first.id)
+        until { state -> state.sources.single { it.id == first.id }.website!!.signedIn }
+        sources.browse(second)
+        listed()
+        server.cover = {
+            if (images !in access.origins) {
+                access.requests.refused(images)
+                throw SourceFailure(SourceProblem.OriginNotApproved, images.address)
+            }
+            TestImages.png(30, 40)
+        }
+        val cover = scope.async { sources.cover(second, "https://manga.example/1.png") }
+        until { state -> images in state.sources.single { it.id == second }.website!!.asked }
+
+        // The first website answers while the second one is shown, and that ends its sign-in.
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(emptyList(), hasMore = false) }
+        gateway.titles(first.id, SourceQuery.Popular, 1)
+        until { state -> !state.sources.single { it.id == first.id }.website!!.signedIn }
+        sources.approveSite(second, images)
+        assertNotNull(withTimeout(20_000) { cover.await() })
+    }
+
+    @Test
     fun signInThatAnAnswerEndedIsNoLongerShownAlsoWhenItCannotBeForgotten() = websiteTest {
         val source = setUp()
         signIn = { cookies }
