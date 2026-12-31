@@ -298,11 +298,13 @@ class ReaderSessionTest {
     private suspend fun ReaderSession.offeringRetry(): ReaderView.Showing =
         showing { ReaderAction.Retry in it.problem?.actions.orEmpty() }
 
-    private fun VisiblePage.covers(viewHeight: Float): Boolean {
-        var from = maxOf(0f, -top)
-        val to = minOf(height, viewHeight - top)
-        for (tile in tiles.sortedBy { it.top }) if (tile.top <= from + 0.5f) from = maxOf(from, tile.top + tile.height)
-        return failure == null && from >= to - 0.5f
+    private fun VisiblePage.covers(viewHeight: Float): Boolean = coversRows(maxOf(0f, -top), minOf(height, viewHeight - top))
+
+    /** Whether bands cover the page from [from] to [to], in view pixels from its top, without failures. */
+    private fun VisiblePage.coversRows(from: Float, to: Float): Boolean {
+        var reached = from
+        for (tile in tiles.sortedBy { it.top }) if (tile.top <= reached + 0.5f) reached = maxOf(reached, tile.top + tile.height)
+        return failure == null && reached >= to - 0.5f
     }
 
     private val pages = (0 until 8).map { page(it) }
@@ -1073,6 +1075,54 @@ class ReaderSessionTest {
             stripRead.complete(Unit)
             session.close()
             elsewhere.release()
+        }
+        assertReleased(resources)
+    }
+
+    /**
+     * A page 400 × 3000 in bands of 100 rows, opened three quarters down a view 400 × 600, which keeps rows 1950 to
+     * 3000 decoded. Moved back 450 rows, the view needs the band from row 1800 while rows 2400 to 3000 lie ahead of it.
+     */
+    private val tallPage = listOf(page(0, 400, 3000))
+    private val threeQuartersDown = PageAnchor(PageId("p0"), 0.75)
+    private val hundredRows = 400L * 100 * 4
+
+    @Test
+    fun bandsDecodedAheadStayWhenABandComesIntoViewWithRoomForIt() = runBlocking {
+        val resources = resources(tileBytesTarget = hundredRows)
+        val imaging = FakeImaging()
+        val session = session(tallPage, start = threeQuartersDown, imaging = imaging, resources = resources)
+        try {
+            session.setViewport(400, 600)
+            session.showing { it.pages.single().coversRows(1950f, 3000f) }
+            assertEquals(-450f, session.scrollBy(-450f))
+
+            val shown = session.showing { it.pages.single().coversRows(1500f, 2400f) }.pages.single()
+            assertTrue(shown.coversRows(2400f, 3000f), "Bands decoded ahead were dropped: ${shown.tiles.map { it.top to it.bottom }}")
+            assertEquals(imaging.decodes.size, imaging.decodes.distinctBy { it.top }.size, "A band was decoded twice.")
+        } finally {
+            session.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun bandsDecodedAheadGiveWayToABandThatComesIntoViewWithoutRoomForIt() = runBlocking {
+        val resources = resources(tileBytes = 16 * hundredRows, tileBytesTarget = hundredRows)
+        val session = session(tallPage, start = threeQuartersDown, resources = resources)
+        var elsewhere: ResourceBudget.Reservation? = null
+        try {
+            session.setViewport(400, 600)
+            session.showing { it.pages.single().coversRows(1950f, 3000f) }
+            elsewhere = assertNotNull(resources.tileBytes.tryReserve(resources.tileBytes.capacity - resources.tileBytes.inUse))
+            assertEquals(-450f, session.scrollBy(-450f))
+
+            val shown = session.showing { it.pages.single().coversRows(1500f, 2400f) }.pages.single()
+            assertTrue(shown.tiles.all { it.bottom <= 2400f }, "Bands decoded ahead kept their room: ${shown.tiles.map { it.top to it.bottom }}")
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            session.close()
+            elsewhere?.release()
         }
         assertReleased(resources)
     }
