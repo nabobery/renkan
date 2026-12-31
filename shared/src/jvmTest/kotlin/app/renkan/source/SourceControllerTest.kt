@@ -91,6 +91,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1896,6 +1897,7 @@ class SourceControllerTest {
             val match = ReadGate()
             val link = ReadGate()
             val reads = AtomicInteger()
+            var releaseOnceTheVisitEnds: Job? = null
             // Hold the last match read, then the link's collection read until the visit ends.
             driver.beforeReceipt = {
                 if (reads.incrementAndGet() == 2) {
@@ -1910,9 +1912,15 @@ class SourceControllerTest {
                 match.release()
                 link.awaitRead()
                 if (recovering) until { it.sources.single().standing == SourceStanding.Ready } else awaitOpening()
+                // The held read lasts until changing the secret ends the link's visit, as a read that outlasts it would.
+                releaseOnceTheVisitEnds = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    sources.state.first { it.link !== pending }
+                    link.release()
+                }
                 gateway.changeSecret(source.id, "another")
                 pending.agreement.awaitInvalidation()
             } finally {
+                releaseOnceTheVisitEnds?.cancel()
                 match.release()
                 link.release()
             }
