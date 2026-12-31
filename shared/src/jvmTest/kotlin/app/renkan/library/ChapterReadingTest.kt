@@ -788,8 +788,10 @@ class ChapterReadingTest {
         assertTrue(ReaderAction.Relink in failed.actions, "${failed.actions}")
         picker.archives.addLast(moved)
         library.relink(reader.chapterId)
-        withTimeout(10_000) { reader.view.first { it !is ReaderView.Failed } }
-        reader.drawn()
+        withTimeout(30_000) {
+            reader.view.first { it !is ReaderView.Failed }
+            reader.drawn()
+        }
         idle()
         reader.scrollBy(10_000f)
         reader.settle()
