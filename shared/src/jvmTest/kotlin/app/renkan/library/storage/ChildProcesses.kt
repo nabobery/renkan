@@ -98,7 +98,10 @@ private fun startChild(mainClass: Class<*>, directory: java.nio.file.Path, name:
     return Child(process, errors)
 }
 
-/** Runs [block], then kills this process and waits at most two minutes for it to end, failing when it does not. */
+/**
+ * Runs [block], then kills this process and waits at most two minutes for it to end, failing when it does not or the
+ * wait is interrupted. Such a failure is added to the one [block] threw rather than replacing it.
+ */
 private inline fun <T> Process.endingAfter(block: () -> T): T {
     var failure: Throwable? = null
     try {
@@ -107,9 +110,14 @@ private inline fun <T> Process.endingAfter(block: () -> T): T {
         failure = thrown
         throw thrown
     } finally {
-        if (!destroyForcibly().waitFor(2, MINUTES)) {
-            val survived = IllegalStateException("The child survived being killed.")
-            if (failure == null) throw survived else failure.addSuppressed(survived)
+        val ending = try {
+            if (destroyForcibly().waitFor(2, MINUTES)) null else IllegalStateException("The child survived being killed.")
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            interrupted
+        }
+        if (ending != null) {
+            if (failure == null) throw ending else failure.addSuppressed(ending)
         }
     }
 }
