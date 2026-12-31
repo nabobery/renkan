@@ -560,14 +560,15 @@ class DownloadQueueTest {
             running.cancel()
             withTimeout(10.seconds) { closing.await() }
             val ran = CompletableDeferred<Unit>()
-            scope.launch { queue.stopping(one) { ran.complete(Unit) } }
+            // Stopping takes its hold before it first waits, which is for the download's cleanup.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { queue.stopping(one) { ran.complete(Unit) } }
 
             delay(QueueFixture.QUIET)
             assertFalse(ran.isCompleted, "the download still holds its opening")
             cleanup.open()
             withTimeout(10.seconds) { ran.await() }
         } finally {
-            cleanup.open()
+            cleanup.release()
         }
     }
 

@@ -494,7 +494,8 @@ class ReaderSessionTest {
         session.setViewport(400, 600)
         withTimeout(10_000) { imaging.decoding.await() }
 
-        val closing = scope.launch { session.close() }
+        // Closing marks the session closed before it first waits, which is for the decode.
+        val closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
         delay(100)
         assertTrue(closing.isActive, "Closing finished while a decode was running.")
         gate.open()
@@ -743,7 +744,7 @@ class ReaderSessionTest {
             session.coveredOrFailed(256)
             assertTrue(session.view.value.let { it is ReaderView.Showing && it.pages.last().failure == null })
         } finally {
-            aheadGate.open()
+            aheadGate.release()
             readVisible.complete(Unit)
             session.close()
         }
@@ -903,14 +904,15 @@ class ReaderSessionTest {
         withTimeout(3_000) { imaging.decoding.await() }
         session.scrollBy(3_600f)
 
-        val closing = scope.launch { session.close() }
+        val closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
         try {
             delay(300)
             assertTrue(closing.isActive, "Closing returned while ${resources.decoders.inUse} decoders and ${resources.tileBytes.inUse} pixel bytes were held.")
         } finally {
-            gate.open()
+            gate.release()
             withTimeout(3_000) { closing.join() }
         }
+        gate.open()
 
         assertReleased(resources)
         assertEquals(0, imaging.open.get())
@@ -991,7 +993,7 @@ class ReaderSessionTest {
             session.coveredOrFailed(768)
             assertTrue((session.view.value as ReaderView.Showing).pages.all { it.failure == null })
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
     }
@@ -1022,7 +1024,7 @@ class ReaderSessionTest {
             assertNotNull(shown.pages[1].failure)
             assertTrue(!resources.tileBytes.isContended, "A band still waits for room.")
         } finally {
-            aheadGate.open()
+            aheadGate.release()
             stripRead.complete(Unit)
             session.close()
         }
@@ -1171,7 +1173,7 @@ class ReaderSessionTest {
             assertNull(shown.pages.single().failure)
             assertTrue(!resources.tileBytes.isContended, "A band still waits for room.")
         } finally {
-            aboveGate.open()
+            aboveGate.release()
             stripRead.complete(Unit)
             work.resume()
             session.close()
@@ -1207,7 +1209,7 @@ class ReaderSessionTest {
             // Bands near the view may still be decoding.
             assertEquals(2, synchronized(imaging.decodes) { imaging.decodes.count { it.top == 0 } }, "The first band was not decoded once more.")
         } finally {
-            gate.open()
+            gate.release()
             work.resume()
             session.close()
             workScope.cancel()
@@ -1599,10 +1601,14 @@ class ReaderSessionTest {
         withTimeout(10_000) { imaging.decodingPage.getValue("0.png").await() }
         session.offeringRetry()
 
-        session.retry()
-        // Replacing waits for the held decode, so the band is decoded while the pages are being replaced.
-        withTimeout(3_000) { while (!session.replacingPagesOnShow) delay(5) }
-        val readBefore = earlier.reads.size
+        val readBefore = try {
+            session.retry()
+            // Replacing waits for the held decode, so the band is decoded while the pages are being replaced.
+            withTimeout(3_000) { while (!session.replacingPagesOnShow) delay(5) }
+            earlier.reads.size
+        } finally {
+            gate.release()
+        }
         gate.open()
         withTimeout(10_000) { while (!earlier.closed) delay(5) }
         session.rendered(600)
@@ -1744,12 +1750,13 @@ class ReaderSessionTest {
             LoadedChapter(chapterId, 3, revision(pages), null, pagesObject)
         })
         session.setViewport(400, 600)
-        withTimeout(10_000) { opening.await() }
-
-        // Closing marks the session closed before it first waits, which is for the opening.
-        val closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
-        gate.complete(Unit)
-        withTimeout(10_000) { closing.join() }
+        withTimeout(10_000) {
+            opening.await()
+            // Closing marks the session closed before it first waits, which is for the opening.
+            val closing = scope.launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
+            gate.complete(Unit)
+            closing.join()
+        }
 
         assertEquals(1, pagesObject.closes.get())
         assertEquals(emptyList(), pagesObject.reads)
@@ -1862,7 +1869,7 @@ class ReaderSessionTest {
             gate.open()
             assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "The checks did not resume once the decode finished.")
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
 
@@ -1913,7 +1920,7 @@ class ReaderSessionTest {
             assertEquals(0, saves.completions, "A frame drawn before the retry completed the chapter.")
             assertTrue(session.drawFramesUntil { saves.completions > 0 }, "A retry at the end did not complete the chapter on the next frame.")
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
         assertReleased(resources)
@@ -1949,7 +1956,7 @@ class ReaderSessionTest {
             session.retry()
             assertTrue(session.drawFramesUntil { saves.completions > 0 }, "A retry at the end did not complete the chapter.")
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
         assertTrue(imaging.decodes.any { it.top == 1024 && it.bottom == 1025 })
@@ -2090,7 +2097,7 @@ class ReaderSessionTest {
                 withTimeout(10_000) { while (superseded.closes.get() == 0) delay(5) }
 
                 if (closeWhileReplacing) {
-                    val closing = launch { session.close() }
+                    val closing = launch(start = CoroutineStart.UNDISPATCHED) { session.close() }
                     gate.open()
                     withTimeout(10_000) { closing.join() }
                 } else {
@@ -2102,7 +2109,7 @@ class ReaderSessionTest {
                     assertTrue(current.reads.isNotEmpty(), "closeWhileReplacing: $closeWhileReplacing")
                 }
             } finally {
-                gate.open()
+                gate.release()
                 session.close()
             }
 
@@ -2383,7 +2390,7 @@ class ReaderSessionTest {
             assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "Drawing the last spread did not complete the chapter.")
             assertEquals(PageAnchor(PageId("p5"), 0.0), saves.updates.first { it.completed }.position.anchor)
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
     }
@@ -2431,11 +2438,12 @@ class ReaderSessionTest {
                 assertEquals((0 until 1200).toSet(), first.filter { it.page == name }.flatMapTo(HashSet()) { it.top until it.bottom }, "$name was not decoded before pages of another spread: ${imaging.decodes.map { "${it.page} ${it.top}-${it.bottom}" }}")
             }
         } finally {
-            gates.values.forEach { it.open() }
+            gates.values.forEach { it.release() }
             session.close()
             workScope.cancel()
             work.close()
         }
+        gates.values.forEach { it.open() }
         assertReleased(resources)
     }
 
@@ -2610,7 +2618,7 @@ class ReaderSessionTest {
             assertTrue(imaging.decodes.any { imaging.failing(it) }, "The first page's last band never failed to decode.")
             assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
         } finally {
-            lastBand.open()
+            lastBand.release()
             session.close()
         }
     }
@@ -2908,7 +2916,7 @@ class ReaderSessionTest {
             assertTrue(session.drawFramesUntil { saves.completions > 0 })
             assertEquals(1, saves.completions)
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
         assertReleased(resources)
@@ -3684,7 +3692,7 @@ class ReaderSessionTest {
             gate.open()
             assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Drawing the last spread did not complete the chapter.")
         } finally {
-            gate.open()
+            gate.release()
             session.close()
         }
     }
