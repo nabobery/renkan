@@ -674,6 +674,32 @@ class SourceGatewayTest {
     }
 
     @Test
+    fun readWaitingForAnotherSourceToEndSendsNothingTheKeyBeforeListedUnderTheNewKey() = gatewayTest {
+        val (source, other) = listOf(source(0), source(1))
+        val chapter = opened(source)
+        val pages = gateway.open(chapter)
+        gateway.titles(other, SourceQuery.Popular, 1)
+        val asked = CopyOnWriteArrayList<Pair<String, String>>()
+        server.image = { page -> asked += page.url to runner.started.last().start.access.secret; images[page.index] }
+        val ending = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        server.ending = {
+            ending.complete(Unit)
+            ended.await()
+        }
+        // The read has its listing and its permission, and waits for the other source to end before its own starts.
+        val reading = scopeAsync { runCatching { pages.bytes(chapter, 0) } }
+        withTimeout(10_000) { ending.await() }
+        withTimeout(10_000) { gateway.changeSecret(source, "another") }
+        ended.complete(Unit)
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { reading.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+        assertEquals(emptyList(), asked)
+        assertContentEquals(images[0], pages.bytes(chapter, 0))
+        assertEquals(listOf("https://library.example/p0?token=4" to "another"), asked)
+    }
+
+    @Test
     fun listingHeldUpBeforeItReachesTheSourceAsksNothingUnderTheNewKey() = gatewayTest {
         val source = source()
         val chapter = opened(source)
