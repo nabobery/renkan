@@ -370,7 +370,8 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
                 throw failure
             }
             val session = synchronized(lock) {
-                source?.takeUnless { attempt.unwanted }?.let { Session(key, it, priority, access) }?.also {
+                // Also when its requests are made as another account already, before it was found unwanted for that.
+                source?.takeUnless { attempt.unwanted || access?.current == false }?.let { Session(key, it, priority, access) }?.also {
                     starting = null
                     running = it
                     attempt.session = it
