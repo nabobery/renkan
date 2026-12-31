@@ -310,13 +310,15 @@ class ChapterReadingTest {
         reopened.close()
     }
 
-    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(30_000) {
-        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } } as ReaderView.Showing
+    /** Waits until the chapter shows what [isReached] wants, failing at once with what the reader says when the chapter cannot be opened. */
+    private suspend fun ChapterReader.shownWhen(isReached: (ReaderView.Showing) -> Boolean): ReaderView.Showing = withTimeout(30_000) {
+        val view = view.first { it is ReaderView.Failed || (it is ReaderView.Showing && isReached(it)) }
+        assertIs<ReaderView.Showing>(view, "The chapter did not open: $view")
     }
 
-    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = withTimeout(30_000) {
-        view.first { it is ReaderView.Showing } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing = shownWhen { it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } }
+
+    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = shownWhen { true }
 
     @Test
     fun chapterOpensAtItsStartSavesNothingUntilMovedAndReopensWhereItSettled() = fixture {
@@ -352,6 +354,8 @@ class ChapterReadingTest {
     fun reopeningWaitsForCloseToRetryTheFailedSettledPlace() = fixture {
         add(archive("Chapter.cbz", 1, 2, 3))
         val reader = open()
+        // Opening reads the library, and a second connection adding the trigger meanwhile would lock that read out.
+        reader.drawn()
         rawExecute(databasePath, "CREATE TRIGGER refuse_history BEFORE INSERT ON reading_history BEGIN SELECT RAISE(ABORT, 'full'); END")
         try {
             reader.moveAndSettle()
@@ -784,7 +788,10 @@ class ChapterReadingTest {
         assertTrue(ReaderAction.Relink in failed.actions, "${failed.actions}")
         picker.archives.addLast(moved)
         library.relink(reader.chapterId)
-        reader.drawn()
+        withTimeout(30_000) {
+            reader.view.first { it !is ReaderView.Failed }
+            reader.drawn()
+        }
         idle()
         reader.scrollBy(10_000f)
         reader.settle()
