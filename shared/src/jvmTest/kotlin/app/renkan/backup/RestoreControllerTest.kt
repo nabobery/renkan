@@ -1166,6 +1166,8 @@ class RestoreControllerTest {
         val prior = b.review()
         val result = (shown.state as BackupState.Shown).result
         b.select(result, PreviewGroup.SavedSearches, true)
+        // A selection is made on the frame on show, and one replaced meanwhile by the checked revision is ignored.
+        b.frame.first { it.revision == 1L && it.canReview }
         b.select(result, PreviewGroup.SavedSearches, false)
         b.frame.first { it.revision == 2L && it.state is BackupState.Shown && it.canReview }
         prior.confirm()
