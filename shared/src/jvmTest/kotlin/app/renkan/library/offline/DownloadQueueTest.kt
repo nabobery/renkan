@@ -430,11 +430,24 @@ class DownloadQueueTest {
         respond = { key, index ->
             if (key == "/b/1" && index == 1 && requested.count { it == key to 1 } == 1) body.image(QueueFixture.IMAGES[1].size.toLong()) else StreamingFakeSources.whole(QueueFixture.IMAGES[index])
         }
+        // The person's chapter, whose listing keeps the other source in use until the test lets it go. Once nothing uses
+        // the source, it would idle out and let the download go on before the test looked.
+        val holding = AtomicBoolean(false)
+        val listingTheirs = CompletableDeferred<Unit>()
+        val theirsListed = CompletableDeferred<Unit>()
+        listed = {
+            if (holding.compareAndSet(true, false)) {
+                listingTheirs.complete(Unit)
+                withTimeout(10.seconds) { theirsListed.await() }
+            }
+        }
         enqueue(one)
         start()
         withTimeout(10.seconds) { body.stalled.await() }
         // The person reads a chapter of another source, which needs the process.
-        val read = gateway.open(theirs)
+        holding.set(true)
+        val opening = scope.async { gateway.open(theirs) }
+        withTimeout(10.seconds) { listingTheirs.await() }
         withTimeout(10.seconds) { queue.state.first { it.waitingForTurn && it.running != null } }
         val picks = queue.picks.get()
         delay(QueueFixture.QUIET)
@@ -443,7 +456,8 @@ class DownloadQueueTest {
         assertEquals(0, request(one)?.attempts)
         assertEquals(listOf(0), kept(one))
 
-        read.close()
+        theirsListed.complete(Unit)
+        opening.await().close()
         untilDownloaded(one)
         assertEquals(false, queue.state.value.waitingForTurn)
     }
