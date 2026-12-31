@@ -275,7 +275,7 @@ private fun <T, R> Page(
 }
 
 @Composable
-internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: LocalLibrary, done: () -> Unit) {
+internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: LocalLibrary, confirmed: () -> Unit, done: () -> Unit) {
     var impact by remember(id, delete, library) { mutableStateOf<CategoryImpact?>(null) }
     var failed by remember(id, delete, library) { mutableStateOf(false) }
     LaunchedEffect(id, delete, library) {
@@ -316,8 +316,12 @@ internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: Loca
         },
         confirmButton = {
             if (current != null && (delete || current.category.hidden)) TextButton(modifier = LibraryActionSize, onClick = {
-                library.confirmCategoryChange(current, delete)
-                done()
+                if (library is DialogActions) {
+                    library.confirmCategoryChange(current, delete, next = confirmed)
+                } else {
+                    confirmed()
+                    library.confirmCategoryChange(current, delete)
+                }
             }) { Text(action) }
         },
         dismissButton = { TextButton(modifier = LibraryActionSize, onClick = done) { Text("Cancel") } },
