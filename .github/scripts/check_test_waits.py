@@ -76,7 +76,7 @@ BARRIER_TYPE = re.compile(r"\s*(?::\s*(?:[\w.]+\.)?CyclicBarrier\b|(?::\s*[\w.<>
 # What may stand before an expression whose value is then used: an argument, an operand, an assignment or a return.
 USED_BEFORE = re.compile(r"(?:[(\[,=!]|&&|\|\||\?:|\breturn)$")
 # What may follow such an expression.
-USED_AFTER = re.compile(r"^(?:[)\],]|&&|\|\||\?:|==|!=)")
+USED_AFTER = re.compile(r"^(?:[)\],]|&&|\|\||\?:|==|!=|->)")
 # A member access uses the await's own result, but not the result of a call that took the await's lambda.
 USED_AFTER_DIRECTLY = re.compile(r"^(?:\.|\?\.|!!)")
 CLOSING = {")": "(", "]": "[", "}": "{"}
@@ -118,29 +118,42 @@ def blank_comments_and_strings(text):
                             break
                     elif text[j] == '"':
                         j = string_end(j, text.startswith('"""', j)) - 1
+                    elif text[j] == "'":
+                        j = char_end(j) - 1
+                    elif text.startswith("//", j) or text.startswith("/*", j):
+                        j = comment_end(j) - 1
                     j += 1
             j += 1
         return n
 
+    def char_end(start):
+        """The index just past the character literal opening at [start]."""
+        close = text.find("'", start + 3 if text[start + 1 : start + 2] == "\\" else start + 2)
+        return n if close < 0 else close + 1
+
+    def comment_end(start):
+        """The index just past the comment opening at [start], a line comment ending before its newline."""
+        if text.startswith("//", start):
+            end = text.find("\n", start)
+            return n if end < 0 else end
+        depth, end = 1, start + 2
+        while end < n and depth:
+            if text.startswith("/*", end):
+                depth, end = depth + 1, end + 2
+            elif text.startswith("*/", end):
+                depth, end = depth - 1, end + 2
+            else:
+                end += 1
+        return end
+
     i = 0
     while i < n:
-        if text.startswith("//", i):
-            end = text.find("\n", i)
-            end = n if end < 0 else end
-        elif text.startswith("/*", i):
-            depth, end = 1, i + 2
-            while end < n and depth:
-                if text.startswith("/*", end):
-                    depth, end = depth + 1, end + 2
-                elif text.startswith("*/", end):
-                    depth, end = depth - 1, end + 2
-                else:
-                    end += 1
+        if text.startswith("//", i) or text.startswith("/*", i):
+            end = comment_end(i)
         elif text[i] == '"':
             end = string_end(i, text.startswith('"""', i))
         elif text[i] == "'":
-            close = text.find("'", i + 3 if text[i + 1 : i + 2] == "\\" else i + 2)
-            end = n if close < 0 else close + 1
+            end = char_end(i)
         else:
             i += 1
             continue
@@ -190,6 +203,8 @@ def expression_start(text, end):
                 i, consumed = opened, True
             elif c.isalnum() or c in "_$":
                 i, consumed = i - 1, True
+            elif c == ">" and type_arguments_start(text, i) is not None:
+                i = type_arguments_start(text, i)
             elif text[i - 2 : i] == "!!":
                 i -= 2
             else:
@@ -204,6 +219,51 @@ def expression_start(text, end):
                 i -= 1
             continue
         return start
+
+
+def type_arguments_start(text, end):
+    """Where the type arguments that end with the ">" just before [end] begin, as in run<Boolean>, or None."""
+    depth, i = 0, end - 1
+    while i >= 0:
+        if text[i] == ">":
+            depth += 1
+        elif text[i] == "<":
+            depth -= 1
+            if depth == 0:
+                break
+        elif not (text[i].isalnum() or text[i] in "_.,?* \t"):
+            return None
+        i -= 1
+    if i <= 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
+        return None
+    return i
+
+
+def lambda_call(text, brace):
+    """The name, start and end of the call that takes the lambda opening at [brace], after or inside its parentheses."""
+    i = skip_space_back(text, brace)
+    if text[i - 1 : i] in ("(", ","):
+        paren = enclosing_paren(text, i)
+        close = None if paren is None else matching(text, paren)
+        if close is None:
+            return None, brace, brace
+        return callee(text, paren + 1, inside=True), expression_start(text, close + 1), close + 1
+    return callee(text, brace), expression_start(text, brace), matching(text, brace) + 1
+
+
+def enclosing_paren(text, at):
+    """The index of the parenthesis that opens the argument list [at] is in, or None."""
+    depth, i = 0, at - 1
+    while i >= 0:
+        c = text[i]
+        if c in CLOSING:
+            depth += 1
+        elif c in OPENING:
+            if depth == 0:
+                return i if c == "(" else None
+            depth -= 1
+        i -= 1
+    return None
 
 
 def is_used(text, start, end, through_lambda=False, depth=0):
@@ -231,13 +291,12 @@ def is_used(text, start, end, through_lambda=False, depth=0):
     branch = conditional_around(text, opened, close + 1)
     if branch is not None:
         return is_used(text, *branch, depth=depth + 1)
-    call = expression_start(text, opened)
-    name = callee(text, opened)
+    name, call, call_end = lambda_call(text, opened)
     if call == opened or name not in VALUE_LAMBDAS:
         return False
     if name == "runCatching":
-        return result_value_is_used(text, call, close + 1, depth)
-    return is_used(text, call, close + 1, through_lambda=True, depth=depth + 1)
+        return result_value_is_used(text, call, call_end, depth)
+    return is_used(text, call, call_end, through_lambda=True, depth=depth + 1)
 
 
 def grouping_around(text, start, end):
@@ -356,6 +415,10 @@ def returned_from_a_unit_function(before):
 
 def result_value_is_used(text, call, end, depth):
     """Whether the value inside the Result that the runCatching call text[call:end] returns is taken out and used."""
+    group = grouping_around(text, call, end)
+    while group is not None:
+        call, end = group
+        group = grouping_around(text, call, end)
     member = re.match(r"\s*\??\.\s*(\w+)", text[end:])
     if member is None:
         return is_used(text, call, end, through_lambda=True, depth=depth + 1)
@@ -373,14 +436,18 @@ def result_value_is_used(text, call, end, depth):
     return is_used(text, call, stop, depth=depth + 1)
 
 
-def callee(text, brace):
-    """The name of the function called with the lambda that opens at [brace], or None if it is not an argument."""
-    i = skip_space_back(text, brace)
-    if i > 0 and text[i - 1] == ")":
+def callee(text, brace, inside=False):
+    """The name of the function called with the lambda that opens at [brace], or None if it is not an argument. With
+    [inside], [brace] is just past the parenthesis that opens the call's arguments."""
+    i = skip_space_back(text, brace - 1 if inside else brace)
+    if not inside and i > 0 and text[i - 1] == ")":
         opened = matching(text, i - 1)
         if opened is None:
             return None
         i = skip_space_back(text, opened)
+    arguments = type_arguments_start(text, i) if text[i - 1 : i] == ">" else None
+    if arguments is not None:
+        i = skip_space_back(text, arguments)
     name = re.search(r"(\w+)$", text[:i])
     return name.group(1) if name else None
 
@@ -403,12 +470,12 @@ def declaration_scope(code, at):
     member = re.search(r"\b(?:class|object|interface)\b", header) is not None and re.search(r"\bfun\b", header) is None
     if code[i] == "{":
         end = matching(code, i)
-        return at, len(code) if end is None else end, member
+        return i if member else at, len(code) if end is None else end, member
     if code[i] == "(":
         close = matching(code, i)
         body = -1 if close is None else code.find("{", close)
         end = None if body < 0 else matching(code, body)
-        return at, len(code) if end is None else end, member
+        return i if member else at, len(code) if end is None else end, member
     return at, len(code), False
 
 

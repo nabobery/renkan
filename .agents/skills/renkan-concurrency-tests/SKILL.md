@@ -60,7 +60,7 @@ Each rule has a pair from this repository: the first line races, the second wait
 A fix is proven under contention, not by one green run:
 
 - Break the protected behaviour on purpose and watch the test fail, then restore it.
-- Raise `maxParallelForks` above the core count with an init script, load every core (`yes > /dev/null` per core), and run the changed classes with `--rerun` at least 20 times, then the whole `:shared:jvmTest` 3 times. Any failure fails the fix.
+- Raise `maxParallelForks` above the core count with an init script and pass a `--max-workers` at least as high, since Gradle runs no more forks than workers and `tools/gradle.sh` sets `--max-workers=2` unless given one. Load every core (`yes > /dev/null` per core), run the changed classes with `--rerun` at least 20 times, then the whole `:shared:jvmTest --rerun` 3 times. Any failure fails the fix.
 
 ## The check
 

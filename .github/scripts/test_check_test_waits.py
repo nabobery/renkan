@@ -104,6 +104,10 @@ class CheckTestWaitsTest(unittest.TestCase):
             ("timed-await", "runCatching { latch.await(10, TimeUnit.SECONDS) }.onFailure { println(it) }"),
             ("timed-await", "assertTrue(runCatching { latch.await(10, TimeUnit.SECONDS) }.isSuccess)"),
             ("timed-await", "(latch.await(1, TimeUnit.SECONDS))"),
+            ("timed-await", "check((runCatching {\n        latch.await(1, TimeUnit.SECONDS)\n    }).isSuccess)"),
+            ("timed-await", "scope.launch(Dispatchers.IO, { latch.await(1, TimeUnit.SECONDS) })"),
+            ("sleep", "val label = \"${'{'}\"; Thread.sleep(1)"),
+            ("sleep", "val label = \"${ /* { */ 1 }\"; Thread.sleep(1)"),
             ("timed-await", "thread { ((latch.await(1, TimeUnit.SECONDS))) }"),
             ("timed-await", "if (enabled) latch.await(1, TimeUnit.SECONDS) else false"),
             ("timed-await", "if (enabled) { latch.await(1, TimeUnit.SECONDS) } else false"),
@@ -141,6 +145,9 @@ class CheckTestWaitsTest(unittest.TestCase):
             "fun opened(): Boolean = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
             "fun opened() = runBlocking { latch.await(1, TimeUnit.SECONDS) }",
             "check((latch.await(1, TimeUnit.SECONDS)))",
+            "check(withContext(Dispatchers.IO, {\n    latch.await(1, TimeUnit.SECONDS)\n}))",
+            "check(run<Boolean> { latch.await(1, TimeUnit.SECONDS) })",
+            "when {\n    latch.await(1, TimeUnit.SECONDS) -> println(1)\n    else -> error(\"timeout\")\n}",
             "val ok = (latch.await(1, TimeUnit.SECONDS))",
             "assertTrue(!(latch.await(1, TimeUnit.SECONDS)))",
             "check(if (enabled) latch.await(1, TimeUnit.SECONDS) else true)",
@@ -245,6 +252,21 @@ class CheckTestWaitsTest(unittest.TestCase):
         ]) + "\n")
         kinds = Counter(code for _, kind, code in checker.occurrences(self.tree.root) if kind == "timed-await")
         self.assertEqual(Counter({"this.gate.await(1, TimeUnit.SECONDS)": 1, "gate.await(4, TimeUnit.SECONDS)": 1}), kinds)
+
+    def test_a_member_barrier_is_seen_above_its_declaration(self):
+        self.tree.source(TEST_FILE, "\n".join([
+            "class Barred {",
+            "    fun f() { gate.await(1, TimeUnit.SECONDS) }",
+            "    val gate = CyclicBarrier(2)",
+            "}",
+            "",
+            "fun g() {",
+            "    other.await(2, TimeUnit.SECONDS)",
+            "    val other = CyclicBarrier(2)",
+            "}",
+        ]) + "\n")
+        kinds = Counter(code for _, kind, code in checker.occurrences(self.tree.root) if kind == "timed-await")
+        self.assertEqual(Counter({"other.await(2, TimeUnit.SECONDS)": 1}), kinds)
 
     def test_waits_in_comments_strings_and_other_source_sets_pass(self):
         self.tree.source(TEST_FILE, "\n".join([
