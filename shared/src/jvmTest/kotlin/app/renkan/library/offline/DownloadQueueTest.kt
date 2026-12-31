@@ -15,6 +15,7 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.SourceFailure
+import app.renkan.source.SourcePreemptedException
 import app.renkan.source.SourceProblem
 import app.renkan.source.StreamingFakeSources
 import java.io.IOException
@@ -36,8 +37,12 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -441,6 +446,45 @@ class DownloadQueueTest {
         read.close()
         untilDownloaded(one)
         assertEquals(false, queue.state.value.waitingForTurn)
+    }
+
+    @Test
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    fun aDownloadThatWaitsAgainSaysSoAlsoWhenTheQueueDidNotHearItsTurnInBetween() = queueTest {
+        val (one) = chapters(source())
+        // What the queue's collector heard, while what the sessions say now moves on without it.
+        val waiting = MutableStateFlow(false)
+        val heard = MutableStateFlow(false)
+        waitingForQueue = object : StateFlow<Boolean> by heard {
+            override val value get() = waiting.value
+        }
+        val lookups = Channel<CompletableDeferred<Unit>>(Channel.UNLIMITED)
+        grouping = { CompletableDeferred<Unit>().also { lookups.send(it) }.await() }
+        val preempting = AtomicBoolean(true)
+        downloads = object : DownloadSource by gateway {
+            override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening =
+                if (preempting.get()) throw SourcePreemptedException() else gateway.openForDownload(chapterId)
+        }
+        enqueue(one)
+        start()
+        val first = withTimeout(10.seconds) { lookups.receive() }
+        waiting.value = true
+        heard.value = true
+        withTimeout(10.seconds) { queue.state.first { it.waitingForTurn && it.running != null } }
+
+        // The download got its turn, then lost it to the foreground and waits again, all before the collector ran.
+        waiting.value = false
+        first.complete(Unit)
+        val second = withTimeout(10.seconds) { lookups.receive() }
+        waiting.value = true
+        assertEquals(DownloadStatus.Queued(), status(one))
+        assertTrue(queue.state.value.waitingForTurn)
+
+        heard.value = false
+        withTimeout(10.seconds) { queue.state.first { !it.waitingForTurn } }
+        preempting.set(false)
+        second.complete(Unit)
+        untilDownloaded(one)
     }
 
     @Test

@@ -179,7 +179,7 @@ class DownloadQueue(
 
     private val wakes = Channel<Unit>(Channel.CONFLATED)
 
-    /** Guards [started], [attempt], [holds], [pickVersion] and [unsaved]. Never held across a suspension. */
+    /** Guards [started], [attempt], [holds], [pickVersion], [unsaved] and [heardWaiting]. Never held across a suspension. */
     private val lock = Any()
     private var started = false
     private var attempt: Attempt? = null
@@ -189,6 +189,12 @@ class DownloadQueue(
 
     /** What the library refused to store, which is stored again before anything else starts. */
     private var unsaved: Unsaved? = null
+
+    /**
+     * What the queue last heard from [DownloadSource.waitingForTurn], which [state] shows for the running download. Its
+     * collector hears only of a change from that, so a turn won and lost in between leaves it as it was.
+     */
+    private var heardWaiting = false
 
     // Touched only by the loop.
     private val blocked = HashSet<SourceInstanceId>()
@@ -423,7 +429,14 @@ class DownloadQueue(
                 }
             }
         }
-        launch { source.waitingForTurn.collect { waiting -> mutableState.update { it.copy(waitingForTurn = waiting && it.running != null) } } }
+        launch {
+            source.waitingForTurn.collect { waiting ->
+                synchronized(lock) {
+                    heardWaiting = waiting
+                    mutableState.update { it.copy(waitingForTurn = waiting && it.running != null) }
+                }
+            }
+        }
         while (true) {
             // What a wake asked for until now is what the checks and the pick below read; a later one wakes the next turn.
             while (wakes.tryReceive().isSuccess) continue
@@ -587,9 +600,10 @@ class DownloadQueue(
         val current = Attempt(request, job, unmeteredOnly)
         val cancelled = synchronized(lock) {
             attempt = current
-            holds > 0 || !visible.value || version != pickVersion || current.held(network.kind.value)
+            val ends = holds > 0 || !visible.value || version != pickVersion || current.held(network.kind.value)
+            if (!ends) mutableState.update { it.copy(running = request.id, waitingForTurn = heardWaiting) }
+            ends
         }
-        if (!cancelled) mutableState.update { it.copy(running = request.id, waitingForTurn = source.waitingForTurn.value) }
         try {
             val result = try {
                 if (cancelled) job.cancel()
