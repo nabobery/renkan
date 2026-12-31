@@ -579,8 +579,11 @@ class SourceGateway(
     /** Counts the answers that took a website's account away, as they did and before that is stored. */
     val siteAccounts: StateFlow<Long> = mutableSiteAccounts.asStateFlow()
 
-    /** The account website source [source] makes its requests as now, without waiting for what is being stored. */
-    internal suspend fun siteAccount(source: SourceInstanceId): AccountToken = siteSession(source).token
+    /**
+     * The account website source [source] makes its requests as now. Unlike [account], it does not wait for what is being
+     * stored once the session was opened, so it is for what is only shown.
+     */
+    internal suspend fun siteAccount(source: SourceInstanceId): AccountToken = knownSiteAccount(source) ?: siteSession(source).token
 
     /** The account of website source [source] as far as it is known without asking the key store, or null. */
     internal fun knownSiteAccount(source: SourceInstanceId): AccountToken? = siteSessions.known(source)?.token

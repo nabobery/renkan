@@ -62,7 +62,7 @@ class SiteSessions(private val secrets: SourceSecrets) {
 
     /** The session of [id], which is empty and has no account when nobody signed in or what was kept cannot be read. */
     @Throws(IOException::class)
-    suspend fun open(id: SourceInstanceId): SiteSession = current[id] ?: gate.withLock { current[id] ?: stored(id).also { current[id] = it } }
+    suspend fun open(id: SourceInstanceId): SiteSession = gate.withLock { current[id] ?: stored(id).also { current[id] = it } }
 
     /** The session of [id] if it was opened, without waiting for what is being stored. */
     fun known(id: SourceInstanceId): SiteSession? = current[id]
