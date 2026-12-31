@@ -1687,11 +1687,12 @@ class ReaderSession internal constructor(
                     val shownBand = ShownBand(band.key, bands, result, reservation.keep(bytes))
                     val stored = synchronized(lock) {
                         completion!!.onDecoded(index, attempt, rows)
+                        // Before the check for waiting bands, so a band of another session that starts to wait either finds this session or is found by the check.
+                        if (!closed) resources.holdsBands(this@ReaderSession)
                         val current = wanted.value.needs.firstOrNull { it.key == band.key }
                         val roomToKeep = current?.visible == true || (visibleWaiting == 0 && !resources.tileBytes.isContended)
                         val keep = !closed && this.bands?.sample == bands.sample && current != null && roomToKeep
                         if (keep) shown.put(band.key, shownBand)?.dispose()
-                        if (keep) resources.holdsBands(this@ReaderSession)
                         keep
                     }
                     if (stored) refresh() else shownBand.dispose()

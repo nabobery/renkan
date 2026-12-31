@@ -66,6 +66,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.AfterTest
@@ -817,6 +818,47 @@ class ReaderSessionTest {
             assertTrue(first.view.value.let { it is ReaderView.Showing && it.pages.all { page -> page.covers(600f) } }, "The first view lost bands it shows.")
             assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
         } finally {
+            first.close()
+            second.close()
+        }
+        assertReleased(resources)
+    }
+
+    /**
+     * A's first band is one it decodes ahead while the read of its visible page is held. B's visible band starts to wait,
+     * and looks for sessions holding bands, as A's decoding finishes, which A must see or be seen by. Each page is one band
+     * of 960,000 bytes, and B's decoding also works with 4.5 MB, which fits the 6 MB budget only without A's band.
+     */
+    @Test
+    fun bandDecodedAheadAsAVisibleBandOfAnotherSessionStartsToWaitGivesWayToIt() = runBlocking {
+        val band = 400L * 600 * 4
+        val resources = resources(decoders = 2, tileBytes = 6_000_000, tileBytesTarget = band)
+        val readVisible = CompletableDeferred<Unit>()
+        val firstHolding = AtomicBoolean()
+        val holding = CountDownLatch(1)
+        val swept = CountDownLatch(1)
+        resources.beforeHolding = {
+            if (firstHolding.compareAndSet(false, true)) {
+                holding.countDown()
+                swept.await(10, TimeUnit.SECONDS)
+            }
+        }
+        resources.swept = { swept.countDown() }
+        val first = session(listOf(page(0, 400, 600), page(1, 400, 600)), chapterPages = FakePages(held = mapOf("0.png" to readVisible)), resources = resources)
+        val second = session(listOf(page(0, 400, 600)), chapterPages = FakePages(wholeImageBytes = 4_500_000), resources = resources)
+        try {
+            first.setViewport(400, 600)
+            assertTrue(withContext(Dispatchers.IO) { holding.await(5, TimeUnit.SECONDS) }, "The band ahead was never decoded.")
+            second.setViewport(400, 600)
+            assertTrue(withContext(Dispatchers.IO) { swept.await(5, TimeUnit.SECONDS) }, "The visible band never waited for room.")
+
+            val shown = second.coveredOrFailed(600)
+
+            assertTrue(shown.pages.all { it.failure == null })
+            assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
+        } finally {
+            swept.countDown()
+            readVisible.complete(Unit)
             first.close()
             second.close()
         }
