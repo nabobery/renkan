@@ -26,6 +26,6 @@ Protect memory bounds, data integrity, and reading progress accuracy across cont
 
 ## Deterministic tests
 
-- Synchronize reader tests on state emissions (`StateFlow`, published notices, explicit barriers) rather than `delay(...)`. When nothing signals the condition, poll it until a deadline, as `awaitAttempts` does. Reserve other bounded `delay(...)` waits only for negative assertions proving an unwanted write or callback did not run.
+- Follow [renkan-concurrency-tests](../renkan-concurrency-tests/SKILL.md) for how a test waits, orders events and proves a fix under contention.
+- When `Saves` exposes no signal for a count, poll it to a deadline with `awaitAttempts` or `awaitUpdates`. `ReaderSession.close()` drains the saves already sent, so assert attempts after it rather than after a pause.
 - In test fakes (`Saves`, `FakePages`), capture scripted `failWith` and barrier references before incrementing attempt counters or signaling readiness.
-- Re-run changed `ReaderSessionTest` suites multiple times with `--rerun` to catch timing races.
