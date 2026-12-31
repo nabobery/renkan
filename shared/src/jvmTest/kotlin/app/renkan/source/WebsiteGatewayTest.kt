@@ -17,6 +17,8 @@ import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -745,5 +747,25 @@ class WebsiteGatewayTest {
             assertEquals(if (approving) setOf(site, images) else setOf(site), running.start.access.let { it as SourceAccess.Sites }.origins)
         }
         assertFalse(running.alive, "The source went on after a site it used was taken back.")
+    }
+
+    @Test
+    fun sourceWhoseSiteEndedTheSignInWhileItStartedIsStartedAgainBeforeItIsAsked() = websiteTest {
+        val source = source()
+        gateway.signIn(source, connection(source), cookies("one"))
+        // As an extension that lists while it opens and keeps what it found, and whose site ends the sign-in in that answer.
+        val kept = ConcurrentHashMap<SourceAccess, ListedTitles>()
+        val ending = AtomicBoolean(true)
+        runner.starting = { start ->
+            val sites = start.access as SourceAccess.Sites
+            kept[sites] = ListedTitles(listOf(ListedTitle(if (sites.session.header(site) != null) "/s/private" else "/s/public", "Title")), hasMore = false)
+            if (ending.compareAndSet(true, false)) assertTrue(sites.renew(site, "session", null))
+        }
+        server.titles = { _, _ -> kept.getValue(access) }
+        val before = runner.started.size
+
+        assertEquals(listOf("/s/public"), gateway.titles(source, SourceQuery.Popular, 1).titles.map(ListedTitle::key))
+        assertEquals(2, runner.started.size - before)
+        assertFalse(runner.started[before].alive)
     }
 }

@@ -1337,4 +1337,28 @@ class WebsiteControllerTest {
         gateway.titles(second, SourceQuery.Popular, 1)
         until { it.notice == "Your sign-ins to ${names.getValue(first.id)} and ${names.getValue(second)} ended." }
     }
+
+    @Test
+    fun nothingTheSourceKeptWhileItStartedAsTheSignInThatEndedIsListedInTheNextVisit() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        // As an extension that lists while it opens and keeps what it found, and whose site ends the sign-in in that answer.
+        val kept = ConcurrentHashMap<SourceAccess, ListedTitles>()
+        val ending = AtomicBoolean(true)
+        runner.starting = { start ->
+            val sites = start.access as SourceAccess.Sites
+            kept[sites] = ListedTitles(listOf(ListedTitle(if (sites.session.header(site) != null) "/s/private" else "/s/public", "Title")), hasMore = false)
+            if (ending.compareAndSet(true, false)) assertTrue(sites.renew(site, "session", null))
+        }
+        server.titles = { _, _ -> kept.getValue(access) }
+        val before = runner.started.size
+
+        sources.browse(source.id)
+        val begun = visit()
+        assertEquals(listOf("/s/public"), listedAfter(begun).titles.map(ListedTitle::key))
+        assertTrue(runner.started.size - before >= 2)
+        assertFalse(runner.started[before].alive)
+    }
 }

@@ -79,7 +79,7 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
         var session: Session? = null
     }
 
-    internal class Session(val key: Any, val source: RunningSource, priority: SourcePriority) {
+    internal class Session(val key: Any, val source: RunningSource, priority: SourcePriority, private val access: SourceAccess? = null) {
         val users = MutableStateFlow(1)
         var idling: Job? = null
         private val ending = Mutex()
@@ -95,7 +95,8 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
         var closed = false
             private set
 
-        val usable: Boolean get() = !closed && !source.ended
+        /** Also not once its requests are made as another account than it started as, which nobody shares. */
+        val usable: Boolean get() = !closed && !source.ended && access?.current != false
 
         /** Lets nobody take it from now on. Whoever takes its key next ends it and starts another. */
         fun retire() {
@@ -333,6 +334,7 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
      */
     private suspend fun start(key: Any, priority: SourcePriority, start: suspend () -> SourceStart): Session? {
         var source: RunningSource? = null
+        var access: SourceAccess? = null
         val attempt = Start(key, priority)
         synchronized(lock) {
             starting = attempt
@@ -343,7 +345,7 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
                 if (attempt.unwanted) return null
                 coroutineScope {
                     // Made ready in it, so whoever no longer wants the source need not wait for that either.
-                    val job = async(start = CoroutineStart.LAZY) { source = runner.start(start()) }
+                    val job = async(start = CoroutineStart.LAZY) { source = runner.start(start().also { access = it.access }) }
                     synchronized(lock) {
                         attempt.starting = job
                         if (attempt.unwanted) job.cancel()
@@ -368,7 +370,7 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
                 throw failure
             }
             val session = synchronized(lock) {
-                source?.takeUnless { attempt.unwanted }?.let { Session(key, it, priority) }?.also {
+                source?.takeUnless { attempt.unwanted }?.let { Session(key, it, priority, access) }?.also {
                     starting = null
                     running = it
                     attempt.session = it
@@ -397,13 +399,23 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
 
     /**
      * Lets nobody take what runs now any more if [unwanted] says so of its key, while what uses it goes on until the next
-     * start ends it. Waits for nothing, so it can be called while holding a lock.
+     * start ends it. What starts for such a key is ended once it started, before anything is asked of it, and another
+     * starts in its place. Waits for nothing, so it can be called while holding a lock.
      */
-    fun retire(unwanted: (Any) -> Boolean) = synchronized(lock) {
-        running?.takeIf { unwanted(it.key) }?.let {
-            it.retire()
-            changed()
+    fun retire(unwanted: (Any) -> Boolean) {
+        val stopping = synchronized(lock) {
+            running?.takeIf { unwanted(it.key) }?.let {
+                it.retire()
+                changed()
+            }
+            starting?.takeIf { unwanted(it.key) }?.let {
+                it.unwanted = true
+                changed()
+                it.starting
+            }
         }
+        // Not here, since what cancelling runs may wait for what the caller holds.
+        stopping?.let { scope.launch { it.cancel() } }
     }
 
     /** Ends what runs or starts now if [unwanted] says so of its key, also while it is used, and returns once it ended. */
