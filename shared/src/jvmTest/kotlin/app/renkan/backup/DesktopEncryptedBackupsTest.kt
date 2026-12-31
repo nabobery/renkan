@@ -12,7 +12,6 @@ import app.renkan.reader.ResourceBudget
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -33,6 +32,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.seconds
+import app.renkan.testing.Gate
 
 private const val DAY = 86_400_000L
 private val limits = CopyLimits(100_000, 10_000, SnapshotLimits(500, 50_000))
@@ -698,13 +699,13 @@ class DesktopEncryptedBackupsTest {
         val folder = Files.createDirectory(root.resolve("copies"))
         val keys = MemorySecretStore()
         val kept = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
+        val release = Gate("the paused secret store")
         val pausing = AtomicBoolean(true)
         val pausingAfterKeeping = object : SecretStore by keys {
             override fun load(name: String): RecoverySecret? = keys.load(name).also {
                 if (it != null && pausing.compareAndSet(true, false)) {
                     kept.complete(Unit)
-                    release.await(30, TimeUnit.SECONDS)
+                    release.pass(30.seconds)
                 }
             }
         }
@@ -722,11 +723,11 @@ class DesktopEncryptedBackupsTest {
                 other.close()
             }
             assertTrue(keys.entries.containsKey(name))
-            release.countDown()
+            release.open()
             desktop.await { it.schedule?.latest == CopyOutcome.Saved }
             assertEquals(listOf(name), keys.entries.keys.toList())
         } finally {
-            release.countDown()
+            release.release()
             desktop.close()
         }
     }

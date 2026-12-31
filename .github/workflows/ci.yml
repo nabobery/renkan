@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -29,8 +30,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      # A pull request runs the Windows and Apple jobs only when its changes can affect them. A push to main
-      # runs every job.
+      # A pull request runs the Windows and Apple jobs only when its changes can affect them. The merge queue
+      # and a push to main run every job.
       - name: Select the jobs this change needs
         id: select
         env:
@@ -59,9 +60,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The waits check compares the baseline with the base branch of a pull request's merge commit, or with the
+          # commit a pushed branch held before the push, which may be several commits back.
+          fetch-depth: 0
 
       - name: Check CodeRabbit references
         run: python3 .github/scripts/check_coderabbit_references.py
+
+      - name: Check waits in tests
+        run: python3 .github/scripts/check_test_waits.py --github-event
 
       - name: Test the CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
@@ -95,6 +102,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jvm-test-results-linux
+          overwrite: true
           path: shared/build/test-results/jvmTest/*.xml
           if-no-files-found: ignore
           retention-days: 7
@@ -104,6 +112,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-linux
+          overwrite: true
           path: |
             shared/build/test-results/**/*.xml
             androidApp/build/test-results/**/*.xml

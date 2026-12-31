@@ -34,11 +34,14 @@ def results(folder: Path) -> Run:
     classes: set[str] = set()
     for file in files:
         for case in ElementTree.parse(file).getroot().iter("testcase"):
-            test = f"{case.get('classname')}.{case.get('name')}"
+            classname, name = case.get("classname"), case.get("name")
+            if not classname or name is None:
+                raise ValueError(f"{file} has a test case without a classname or a name")
+            test = f"{classname}.{name}"
             if test in tests:
                 raise ValueError(f"{test} appears twice in {folder}")
             tests[test] = case.find("skipped") is not None
-            classes.add(case.get("classname"))
+            classes.add(classname)
     return Run(tests, classes)
 
 

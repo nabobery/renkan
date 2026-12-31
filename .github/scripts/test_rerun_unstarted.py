@@ -40,6 +40,14 @@ class RerunUnstartedTest(unittest.TestCase):
         jobs = [job("apple / iOS", "cancelled"), job("Required checks", "failure")]
         self.assertFalse(rerun(jobs))
 
+    def test_a_job_whose_steps_are_missing_is_not_taken_as_unstarted(self):
+        for steps in [None, "missing"]:
+            with self.subTest(steps=steps):
+                unknown = {"name": "apple / iOS", "conclusion": "cancelled", "runner_id": 0}
+                if steps is None:
+                    unknown["steps"] = None
+                self.assertFalse(rerun([unknown, job("Required checks", "failure")]))
+
     def test_a_run_whose_jobs_all_passed_is_not_rerun(self):
         jobs = [job("build", "success"), job("windows / desktop", "skipped"), job("Required checks", "success")]
         self.assertFalse(rerun(jobs))

@@ -15,12 +15,12 @@ import sys
 # matches it does not start with `!`. `*` stays within one folder and `**` crosses folders.
 PATHS = {
     "windows": [
+        ".gitattributes",
         ".github/jvm-test-skips.txt",
         ".github/scripts/RenkanWindows.psm1",
         ".github/scripts/check_library_upgrade.py",
         ".github/scripts/check_test_shards.py",
         ".github/scripts/report_tests.py",
-        ".github/scripts/rerun_unstarted.py",
         ".github/scripts/select_jobs.py",
         ".github/windows-jvm-test-shard.txt",
         ".github/workflows/ci.yml",
@@ -34,6 +34,7 @@ PATHS = {
         "shared/**",
     ],
     "apple": [
+        ".gitattributes",
         ".github/scripts/report_tests.py",
         ".github/scripts/select_jobs.py",
         ".github/workflows/apple.yml",

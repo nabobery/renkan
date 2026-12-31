@@ -16,6 +16,7 @@ app.renkan.backup.BackupLimitsTest
 app.renkan.backup.BackupSharesTest
 app.renkan.backup.CanonicalTextTest
 app.renkan.backup.CompressedBackupTest
+app.renkan.backup.DesktopCopyLimitsTest
 app.renkan.backup.DesktopEncryptedBackupsTest
 app.renkan.backup.DesktopScheduledBackupsTest
 app.renkan.backup.FreshRestoreTest
@@ -81,6 +82,7 @@ app.renkan.library.index.FolderIndexTest
 app.renkan.library.index.IndexImportRoundTripTest
 app.renkan.library.index.PageImageCheckTest
 app.renkan.library.index.PngStreamCheckTest
+app.renkan.library.offline.DownloadAccountTest
 app.renkan.library.offline.DownloadCrashTest
 app.renkan.library.offline.DownloadJobQueueTest
 app.renkan.library.offline.DownloadNetworkTest
@@ -106,6 +108,7 @@ app.renkan.library.storage.ImportOrderTest
 app.renkan.library.storage.ImportedSearchTest
 app.renkan.library.storage.LibraryConcurrencyTest
 app.renkan.library.storage.LibraryContentRevisionTest
+app.renkan.library.storage.LibraryMigrationTest
 app.renkan.library.storage.LibraryOrganizationTest
 app.renkan.library.storage.LibraryProcessDeathTest
 app.renkan.library.storage.LibraryRelinkTest

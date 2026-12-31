@@ -20,7 +20,7 @@ import app.renkan.library.storage.ImportRecord
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
@@ -65,6 +65,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
+import app.renkan.testing.Gate
 
 /**
  * Runs what it is given on [Dispatchers.Default], and tells whether any of it is still waiting to run or running. Between
@@ -208,8 +210,9 @@ internal class RestoreFixture(
 
 internal suspend fun RestoreWindow.shown(): RestoreFrame = frame.first { it.state is BackupState.Shown }
 
+/** Reviews the first frame that offers it, since one still checking a change ignores a review, and returns the actions of the frame that asks to confirm. */
 internal suspend fun RestoreWindow.review(): RestoreActions {
-    actions(shown()).review()
+    actions(frame.first { it.canReview }).review()
     return actions(frame.first { it.step == RestoreStep.Confirm })
 }
 
@@ -328,14 +331,14 @@ class RestoreControllerTest {
     private fun cancellationBarrier(exit: Exit) = fixture {
         val reading = CompletableDeferred<Unit>()
         val cancelling = CompletableDeferred<Unit>()
-        val release = java.util.concurrent.CountDownLatch(1)
+        val release = Gate("the provider's cancellation")
         val w = controller.openWindow { entry ->
             check(entry.claim())
             object : PickedBackup {
                 override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T = suspendCancellableCoroutine { provider ->
                     provider.invokeOnCancellation {
                         cancelling.complete(Unit)
-                        release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                        release.pass(10.seconds)
                     }
                     reading.complete(Unit)
                 }
@@ -362,9 +365,10 @@ class RestoreControllerTest {
             }
             assertTrue(withTimeoutOrNull(2_000) { acquired.await() } != null, "Provider cleanup held the ownership lock")
         } finally {
-            release.countDown()
+            release.release()
             closing.join()
         }
+        release.open()
         captured.end()
         if (exit == Exit.Dispose || exit == Exit.Shutdown) {
             w.choose()
@@ -1165,12 +1169,17 @@ class RestoreControllerTest {
         val prior = b.review()
         val result = (shown.state as BackupState.Shown).result
         b.select(result, PreviewGroup.SavedSearches, true)
+        // A selection is made on the frame on show, and one replaced meanwhile by the checked revision is ignored.
+        b.frame.first { it.revision == 1L && it.canReview }
         b.select(result, PreviewGroup.SavedSearches, false)
-        b.frame.first { it.revision == 2L && it.state is BackupState.Shown }
+        b.frame.first { it.revision == 2L && it.state is BackupState.Shown && it.canReview }
         prior.confirm()
         assertEquals(0, maps)
         assertTrue(library.openDatabase().read { it.imports.isFresh() })
-        b.review().confirm()
+        val fresh = b.review()
+        prior.confirm()
+        assertEquals(RestoreStep.Confirm, b.frame.value.step)
+        fresh.confirm()
         controller.status.first { it is RestoreStatus.Imported }
         assertEquals(1, maps)
     }
@@ -1489,7 +1498,7 @@ class RestoreControllerTest {
             val merged = assertIs<RestoreStatus.Imported>(w.mergeResult())
             assertNotEquals(seeded.counts, merged.counts)
             val earlier = seeded.at.toEpochMilliseconds() - 1
-            rawExecute(path, "UPDATE import_receipt SET applied_at = $earlier WHERE mode = 'merge'")
+            library.rawExecuteBetweenTransactions(path, "UPDATE import_receipt SET applied_at = $earlier WHERE mode = 'merge'")
             driver.beforeReceipt = { throw java.io.IOException() }
             starting(library) { starting, _ ->
                 assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)

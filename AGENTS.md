@@ -48,7 +48,7 @@ Run a focused test class during iteration:
 ## Rules
 
 1. **Write the failing test first.** For storage, indexing, layout, completion, and session state changes, reproduce the defect in a test, watch it fail for the right reason, then implement the smallest fix.
-2. **Wait on explicit signals in tests.** Synchronize on `StateFlow` states, barriers, or returned jobs instead of `delay(...)`. When the object under test exposes no signal, poll the condition until a deadline, as `awaitAttempts` in `ReaderSessionTest.kt` does. Reserve other bounded `delay(...)` waits for negative assertions proving an unwanted write or callback did not occur. When a test captures scripted outcomes before a barrier, capture the outcome before publishing the barrier.
+2. **Wait on the explicit signal for the state you assert.** Never fix a flaky test with a longer timeout, a retry or a sleep; find the race. Poll to a deadline only when no signal exists, and keep bounded `delay(...)` for negative assertions. See [renkan-concurrency-tests](.agents/skills/renkan-concurrency-tests/SKILL.md).
 3. **Keep SQLite migrations forward-only.** Never edit a released schema step in `LibrarySchema.kt`. Bump `LibrarySchema.VERSION`, append the migration so fresh creation (`v1` plus `migrate(from = 1)`) and upgraded databases stay identical, add a frozen upgrade fixture in `LibraryMigrationTest`, and add negative constraint rows in `LibrarySchemaTest`. Keep `PRAGMA foreign_keys = ON` and keep archive or network I/O outside database transactions.
 4. **Enforce bounds before allocating.** Reserve decoder slots, input bytes, and decoded pixel budgets in `ResourceBudget` before opening or decoding. Validate archive headers, entry names, and inflated byte counts while streaming. Close streams, decoders, and file leases in `finally` paths on failure and cancellation.
 5. **Preserve reader progress and completion invariants.** Store resume position separately from furthest progress. Leave progress untouched on open, restore, and resize. Require a user-driven final edge, a drawn terminal screen, and current-attempt validation plus decode evidence for every page before automatic completion. Reject late events from superseded revisions or older unread generations, and never save unsettled movement on close.
@@ -65,6 +65,7 @@ Load these repo-local skills under `.agents/skills/` when your task hits their a
 - Editing Compose Multiplatform screens, navigation state, lazy lists, or UI tests: [renkan-compose-multiplatform](.agents/skills/renkan-compose-multiplatform/SKILL.md)
 - Changing SQLite tables, constraints, migrations, or `SqlLibraryTransaction.kt`: [renkan-sqlite-migrations](.agents/skills/renkan-sqlite-migrations/SKILL.md)
 - Changing `ReaderSession`, `ChapterCompletion`, layout, decoding, or archive indexing: [renkan-reader-invariants](.agents/skills/renkan-reader-invariants/SKILL.md)
+- Writing or changing tests with coroutines, threads, background work, waits, latches, timeouts or raw SQL on a live library: [renkan-concurrency-tests](.agents/skills/renkan-concurrency-tests/SKILL.md)
 - Diagnosing slow Kotlin/Native iOS simulator or framework builds (manual): [kotlin-native-ios-build](.agents/skills/kotlin-native-ios-build/SKILL.md)
 
 ## Verification and reviews
