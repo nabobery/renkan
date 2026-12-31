@@ -184,7 +184,11 @@ class MergeWriteTest {
         assertEquals(comparedBytes, controller.reservedBytes)
         w.merge.review()
         w.merging { it.step == MergeStep.Checked }
-        for (group in listOf(T, K, R, H)) w.merge.change(MergeEdit.Group(group, false))
+        // An edit is made on the frame on show, and one replaced meanwhile by the preview of the previous edit is ignored.
+        for (group in listOf(T, K, R, H)) {
+            w.merge.change(MergeEdit.Group(group, false))
+            w.compared()
+        }
         assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
         assertEquals(MergeResult.NothingSelected, w.compared().preview!!.result)
         w.merge.review()
