@@ -383,6 +383,26 @@ class CheckTestWaitsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     checker.base_ref_for_event(self.tree.root, "push", {"before": before, "repository": {"default_branch": "main"}})
 
+    def test_a_merge_group_is_compared_with_the_branch_it_merges_into(self):
+        self.tree.source(TEST_FILE, "fun example() = Unit\n")
+        base = self.tree.commit()
+        self.tree.source(TEST_FILE, "Thread.sleep(100)\n")
+        self.tree.baseline(f"{TEST_FILE}\tsleep\tThread.sleep(100)\n")
+        self.tree.commit()
+        self.tree.source(TEST_FILE, "Thread.sleep(100)\n// The next pull request in the queue.\n")
+        self.tree.commit()
+        event = {"merge_group": {"base_sha": base, "head_sha": "unused"}}
+        self.assertEqual(base, checker.base_ref_for_event(self.tree.root, "merge_group", event))
+        self.assertEqual(1, self.tree.run_for_event("merge_group", event))
+        self.assertIn("entry added since " + base, self.tree.errors)
+
+    def test_a_merge_group_whose_base_cannot_be_read_fails(self):
+        self.tree.commit()
+        for event in [{}, {"merge_group": {}}, {"merge_group": {"base_sha": "1" * 40}}]:
+            with self.subTest(event=event):
+                with self.assertRaises(SystemExit):
+                    checker.base_ref_for_event(self.tree.root, "merge_group", event)
+
     def test_other_events_have_no_base_and_fail(self):
         self.tree.commit()
         with self.assertRaises(SystemExit):

@@ -65,6 +65,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.results }}
+          overwrite: true
           path: shared/build/test-results/jvmTest/*.xml
           if-no-files-found: ignore
           retention-days: 7
@@ -234,6 +235,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packaging-logs
+          overwrite: true
           path: desktopApp/build/compose/logs/**
           if-no-files-found: ignore
           retention-days: 7
@@ -243,6 +245,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-upgrade
+          overwrite: true
           path: |
             ${{ runner.temp }}/renkan/*.log
             ${{ runner.temp }}/renkan/*.png
