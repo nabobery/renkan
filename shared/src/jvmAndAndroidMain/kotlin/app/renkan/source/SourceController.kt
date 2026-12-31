@@ -13,7 +13,6 @@ import app.renkan.discovery.SourceSearch
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
 import app.renkan.library.SourceLinkOutcome
-import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkOffer
 import app.renkan.library.storage.SourceLinkRefusal
@@ -135,8 +134,8 @@ class SourceController(
     /** What asks for the covers of the source browsed. */
     private var covering = SupervisorJob(work)
 
-    /** The website account of the source browsed as its covers were last asked for again, if known. Guarded by [lock]. */
-    private var coversAccount: AccountToken? = null
+    /** Runs once a cover was found, before it is returned to whoever asked, so tests can change something then. */
+    internal var beforeCoverShown: suspend () -> Unit = {}
 
     /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
     private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
@@ -159,17 +158,10 @@ class SourceController(
             }
         }
         for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
-        // Covers shown as an account that an answer took away are asked for again.
+        // Covers shown in an earlier generation of the source browsed are asked for again.
         scope.launch(work) {
-            gateway.siteAccounts.drop(1).collect {
-                synchronized(lock) {
-                    val browsed = mutableState.value.browsing?.source ?: return@synchronized
-                    val now = gateway.knownSiteAccount(browsed)
-                    if (now != coversAccount) {
-                        coversAccount = now
-                        show { it.copy(coverRound = it.coverRound + 1) }
-                    }
-                }
+            gateway.coverGenerations.collect { generations ->
+                synchronized(lock) { show { it.copy(coverRound = generations[it.source] ?: 0L) } }
             }
         }
         // Another account is not the one that found the title, so the visit that was under way ends.
@@ -341,11 +333,10 @@ class SourceController(
         forget()
         describing?.cancel()
         forgetCovers()
-        coversAccount = source?.let(gateway::knownSiteAccount)
         mutableState.update {
             it.copy(
                 linkSourceSelection = it.linkSourceSelection.takeIf { source == null },
-                browsing = known?.let { source -> Browsing(source.id, connection = source.connection) },
+                browsing = known?.let { source -> Browsing(source.id, connection = source.connection, coverRound = gateway.coverGeneration(source.id)) },
             )
         }
         if (source != null) {
@@ -399,13 +390,15 @@ class SourceController(
     }
 
     override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
+        val generation: Long
         val asking = synchronized(lock) {
             val state = mutableState.value
             if (state.browsing?.source != source) return null
             val connection = state.sources.firstOrNull { it.id == source && it.standing.mayGoOn }?.connection ?: return null
             if (from != null && from != connection) return null
+            generation = gateway.coverGeneration(source)
             scope.async(covering) {
-                var answer = askForCover(source, address, connection)
+                var answer = askForCover(source, address, connection, generation)
                 // Each site is worth one more request, so this ends.
                 val allowed = HashSet<SiteOrigin>()
                 while (true) {
@@ -413,13 +406,14 @@ class SourceController(
                     val refused = (answer.exceptionOrNull() as? SourceFailure)?.refused.orEmpty() - allowed
                     if (refused.isEmpty()) break
                     allowed += allowedOf(refused, source, connection) ?: break
-                    answer = askForCover(source, address, connection)
+                    answer = askForCover(source, address, connection, generation)
                 }
                 answer.getOrNull()
             }
         }
         return try {
-            asking.await()
+            // One that the source's generation passed on its way here belongs to an account it no longer shows.
+            asking.await()?.also { beforeCoverShown() }?.takeIf { gateway.coverGeneration(source) == generation }
         } catch (_: CancellationException) {
             // The person left the list, or whoever asked is gone.
             currentCoroutineContext().ensureActive()
@@ -434,19 +428,17 @@ class SourceController(
         shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing.mayGoOn }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
     }.first { it == null || it.isNotEmpty() }
 
-    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> = answerOf {
+    /** The cover at [address] as [source] shows it in [generation], which one kept from another generation is not. */
+    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long, generation: Long): Result<ImageBitmap> = answerOf {
         withKey(source) {
-            // A website's cover is the one its account sees, and an answer can take that account away at any time.
-            val website = mutableState.value.sources.firstOrNull { it.id == source }?.website != null
-            val account = if (website) gateway.siteAccount(source) else null
-            val cover = covers.cover(CoverKey(source, connection, address, account)) { gateway.cover(source, address, connection) }
-            if (account != null && gateway.siteAccount(source) != account) throw SourceFailure(SourceProblem.Unavailable)
+            val cover = covers.cover(CoverKey(source, connection, address, generation)) { gateway.cover(source, address, connection) }
+            if (gateway.coverGeneration(source) != generation) throw SourceFailure(SourceProblem.Unavailable)
             cover
         }
     }
 
-    /** What a cover is kept by: where and over which connection it was asked for, and as which website account if any. */
-    private data class CoverKey(val source: SourceInstanceId, val connection: Long, val address: String, val account: AccountToken?)
+    /** What a cover is kept by: where, over which connection and in which generation of its source it was asked for. */
+    private data class CoverKey(val source: SourceInstanceId, val connection: Long, val address: String, val generation: Long)
 
     override fun list(query: SourceQuery) {
         synchronized(lock) {
@@ -960,8 +952,7 @@ class SourceController(
             search.stop()
             forget()
             enterLinkSource(source.id)
-            coversAccount = gateway.knownSiteAccount(source.id)
-            mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection)) }
+            mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection, coverRound = gateway.coverGeneration(source.id))) }
             open(title)
         }
     }

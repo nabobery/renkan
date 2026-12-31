@@ -4,7 +4,6 @@ import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -57,15 +56,11 @@ class SiteSession(cookies: SiteCookies, token: AccountToken = AccountToken.None)
 class SiteSessions(private val secrets: SourceSecrets) {
     /** Held while reading or writing, so no renewal is written after its session ended. */
     private val gate = Mutex()
-    /** Changed only while holding [gate], and read without it once a session is there. */
-    private val current = ConcurrentHashMap<SourceInstanceId, SiteSession>()
+    private val current = HashMap<SourceInstanceId, SiteSession>()
 
     /** The session of [id], which is empty and has no account when nobody signed in or what was kept cannot be read. */
     @Throws(IOException::class)
     suspend fun open(id: SourceInstanceId): SiteSession = gate.withLock { current[id] ?: stored(id).also { current[id] = it } }
-
-    /** The session of [id] if it was opened, without waiting for what is being stored. */
-    fun known(id: SourceInstanceId): SiteSession? = current[id]
 
     /** Whether [id] is signed in now, also when that is not stored yet. */
     @Throws(IOException::class)

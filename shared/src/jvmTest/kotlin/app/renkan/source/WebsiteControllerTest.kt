@@ -737,6 +737,7 @@ class WebsiteControllerTest {
         until { state -> state.sources.single { it.id == first.id }.website!!.signedIn }
         sources.browse(second)
         listed()
+        val round = sources.state.value.browsing!!.coverRound
         server.cover = {
             if (images !in access.origins) {
                 access.requests.refused(images)
@@ -753,6 +754,72 @@ class WebsiteControllerTest {
         until { state -> !state.sources.single { it.id == first.id }.website!!.signedIn }
         sources.approveSite(second, images)
         assertNotNull(withTimeout(20_000) { cover.await() })
+        assertEquals(round, sources.state.value.browsing!!.coverRound)
+    }
+
+    @Test
+    fun coverOfAWebsiteBrowsedWhileItsSignInWasStoredIsAskedForAgainOnceAnAnswerEndsIt() = websiteTest {
+        val source = setUp()
+        server.titles = { _, page ->
+            if (page == 2) access.renew(site, "session", null)
+            ListedTitles(listOf(ListedTitle("/s/$page", "Title")), hasMore = page < 2)
+        }
+        val storing = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        secrets.keeping = { storing.complete(Unit); go.await() }
+        signIn = { cookies }
+        val before = gateway.coverGeneration(source.id)
+        sources.signIn(source.id)
+        withTimeout(20_000) { storing.await() }
+        val during = gateway.coverGeneration(source.id)
+        assertTrue(during > before, "a cover asked for once another account begins is not the one before's")
+        sources.browse(source.id)
+        go.complete(Unit)
+        listed()
+        source { it.website!!.signedIn }
+        assertTrue(gateway.coverGeneration(source.id) > during, "nor one asked for while it began")
+        until { it.browsing?.coverRound == gateway.coverGeneration(source.id) }
+        val asked = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        server.cover = {
+            val signedIn = access.session.header(site) != null
+            asked += signedIn
+            if (signedIn) TestImages.png(30, 40) else TestImages.png(40, 30)
+        }
+        assertEquals(30 to 40, assertNotNull(sources.cover(source.id, "https://manga.example/1.png")).let { it.width to it.height })
+        val round = sources.state.value.browsing!!.coverRound
+
+        // The next part's answer ends the sign-in.
+        sources.more()
+        until { it.browsing?.let { browsing -> !browsing.loading && browsing.titles.size == 2 } == true }
+        until { it.browsing?.let { browsing -> browsing.coverRound != round } == true }
+        assertEquals(40 to 30, assertNotNull(sources.cover(source.id, "https://manga.example/1.png")).let { it.width to it.height })
+        assertEquals(listOf(true, false), asked)
+    }
+
+    @Test
+    fun coverFoundBeforeAnAnswerEndedTheSignInIsNotShownAfterIt() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        server.cover = { TestImages.png(30, 40) }
+        assertNotNull(sources.cover(source.id, "https://manga.example/1.png"))
+        val found = CompletableDeferred<Unit>()
+        val shown = CompletableDeferred<Unit>()
+        sources.beforeCoverShown = { found.complete(Unit); shown.await() }
+        // Kept from before, and held on its way back to whoever asked.
+        val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
+        withTimeout(20_000) { found.await() }
+        val round = sources.state.value.browsing!!.coverRound
+
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
+        sources.list(SourceQuery.Latest)
+        source { !it.website!!.signedIn }
+        until { it.browsing?.let { browsing -> browsing.coverRound != round } == true }
+        shown.complete(Unit)
+        assertNull(withTimeout(20_000) { cover.await() })
     }
 
     @Test

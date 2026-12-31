@@ -570,7 +570,7 @@ private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
  * in each [round] of covers.
  */
 @Composable
-private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?, round: Int) {
+private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?, round: Long) {
     Box(modifier.clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh)) {
         if (address == null) return@Box
         val cover by key(sources, source, address, from, round) {
@@ -581,7 +581,7 @@ private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, 
 }
 
 @Composable
-private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, round: Int, sources: Sources) {
+private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, round: Long, sources: Sources) {
     val details = opened.details
     val cover = details.cover ?: opened.title.cover
     Row(
@@ -786,7 +786,7 @@ private fun SourceTitleContent(
         }
         val chapters = opened.chapters
         val details = opened.details
-        item(key = "details") { Details(name, opened, source, browsing?.connection, browsing?.coverRound ?: 0, sources) }
+        item(key = "details") { Details(name, opened, source, browsing?.connection, browsing?.coverRound ?: 0L, sources) }
         item(key = "actions") {
             FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (chapters != null) {

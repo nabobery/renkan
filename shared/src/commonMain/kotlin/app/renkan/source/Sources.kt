@@ -269,8 +269,8 @@ data class Browsing(
     val titleOnly: Boolean = false,
     /** The only connection of the source that what is shown may come from. */
     val connection: Long? = null,
-    /** Changes once the covers shown may be another account's than the website source's now, so they are asked for again. */
-    val coverRound: Int = 0,
+    /** Changes once the covers shown may be another account's than the source's now, so they are asked for again. */
+    val coverRound: Long = 0,
     /** What the source offers, once it said so, or [offersProblem] why it did not. */
     val offers: SourceAbilities? = null,
     val offersProblem: SourceProblem? = null,

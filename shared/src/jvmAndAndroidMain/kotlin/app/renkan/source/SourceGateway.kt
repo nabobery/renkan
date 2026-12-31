@@ -143,7 +143,7 @@ class SourceGateway(
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
-    private val mutableSiteAccounts = MutableStateFlow(0L)
+    private val mutableCoverGenerations = MutableStateFlow<Map<SourceInstanceId, Long>>(emptyMap())
 
     /** What became of each website source's requests, also of those before it last started. */
     private val requests = ConcurrentHashMap<SourceInstanceId, SiteRequests>()
@@ -497,12 +497,15 @@ class SourceGateway(
     private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> AccountToken) = accounts.withLock {
         accountChanges[source] = accountOf(source) + 1
         mutableAccounts.update { it + 1 }
+        newCoverGeneration(source)
         val token = try {
             change()
         } finally {
             try {
                 withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
             } finally {
+                // What the account before fetched while this ran is not kept as the new one's either.
+                newCoverGeneration(source)
                 mutableSourceChanges.update { it + 1 }
             }
         }
@@ -576,17 +579,17 @@ class SourceGateway(
     /** Counts the sign-ins that an answer of their site ended. */
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
 
-    /** Counts the answers that took a website's account away, as they did and before that is stored. */
-    val siteAccounts: StateFlow<Long> = mutableSiteAccounts.asStateFlow()
-
     /**
-     * The account website source [source] makes its requests as now. Unlike [account], it does not wait for what is being
-     * stored once the session was opened, so it is for what is only shown.
+     * For each source, how often the account its requests are made as may have changed: once an answer took a website's
+     * last cookie away, at once and before that is stored, and as another account begins and once it began. A cover
+     * kept or asked for in an earlier generation of its source is not the one the source shows now.
      */
-    internal suspend fun siteAccount(source: SourceInstanceId): AccountToken = knownSiteAccount(source) ?: siteSession(source).token
+    val coverGenerations: StateFlow<Map<SourceInstanceId, Long>> = mutableCoverGenerations.asStateFlow()
 
-    /** The account of website source [source] as far as it is known without asking the key store, or null. */
-    internal fun knownSiteAccount(source: SourceInstanceId): AccountToken? = siteSessions.known(source)?.token
+    /** The generation of [source]'s covers now, as [coverGenerations] counts it. */
+    fun coverGeneration(source: SourceInstanceId): Long = coverGenerations.value[source] ?: 0L
+
+    private fun newCoverGeneration(source: SourceInstanceId) = mutableCoverGenerations.update { it + (source to (it[source] ?: 0L) + 1) }
 
     /** Whether [source] is signed in to any of its sites, as far as its answers said. */
     @Throws(IOException::class)
@@ -937,8 +940,8 @@ class SourceGateway(
     }
 
     /** Keeps renewed cookies, for which nobody waits. */
-    private fun keep(session: SiteSession) {
-        if (session.cookies.isEmpty) mutableSiteAccounts.update { it + 1 }
+    private fun keep(source: SourceInstanceId, session: SiteSession) {
+        if (session.cookies.isEmpty) newCoverGeneration(source)
         sessions.scope.launch {
             save(session)
             if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
@@ -1070,7 +1073,7 @@ class SourceGateway(
         return permitting.withLock {
             // An answer to the start before may still be on its way, and what it changes would go unseen here.
             websites[source]?.end()
-            SourceAccess.Sites(load { it.remote.siteOrigins(source) }, session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(session) }
+            SourceAccess.Sites(load { it.remote.siteOrigins(source) }, session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(source, session) }
                 .also { websites[source] = it }
         }
     }
