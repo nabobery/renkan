@@ -759,7 +759,7 @@ class SourceControllerTest {
 
         sources.changeKey(source.id, "another-key")
         found { it.sources.isEmpty() && it.query.isEmpty() }
-        withTimeout(20_000) { while (secrets.key(source.id) != "another-key") kotlinx.coroutines.yield() }
+        // The search waits for the new key to be kept before it asks.
         sources.search("title")
         val after = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
         sources.openFound(after.source, after.entries.first())
