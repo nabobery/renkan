@@ -970,12 +970,16 @@ class LibraryScreenTest {
         assertEquals(listOf("rename travel Trips"), library.calls)
     }
 
-    /** Shows [before] to the first read once [armed], and [after] to every later read. */
+    /** Shows [unarmed] until [armed], then [before] to the first read and [after] to every later read. */
     @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
-    private class ChangingAfterFirstRead(private val before: LibraryState, private val after: LibraryState) : StateFlow<LibraryState> {
+    private class ChangingAfterFirstRead(
+        private val before: LibraryState,
+        private val after: LibraryState,
+        private val unarmed: LibraryState = before,
+    ) : StateFlow<LibraryState> {
         var armed = false
         private var reads = 0
-        override val value: LibraryState get() = if (!armed || reads++ == 0) before else after
+        override val value: LibraryState get() = if (!armed) unarmed else if (reads++ == 0) before else after
         override val replayCache: List<LibraryState> get() = listOf(value)
         override suspend fun collect(collector: FlowCollector<LibraryState>): Nothing {
             collector.emit(value)
@@ -1012,6 +1016,58 @@ class LibraryScreenTest {
             assertEquals(if (admitted) listOf("create Comics") else emptyList(), fake.calls, "$before then $after")
             assertEquals(admitted, closed, "$before then $after")
         }
+    }
+
+    @Test
+    fun aConfirmedCategoryChangeGoesBackExactlyWhenTheOneAdmissionCheckSubmitsIt() {
+        val accepted = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, editions = listOf(standard), categories = listOf(reading))
+        val changes = listOf(
+            accepted to accepted.copy(listingVersion = 2),
+            accepted to accepted.copy(updatingPrivacy = true),
+            accepted.copy(listingVersion = 2) to accepted,
+            accepted.copy(updatingPrivacy = true) to accepted,
+        )
+        for ((before, after) in changes) {
+            val fake = FakeLibrary(accepted)
+            val state = ChangingAfterFirstRead(before, after, unarmed = accepted)
+            val library = object : LocalLibrary by fake {
+                override val state: StateFlow<LibraryState> = state
+            }
+            var stayed = false
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Categories").performClick()
+                onNodeWithContentDescription("Delete Fixture Reading").performClick()
+                onNodeWithText("Titles stay in or outside your library as before.").assertIsDisplayed()
+                val confirm = onNodeWithText("Delete").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+                runOnIdle {
+                    state.armed = true
+                    confirm()
+                }
+                stayed = onAllNodesWithText("Titles stay in or outside your library as before.").fetchSemanticsNodes().isNotEmpty()
+            }
+            val admitted = before == accepted
+            assertEquals(if (admitted) listOf("delete reading") else emptyList(), fake.calls, "$before then $after")
+            assertEquals(!admitted, stayed, "$before then $after")
+        }
+    }
+
+    @Test
+    fun aCategoryChangeConfirmedTwiceBeforeItsDialogClosesIsSubmittedOnce() {
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, editions = listOf(standard), categories = listOf(reading)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Categories").performClick()
+            onNodeWithContentDescription("Delete Fixture Reading").performClick()
+            onNodeWithText("Titles stay in or outside your library as before.").assertIsDisplayed()
+            val confirm = onNodeWithText("Delete").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+            runOnIdle {
+                confirm()
+                confirm()
+            }
+            onNodeWithText("Done").assertIsDisplayed()
+        }
+        assertEquals(listOf("delete reading"), library.calls)
     }
 
     @Test

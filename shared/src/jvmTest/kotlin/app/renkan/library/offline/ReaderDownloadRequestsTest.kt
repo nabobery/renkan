@@ -1,5 +1,11 @@
 package app.renkan.library.offline
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteException
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
@@ -11,7 +17,10 @@ import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.useThenClose
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -141,17 +150,42 @@ class ReaderDownloadRequestsTest {
         withTimeout(10.seconds) { queue.state.first { it.running == request.id } }
     }
 
+    /**
+     * Refuses to delete a request, so the library cannot store a finished download, until the person asks for its chapter
+     * again: asking marks the request as the person's in the write that returns it. Every retry of the queue before that
+     * fails, so none can store the outcome first.
+     */
+    private class RefusingFinish : SQLiteDriver {
+        val refusing = AtomicBoolean(false)
+
+        override fun open(fileName: String): SQLiteConnection {
+            val connection = BundledSQLiteDriver().open(fileName)
+            return object : SQLiteConnection by connection {
+                override fun prepare(sql: String): SQLiteStatement {
+                    if (sql.startsWith("UPDATE download_request SET origin")) refusing.set(false)
+                    if (refusing.get() && sql.startsWith("DELETE FROM download_request")) throw SQLiteException("refused")
+                    return connection.prepare(sql)
+                }
+            }
+        }
+    }
+
+    private fun queueTest(driver: SQLiteDriver, body: suspend QueueFixture.() -> Unit) = libraryTest { path ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db -> queueFixture(db, path) { body() } }
+    }
+
+    private val refusingFinish = RefusingFinish()
+
     @Test
-    fun askingAgainForTheSameRequestRetriesAnUnsavedOutcome() = queueTest {
+    fun askingAgainForTheSameRequestRetriesAnUnsavedOutcome() = queueTest(refusingFinish) {
         val chapter = chapters(source()).first()
         enqueue(chapter)
-        rawExecute(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        refusingFinish.refusing.set(true)
         val runtime = runtime(LazyOfflineStore { store })
         try {
             val running = checkNotNull(runtime.open()).queue
             running.state.first { it.stopped == DownloadQueueStop.StatusNotSaved && it.running == null }
             val unchanged = checkNotNull(request(chapter))
-            rawExecute(path, "DROP TRIGGER refuse_finish")
             assertEquals(unchanged, runtime.readerRequests.downloadAgain(chapter))
             withTimeout(5.seconds) { running.state.first { it.stopped == null } }
             assertNull(request(chapter))
