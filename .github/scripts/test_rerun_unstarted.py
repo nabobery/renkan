@@ -433,6 +433,37 @@ class RerunUnstartedMainTest(unittest.TestCase):
         self.assertEqual([5], github.reruns)
         self.assertEqual([("owner", "feature"), ("owner", "feature")], github.pull_reads)
 
+    def test_the_live_push_run_whose_apple_workflow_was_abandoned_is_rerun(self):
+        # The shape of CI run 53175910346 once Required checks reads "abandoned" as a needed job not passing: the
+        # Apple workflow's job has no entry of its own, and its one inner job was never acquired.
+        def ran(name: str, *steps: str) -> dict:
+            return job(name, "success", steps=[step(each, "success") for each in ("Set up job", *steps, "Complete job")])
+
+        apple = unstarted("Apple / iOS simulator build and test")
+        aggregate = required(steps=[step("Set up job", "success"), step(READ, "success"), step(VERDICT, "failure"),
+                                    step("Check out the scripts", "skipped"),
+                                    step("Download the Linux JVM test results", "skipped"),
+                                    step("Download the results of the first Windows shard", "skipped"),
+                                    step("Download the results of the second Windows shard", "skipped"),
+                                    step("Check the JVM test skips and the Windows shards", "skipped"),
+                                    step("Complete job", "success")])
+        jobs = [ran("Build and test", "Test and build"), ran("Select jobs", "Select the jobs this change needs"),
+                ran("Windows / Windows package and launch", "Install the first MSI"), apple,
+                ran("Windows / JVM tests (2 of 2)", "Run the shared JVM tests"),
+                ran("Windows / JVM tests (1 of 2)", "Run the shared JVM tests"), aggregate]
+        run = ci_run("push", head_sha="974c00f31d62730a68241841fba65bf594571565",
+                     referenced_workflows=[{"path": f"{REPO}/.github/workflows/apple.yml@974c00f31d62730a68241841fba65bf594571565",
+                                            "ref": "refs/heads/main", "sha": "974c00f31d62730a68241841fba65bf594571565"}])
+        github = FakeGitHub([run, copy.deepcopy(run)], jobs, took_by_no_runner(apple),
+                            files={"974c00f31d62730a68241841fba65bf594571565": TRUSTED})
+        self.assertEqual((0, "rerun=true\n"), self.decide(github))
+        self.assertEqual([5], github.reruns)
+        aggregate["steps"][1] = step(READ, "failure")
+        aggregate["steps"][2] = step(VERDICT, "skipped")
+        github = FakeGitHub([run, copy.deepcopy(run)], jobs, took_by_no_runner(apple),
+                            files={"974c00f31d62730a68241841fba65bf594571565": TRUSTED})
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+
     def test_a_push_run_that_lost_a_job_to_no_runner_is_rerun(self):
         github = self.ci_failure(ci_run("push"))
         self.assertEqual((0, "rerun=true\n"), self.decide(github))
@@ -832,6 +863,7 @@ class RequiredChecksReadStepTest(unittest.TestCase):
             environment = dict(os.environ, NEEDS=value, GITHUB_OUTPUT=str(output))
             result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
                                     env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.log = result.stdout.decode()
             return result.returncode, output.read_text()
 
     def test_every_needed_job_passed_or_was_not_needed(self):
@@ -850,6 +882,34 @@ class RequiredChecksReadStepTest(unittest.TestCase):
         for case, value in cases.items():
             with self.subTest(case=case):
                 self.assertEqual((0, "passed=false\n"), self.read(value))
+
+    def test_a_needed_job_abandoned_is_read_as_not_passed(self):
+        # GitHub gave needs.apple.result == "abandoned" when the Apple workflow's one job was never acquired.
+        live = ('{ "changes": {"result":"success","outputs":{"windows":"true","apple":"true"}}, '
+                '"build": {"result":"success"}, "windows": {"result":"success"}, '
+                '"apple": {"result":"abandoned","outputs":{}} }')
+        self.assertEqual((0, "passed=false\n"), self.read(live))
+        self.assertIn("::error::apple is abandoned, not success", self.log)
+        cases = {"windows abandoned": needs(windows="abandoned"),
+                 "build abandoned": needs(build="abandoned"),
+                 "select jobs abandoned": needs(changes="abandoned", windows="skipped", apple="skipped", selection={}),
+                 "abandoned after select jobs failed": needs(changes="failure", windows="skipped", apple="abandoned",
+                                                             selection={}),
+                 "abandoned although not selected": needs(apple="abandoned",
+                                                          selection={"windows": "true", "apple": "false"})}
+        for case, value in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual((0, "passed=false\n"), self.read(value))
+
+    def test_an_unknown_result_fails_the_read_and_names_the_job_and_value(self):
+        status, output = self.read(needs(apple="superseded"))
+        self.assertNotEqual(0, status)
+        self.assertEqual("", output)
+        self.assertIn('apple has the result "superseded"', self.log)
+        self.assertNotIn("(not a string)", self.log)
+        status, output = self.read(needs(selection={"windows": "true", "apple": "maybe"}))
+        self.assertNotEqual(0, status)
+        self.assertIn('Select jobs gave apple "maybe"', self.log)
 
     def test_a_result_or_selection_that_is_not_exactly_a_known_value_fails_the_read(self):
         cases = {"selection false and a newline": needs(selection={"windows": "true", "apple": "false\n"}),

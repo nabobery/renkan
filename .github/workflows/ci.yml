@@ -178,18 +178,24 @@ jobs:
           command -v jq >/dev/null || { echo "::error::jq is missing"; exit 1; }
           jq -e 'type == "object"' <<<"$NEEDS" >/dev/null || { echo "::error::The needed jobs are not an object"; exit 1; }
           # jq compares each value with the exact strings it may be, before bash reads it and drops trailing newlines.
+          # Besides the four results GitHub documents, a called workflow whose job no runner took is "abandoned",
+          # which never counts as passed. Any other value fails this step.
           result() {
             jq -r --arg job "$1" '.[$job].result as $value
-              | if any(("success", "failure", "cancelled", "skipped"); . == $value) then $value else error end' <<<"$NEEDS"
+              | if any(("success", "failure", "cancelled", "skipped", "abandoned"); . == $value) then $value
+                else error("\($job) has the result \($value | tojson), which is not one GitHub is known to give")
+                end' <<<"$NEEDS"
           }
           selection() {
             jq -r --arg job "$1" '.changes.outputs[$job] as $value
-              | if $value == "true" or $value == "false" then $value else error end' <<<"$NEEDS"
+              | if $value == "true" or $value == "false" then $value
+                else error("Select jobs gave \($job) \($value | tojson), not \"true\" or \"false\"")
+                end' <<<"$NEEDS"
           }
           passed=true
           expect() {
             local actual
-            actual=$(result "$1") || { echo "::error::$1 has no result GitHub gives"; exit 1; }
+            actual=$(result "$1") || { echo "::error::$1 has a result this step does not know"; exit 1; }
             if [ "$actual" = "$2" ]; then
               echo "$1: $actual"
             else
@@ -199,7 +205,7 @@ jobs:
           }
           expect changes success
           expect build success
-          changes=$(result changes) || { echo "::error::changes has no result GitHub gives"; exit 1; }
+          changes=$(result changes) || { echo "::error::changes has a result this step does not know"; exit 1; }
           if [ "$changes" = success ]; then
             for job in windows apple; do
               selected=$(selection "$job") || { echo "::error::Select jobs did not say whether $job runs"; exit 1; }
@@ -212,7 +218,7 @@ jobs:
           else
             # Select jobs did not pass, so it chose no jobs, and the ones that depend on it did not run.
             for job in windows apple; do
-              actual=$(result "$job") || { echo "::error::$job has no result GitHub gives"; exit 1; }
+              actual=$(result "$job") || { echo "::error::$job has a result this step does not know"; exit 1; }
               echo "$job: $actual"
             done
           fi
