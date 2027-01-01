@@ -34,10 +34,12 @@ class ManualBackupCleanupTest {
     private val running = ScheduleState(loaded = true, scheduled = true, folder = "Backups", schedule = daily)
     private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
     private fun keepsEveryCopy(newest: String) =
-        "Renkan keeps every copy it saves in this folder and never deletes one. Remove older copies by hand, and keep $newest."
+        "Renkan keeps every copy it saves in this folder and never deletes one. Remove older copies by hand. " +
+            "Keep $newest verified copies, and leave alone any file you aren't sure about."
     private val reminder = "Renkan never deletes copies in this folder. Remove older ones by hand."
     private val makeRoom = "To make room, use your file manager to move older copies from this schedule to another folder, or delete them."
-    private val guidance = "$makeRoom Keep at least the newest 7 here."
+    private val unsure = "A copy that failed can leave an incomplete file newer than those, so leave alone any file you aren't sure about."
+    private val guidance = "$makeRoom Keep at least the newest 7 verified copies here. $unsure"
     private val nearLimit = "This folder is almost at Renkan's file limit, so later copies may not be saved. $guidance"
     private val blocked = "Renkan can't save another copy in this folder because it has too many files. " +
         "The last verified copy was saved Monday. $guidance"
@@ -78,18 +80,19 @@ class ManualBackupCleanupTest {
         onNodeWithText(keepsEveryCopy("at least the newest 3")).assertExists()
         onNode(hasSetTextAction()).performTextReplacement("1")
         waitForIdle()
-        onNodeWithText(keepsEveryCopy("the newest ones")).assertExists()
+        onNodeWithText(keepsEveryCopy("the newest")).assertExists()
         onNodeWithText("newest 1", substring = true).assertDoesNotExist()
     }
 
     @Test
     fun aFolderWarningLeavesTheVerifiedSaveVisibleAndClearsWhenThereIsRoom() = runComposeUiTest {
-        backups.state.value = running.copy(manualCleanup = ManualCleanup.NearLimit, schedule = daily.copy(latest = CopyOutcome.CleanupIncomplete))
+        backups.state.value = running.copy(manualCleanup = ManualCleanup.NearLimit, schedule = daily.copy(beyondTarget = true))
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
         onNodeWithText("Last saved and verified Monday.").performScrollTo().assertIsDisplayed()
         onNodeWithText(nearLimit).performScrollTo().assertIsDisplayed()
         onNode(polite).assert(hasText(nearLimit))
-        onNodeWithText("The latest copy was saved and checked. $keptOlder").assertExists()
+        onNodeWithText("The latest copy was saved and checked.").assertExists()
+        onNodeWithText(keptOlder, substring = true).assertDoesNotExist()
         onNodeWithText(guidance).assertDoesNotExist()
         onNodeWithText("Renkan checks them again", substring = true).assertDoesNotExist()
         onNodeWithText("Keeps the newest", substring = true).assertDoesNotExist()
@@ -128,18 +131,19 @@ class ManualBackupCleanupTest {
         waitForIdle()
         onNodeWithText(
             "Renkan can't save another copy in this folder because it has too many files. " +
-                "No verified copy has been saved in this folder yet. $makeRoom",
+                "No verified copy has been saved in this folder yet. $makeRoom Keep the newest verified copies here. $unsure",
         ).performScrollTo().assertIsDisplayed()
         onNodeWithText("Keep at least the newest", substring = true).assertDoesNotExist()
     }
 
     @Test
     fun aVerifiedRunThatKeptOlderCopiesReadsAsSavedAndRaisesNoNotice() = runComposeUiTest {
-        val kept = daily.copy(latest = CopyOutcome.CleanupIncomplete, beyondTarget = true)
+        val kept = daily.copy(beyondTarget = true)
         assertNull(backupNotice(kept, now = 2))
         backups.state.value = running.copy(manualCleanup = ManualCleanup.Normal, schedule = kept)
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
-        onNodeWithText("The latest copy was saved and checked. $keptOlder").assertExists()
+        onNodeWithText("The latest copy was saved and checked.").assertExists()
+        onNodeWithText(keptOlder, substring = true).assertDoesNotExist()
         onNodeWithText("Some files couldn't be removed.").assertDoesNotExist()
         onNodeWithText("This folder holds more of this schedule's copies than the target.").assertExists()
         onNodeWithText(guidance).performScrollTo().assertIsDisplayed()
@@ -163,23 +167,6 @@ class ManualBackupCleanupTest {
         onNodeWithText(nearLimit).assertExists()
         onNodeWithText(blocked).assertDoesNotExist()
         onNodeWithText(keptOlder, substring = true).assertDoesNotExist()
-    }
-
-    @Test
-    fun cleanupAloneDoesNotImplyASaveOrHideALibrarySizeFailure() = runComposeUiTest {
-        val noSave = daily.copy(lastSuccess = null, latest = CopyOutcome.CleanupIncomplete)
-        backups.state.value = running.copy(manualCleanup = ManualCleanup.Normal, schedule = noSave)
-        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
-        onNodeWithText("No copy has been saved yet.").assertExists()
-        onNodeWithText("Last saved and verified", substring = true).assertDoesNotExist()
-        onNodeWithText(keptOlder).assertExists()
-        onNodeWithText("saved and checked", substring = true).assertDoesNotExist()
-        onNodeWithText(guidance).assertExists()
-        onNodeWithText("Renkan checks them again", substring = true).assertDoesNotExist()
-        backups.state.value = backups.state.value.copy(schedule = noSave.copy(latest = CopyOutcome.TooLarge))
-        waitForIdle()
-        onNodeWithText(CopyOutcome.TooLarge.text()).assertExists()
-        onNodeWithText(setupBlocked, substring = true).assertDoesNotExist()
     }
 
     @Test

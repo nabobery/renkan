@@ -66,7 +66,6 @@ internal const val RECOVERY_STATUS_TAG = "recovery-status"
 internal const val FORGET_UNFINISHED_FIX_TAG = "forget-unfinished-fix"
 private const val SUGGESTED_KEPT = 7
 private const val NEVER_DELETES = "Renkan never deletes copies in this folder. Remove older ones by hand."
-private const val KEPT_OLDER_COPIES = "Older copies stay in this folder."
 internal const val BACK_UP_NOW_EXPLANATION =
     "Back up now makes a copy at once, also while the schedule is paused. The schedule never deletes copies made this way."
 internal const val OLD_FOLDER_COPIES =
@@ -161,12 +160,16 @@ private fun ManualCleanup.warning(schedule: DailySchedule) = when (this) {
 }
 
 /** What setup says about a folder where Renkan never deletes a copy, with the [kept] count when it is valid. */
-private fun keepsEveryCopy(kept: Int?) = "Renkan keeps every copy it saves in this folder and never deletes one. Remove older copies by hand, " +
-    "and keep ${kept?.let { "at least the newest $it" } ?: "the newest ones"}."
+private fun keepsEveryCopy(kept: Int?) = "Renkan keeps every copy it saves in this folder and never deletes one. Remove older copies by hand. " +
+    "Keep ${kept?.let { "at least the newest $it" } ?: "the newest"} verified copies, and leave alone any file you aren't sure about."
 
-/** How to make room by hand, keeping the newest [kept] copies when that count can be read. */
-private fun makeRoom(kept: Int?) = "To make room, use your file manager to move older copies from this schedule to another folder, or delete them." +
-    (kept?.let { " Keep at least the newest $it here." } ?: "")
+/**
+ * How to make room by hand, keeping the newest [kept] verified copies when that count can be read. A failed copy can
+ * leave an incomplete file newer than the verified ones, and the screen can't say which file is which.
+ */
+private fun makeRoom(kept: Int?) = "To make room, use your file manager to move older copies from this schedule to another folder, or delete them. " +
+    "Keep ${kept?.let { "at least the newest $it" } ?: "the newest"} verified copies here. A copy that failed can leave an incomplete " +
+    "file newer than those, so leave alone any file you aren't sure about."
 
 /** Whether [this] room's own warning says how to make room. */
 private val ManualCleanup.full get() = this == ManualCleanup.NearLimit || this == ManualCleanup.Blocked
@@ -202,8 +205,6 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
         }
         val result = when {
             state.needsFolderAccess -> "Renkan lost access to this folder. Choose the same folder so Renkan can check the unfinished copy."
-            manual && schedule.latest == CopyOutcome.CleanupIncomplete ->
-                if (last == null) KEPT_OLDER_COPIES else "${CopyOutcome.Saved.text()} $KEPT_OLDER_COPIES"
             folderFull -> "The latest copy wasn't saved because this folder had too many files."
             state.manualCleanup == ManualCleanup.Blocked && schedule.latest == CopyOutcome.TooLarge && schedule.limit == null ->
                 "The latest copy wasn't saved."
@@ -219,7 +220,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             }
         }
         if (manual && schedule.beyondTarget == true) Line("This folder holds more of this schedule's copies than the target.")
-        val crowded = manual && (folderFull || schedule.beyondTarget == true || schedule.latest == CopyOutcome.CleanupIncomplete)
+        val crowded = manual && (folderFull || schedule.beyondTarget == true)
         if (crowded && state.manualCleanup?.full != true) Explanation(makeRoom(schedule.kept))
         if (state.needsFolderAccess) {
             OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
@@ -276,10 +277,6 @@ internal const val FORGET_UNFINISHED_TITLE = "Turn off backups and stop checking
 internal const val FORGET_UNFINISHED =
     "Renkan will stop scheduled backups and forget the unfinished copy. Files in the folder stay where they are. " +
         "The unfinished file may be incomplete."
-internal const val FORGET_CLEANUP_TITLE = "Turn off backups before the check finishes?"
-internal const val FORGET_CLEANUP =
-    "The latest copy was saved and checked. Renkan hadn't finished checking the older copies in this folder. " +
-        "It never deletes them, so every file stays where it is."
 internal const val FORGET_KEY =
     "This device will also forget the schedule's key. Earlier copies open only with the recovery secret you saved at setup."
 
@@ -291,10 +288,10 @@ internal const val FORGET_KEY =
 private fun ForgetUnfinished(state: ScheduleState, copy: UnfinishedCopy, backups: ScheduledBackups) {
     AlertDialog(
         onDismissRequest = backups::keepChecking,
-        title = { Text(if (copy.incomplete) FORGET_UNFINISHED_TITLE else FORGET_CLEANUP_TITLE) },
+        title = { Text(FORGET_UNFINISHED_TITLE) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (copy.incomplete) FORGET_UNFINISHED else FORGET_CLEANUP)
+                Text(FORGET_UNFINISHED)
                 if (copy.encrypted) Text(FORGET_KEY)
             }
         },
@@ -312,7 +309,7 @@ private fun ForgetUnfinished(state: ScheduleState, copy: UnfinishedCopy, backups
                     ) { Text("Restore folder access") }
                 }
                 TextButton(onClick = { backups.forgetUnfinished(copy) }, enabled = !state.working) {
-                    Text(if (copy.incomplete) "Turn off and forget it" else "Turn off", color = MaterialTheme.colorScheme.error)
+                    Text("Turn off and forget it", color = MaterialTheme.colorScheme.error)
                 }
             }
         },

@@ -95,9 +95,6 @@ class TreeScheduledBackupsTest {
             onRead()
             return synchronized(this) { bytes[id] }?.inputStream() ?: throw FileNotFoundException()
         }
-
-        // As on Android's document providers, nothing can be deleted only while it still matches.
-        override fun deleteIfUnchanged(id: String, digest: String) = false
     }
 
     /** A dedicated in-memory store that never holds a real credential. */
@@ -405,7 +402,7 @@ class TreeScheduledBackupsTest {
             }
             val full = settled(backups) { it.manualCleanup == ManualCleanup.Blocked }
             assertEquals(true, full.schedule!!.beyondTarget)
-            assertEquals(CopyOutcome.CleanupIncomplete, full.schedule!!.latest)
+            assertEquals(CopyOutcome.Saved, full.schedule!!.latest)
             assertEquals(now, full.schedule!!.lastSuccess!!.epochMillis)
             val lastSaved = now
 
@@ -429,7 +426,7 @@ class TreeScheduledBackupsTest {
             visible.value = true
             val resumed = settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }
             assertNull(resumed.schedule!!.limit)
-            assertEquals(CopyOutcome.CleanupIncomplete, resumed.schedule!!.latest)
+            assertEquals(CopyOutcome.Saved, resumed.schedule!!.latest)
             assertEquals(true, resumed.schedule!!.beyondTarget)
             assertEquals(capacity.maxFiles + 1, documents.created)
             val scan = checkNotNull(opened.library.backupTrees).journal.read()!!
@@ -1060,7 +1057,6 @@ class TreeScheduledBackupsTest {
                 assertTrue(asked.scheduled)
                 assertNull(asked.problem)
                 val copy = asked.forgetUnfinished!!
-                assertTrue(copy.incomplete)
                 assertTrue(copy.encrypted)
 
                 backups.forgetUnfinished(copy)
@@ -1079,40 +1075,48 @@ class TreeScheduledBackupsTest {
         }
     }
 
+    /** The schedule's records at [path], as the library keeps them, with each save they return from in [saved]. */
+    private class WatchedJournal(path: Path) : TreeJournal(path) {
+        val saved = MutableStateFlow<Properties?>(null)
+
+        override fun save(settings: Properties) {
+            super.save(settings)
+            saved.value = settings.clone() as Properties
+        }
+    }
+
     @Test
-    fun onlyCleanupLeftAfterAVerifiedCopyAsksWithoutSayingTheCopyMayBeIncomplete() = libraryTest { path ->
-        val opened = open(path)
+    fun aVerifiedCopyLeftWithItsCleanupReadsAsSavedOnceTheKeyCantBeRead() = libraryTest { path ->
+        val journal = WatchedJournal(Path.of("$path.backup-tree"))
+        val operations = Mutex()
+        val opened = open(path, journal = journal, operations = operations)
         val backups = opened.backups
-        val journal = TreeJournal(Path.of("$path.backup-tree"))
         try {
-            opened.setUp()
+            opened.setUp(encrypted = true)
             visible.value = true
-            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            val saved = settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
             visible.value = false
-            checkNotNull(opened.library.backupTrees).operations.withLock {
-                journal.save(checkNotNull(journal.read()).apply { setProperty("pruning", "true") })
-                grants.reads.clear()
-                grants.writes.clear()
-            }
-            backups.turnOff()
-            val earlier = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
+            // Records as an earlier version left them when the app stopped after a verified copy, before its cleanup.
+            operations.withLock { journal.save(checkNotNull(journal.read()).apply { setProperty("pruning", Uuid.random().toString()) }) }
+            keys.failLoad = true
+            now += day / 2
+            visible.value = true
+            val cleared = withTimeoutOrNull(10_000) { journal.saved.first { it != null && !it.containsKey("pruning") } }
+                ?: throw AssertionError("Still ${journal.read()}")
+            assertEquals(CopyResult.Saved.name, cleared.getProperty("result"))
+            // A change of the target reads the records and lists the folder again after the check.
+            backups.keep(3)
+            val checked = settled(backups) { it.schedule?.kept == 3 && !it.working }
+            assertEquals(CopyOutcome.Saved, checked.schedule?.latest)
+            assertEquals(saved.schedule?.lastSuccess, checked.schedule?.lastSuccess)
+            assertEquals(false, checked.schedule?.unfinished)
+            assertNull(checked.notice)
+            assertNull(checked.problem)
 
-            // The cleanup the question named is replaced by another before the answer arrives.
-            checkNotNull(opened.library.backupTrees).operations.withLock {
-                journal.save(checkNotNull(journal.read()).apply { setProperty("pruning", Uuid.random().toString()) })
-            }
-            backups.forgetUnfinished(earlier)
-            val refused = settled(backups) { it.problem == ScheduleProblem.UnfinishedCopyChanged && !it.working }
-            assertTrue(refused.scheduled)
-            assertTrue(journal.read()!!.containsKey("pruning"))
-
             backups.turnOff()
-            val asked = settled(backups) { it.forgetUnfinished != null && !it.working }
-            assertEquals(CopyOutcome.LostAccess, asked.schedule?.latest)
-            assertEquals(UnfinishedCopy(incomplete = false, encrypted = false, asked.forgetUnfinished!!.attempt), asked.forgetUnfinished)
-            assertTrue(asked.forgetUnfinished!!.attempt != earlier.attempt)
-            backups.forgetUnfinished(asked.forgetUnfinished!!)
-            settled(backups) { !it.scheduled && !it.working }
+            val off = settled(backups) { !it.scheduled && !it.working }
+            assertNull(off.forgetUnfinished)
+            assertNull(off.problem)
             assertNull(journal.read())
             assertEquals(setOf("1"), synchronized(documents) { documents.bytes.keys })
         } finally {

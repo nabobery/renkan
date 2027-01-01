@@ -186,7 +186,6 @@ class ScheduledCopyIntegrationDeviceTest {
         val root = context.noBackupFilesDir.resolve("scheduled-integration").resolve(folder)
         val state = root.resolve("trial.properties")
         val source = root.resolve("source.db")
-        var declined = 0
 
         /** Each call reopens the secret store and the schedule's journal, as a restarted app would. */
         fun schedule(
@@ -206,7 +205,7 @@ class ScheduledCopyIntegrationDeviceTest {
         /** A store that holds nothing, as on a new device. Loading from it creates no key. */
         fun emptyStore() = AndroidSecretStore(root.resolve("empty-keys"), AndroidBackupKeys("${alias}empty."))
 
-        /** The production adapter, restricted to documents this trial created. It never deletes a document. */
+        /** The production adapter, restricted to documents this trial created. It has no way to delete a document. */
         fun documents(uri: String, calls: BlockingCalls, folder: IntegrationFolder, unknownSpace: Boolean = false): TreeDocuments {
             check(uri == reference)
             val provider = AndroidTreeDocuments(context, uri, calls)
@@ -216,12 +215,6 @@ class ScheduledCopyIntegrationDeviceTest {
                 override fun create(name: String) = provider.create(name).also(folder::created)
                 override fun input(id: String) = provider.input(folder.requireCreated(id))
                 override fun output(id: String) = provider.output(folder.requireCreated(id))
-
-                override fun deleteIfUnchanged(id: String, digest: String): Boolean {
-                    check(!provider.deleteIfUnchanged(folder.requireCreated(id), digest))
-                    declined++
-                    return false
-                }
             }
         }
 
@@ -279,7 +272,7 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(CopyResult.NotDue, schedule.onForeground(db))
                 now = unknown.nextDue
                 repeat(3) { run ->
-                    assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+                    assertEquals(CopyResult.Saved, schedule.onForeground(db))
                     if (run == 1) {
                         val near = checkNotNull(schedule.retention())
                         assertEquals(TreeRoom.OneLeft, near.room)
@@ -298,7 +291,6 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(CopyResult.TooLarge, blocked.schedule.result)
                 assertEquals(now - DAY, blocked.schedule.lastSuccess)
                 assertEquals(capacity.maxFiles, folder.documents.size)
-                assertEquals(3, trial.declined)
                 val oldest = withBlockingCalls { calls ->
                     val documents = trial.documents(trial.reference, calls, folder)
                     for (document in folder.documents) requireEncrypted(documents, calls, document)
@@ -339,7 +331,7 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(TreeSizeLimit.Folder, freed.sizeLimit)
                 assertEquals(now - DAY, freed.schedule.lastSuccess)
                 now += DAY
-                assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
                 val journal = checkNotNull(TreeJournal(trial.root.resolve("schedule").toPath()).read())
                 assertEquals("6", journal.getProperty("number"))
                 assertFalse(journal.containsKey("owned.1"))
@@ -349,7 +341,6 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(TreeRoom.Blocked, resumed.room)
                 assertEquals(TreeCleanup.Pending, resumed.cleanup)
                 assertNull(resumed.sizeLimit)
-                assertEquals(1, trial.declined)
                 withBlockingCalls { calls -> requireEncrypted(trial.documents(trial.reference, calls, folder), calls, folder.documents.last()) }
 
                 val locked = trial.schedule(folder, journal = "locked", locked = true).discover(trial.reference)

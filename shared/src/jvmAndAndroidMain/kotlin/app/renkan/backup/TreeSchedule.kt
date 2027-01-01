@@ -35,20 +35,27 @@ private const val DAY_MILLIS = 86_400_000L
 /** How long the schedule waits after [failures] failures in a row. */
 internal fun retryWait(failures: Int): Long = minOf(FIRST_RETRY_MILLIS shl (failures.coerceIn(1, 6) - 1), DAY_MILLIS)
 
-/** The schedule as its records say, due no earlier than a wait after a failure allows. */
-private fun Properties.treeStatus(): DailyStatus? {
+/**
+ * The schedule as its records say, due no earlier than a wait after a failure allows. Only a copy being written is
+ * unfinished, and a count to keep outside [FEWEST_KEPT_COPIES] to [MOST_KEPT_COPIES] reads as unknown. An earlier
+ * version checked older copies only after a verified copy, so a result of [CopyResult.CleanupIncomplete] it recorded,
+ * and the `pruning` entry it left, say that copy was saved.
+ */
+internal fun Properties.treeStatus(): DailyStatus? {
     val status = statusOfSchedule() ?: return null
-    val retry = getProperty("retry")?.toLongOrNull() ?: return status
-    return if (retry > status.nextDue) status.copy(nextDue = retry) else status
+    val retry = getProperty("retry")?.toLongOrNull()
+    return status.copy(
+        retention = status.retention?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES },
+        result = if (status.result == CopyResult.CleanupIncomplete) CopyResult.Saved else status.result,
+        unfinished = containsKey("attempt"),
+        nextDue = if (retry != null && retry > status.nextDue) retry else status.nextDue,
+    )
 }
 
-/**
- * What names the copy these records leave unfinished: the schedule with its attempt, or with the cleanup left after a
- * verified copy, which has an id of its own. Null when they leave none.
- */
+/** What names the copy these records leave unfinished: the schedule with its attempt. Null when they leave none. */
 internal fun Properties.unfinishedAttempt(): String? {
-    val status = statusOfSchedule()?.takeIf { it.unfinished } ?: return null
-    return "${status.id}/${getProperty("attempt") ?: "cleanup/${getProperty("pruning")}"}"
+    val status = treeStatus()?.takeIf { it.unfinished } ?: return null
+    return "${status.id}/${getProperty("attempt")}"
 }
 
 /** The records no longer name the unfinished copy a person agreed to forget. */
@@ -101,7 +108,7 @@ internal class TreeSchedule(
                 val listing = listing()
                 val cleanup = when {
                     settings == null || keep == null -> TreeCleanup.Unknown
-                    settings.ownedNumbers(listing.copyIds).drop(keep).any { !settings.containsKey("protected.$it") } -> TreeCleanup.Pending
+                    settings.ownedNumbers(listing.copyIds).size > keep -> TreeCleanup.Pending
                     else -> TreeCleanup.Clear
                 }
                 listing.room to cleanup
@@ -166,15 +173,6 @@ internal class TreeSchedule(
         }
     }
 
-    suspend fun protect(number: Long) = access.operations.withLock {
-        withContext(Dispatchers.IO) {
-            val settings = checkNotNull(journal.read())
-            require(settings.containsKey("owned.$number"))
-            settings.setProperty("protected.$number", "true")
-            journal.save(settings)
-        }
-    }
-
     private suspend fun <T> folder(tree: String, key: RecoverySecret?, block: TreeFolder.() -> T) = withBlockingCalls { calls ->
         TreeFolder(tree, documents(tree, calls), calls, capacity, key).block()
     }
@@ -214,8 +212,12 @@ internal class TreeSchedule(
         var leased = false
         try {
             val settings = journal.read() ?: return@withContext CopyResult.NotDue
+            // Nothing here deletes a copy, so the cleanup an earlier version left after a verified copy needs neither
+            // the folder nor the key: its record goes, and the verified copy stands.
+            val cleared = settings.remove("pruning") != null
+            if (cleared) settings.report(CopyResult.Saved)
             val schedule = checkNotNull(settings.treeStatus())
-            if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
+            if (!schedule.unfinished && now() < schedule.nextDue) return@withContext if (cleared) CopyResult.Saved else CopyResult.NotDue
             capacity.reserved(memory) {
                 leased = true
                 settings.execute(schedule, database)
@@ -248,10 +250,6 @@ internal class TreeSchedule(
                 return finish(CopyResult.Interrupted, next = NextTry.Cleared)
             }
             return finish(CopyResult.Interrupted)
-        }
-        if (containsKey("pruning")) {
-            folder(tree, key) { prune(this, schedule) }
-            return finish(CopyResult.CleanupIncomplete)
         }
 
         folder(tree, key) {
@@ -294,8 +292,7 @@ internal class TreeSchedule(
             return finish(result, sizeLimit = limit, next = if (byHand) NextTry.Soon else NextTry.Later)
         }
         remember(checked)
-        finish(CopyResult.Saved, pruning = true)
-        return finish(folder(tree, key) { prune(this, schedule) })
+        return finish(CopyResult.Saved)
     }
 
     /** Records [copy] as verified, which makes the next copy due a day after [copy] was made. */
@@ -309,20 +306,12 @@ internal class TreeSchedule(
         setProperty("digest.$number", copy.digest)
     }
 
-    private fun Properties.finish(
-        result: CopyResult,
-        pruning: Boolean = false,
-        sizeLimit: TreeSizeLimit? = null,
-        next: NextTry = nextTryAfter(result),
-    ): CopyResult {
+    private fun Properties.finish(result: CopyResult, sizeLimit: TreeSizeLimit? = null, next: NextTry = nextTryAfter(result)): CopyResult {
         for (key in listOf("attempt", "time", "document", "expected")) remove(key)
-        if (pruning) setProperty("pruning", Uuid.random().toString()) else remove("pruning")
         return report(result, sizeLimit, next)
     }
 
-    /** Pruning runs only once a copy is saved, so its results clear the wait too. */
-    private fun nextTryAfter(result: CopyResult) =
-        if (result == CopyResult.Saved || result == CopyResult.CleanupIncomplete) NextTry.Cleared else NextTry.Later
+    private fun nextTryAfter(result: CopyResult) = if (result == CopyResult.Saved) NextTry.Cleared else NextTry.Later
 
     private fun Exception.sizeLimit() = when {
         this is CopyRefused && reason == CopyResult.TooLarge -> TreeSizeLimit.Folder
@@ -354,7 +343,7 @@ internal class TreeSchedule(
     }
 
     private fun Properties.forget(number: Long) {
-        for (prefix in listOf("owned", "time", "id", "digest", "protected")) remove("$prefix.$number")
+        for (prefix in listOf("owned", "time", "id", "digest")) remove("$prefix.$number")
     }
 
     private fun Properties.reconcileOwnership(children: Set<String>) = ownedNumbers(children, forgetMissing = true)
@@ -366,41 +355,6 @@ internal class TreeSchedule(
                 if (!present && forgetMissing) forget(number)
                 present
             }.sortedDescending()
-
-    private fun Properties.prune(folder: TreeFolder, schedule: DailyStatus): CopyResult {
-        val keep = schedule.retention ?: return CopyResult.CleanupIncomplete
-        val children = try {
-            folder.children()
-        } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
-            return CopyResult.CleanupIncomplete
-        }
-        val numbers = reconcileOwnership(children)
-        fun owned(number: Long): TreeCopy {
-            val header = CopyHeader(Uuid.parse(getProperty("id.$number")), getProperty("time.$number").toLong(), ScheduledRun(schedule.id, number))
-            return TreeCopy(getProperty("tree"), getProperty("owned.$number"), header, getProperty("digest.$number"))
-        }
-        var outcome = CopyResult.Saved
-        for (index in numbers.lastIndex downTo keep) {
-            val number = numbers[index]
-            if (containsKey("protected.$number")) continue
-            try {
-                val newer = numbers.asSequence().take(index).map(::owned).filter(folder::matches).take(keep)
-                val candidate = owned(number)
-                if (newer.count() < keep || !folder.matches(candidate)) {
-                    outcome = CopyResult.CleanupIncomplete
-                    continue
-                }
-                if (!folder.remove(candidate)) return CopyResult.CleanupIncomplete
-                forget(number)
-                journal.save(this)
-            } catch (failure: Exception) {
-                if (failure is CancellationException) throw failure
-                return CopyResult.CleanupIncomplete
-            }
-        }
-        return outcome
-    }
 
     suspend fun discover(tree: String) = access.operations.withLock {
         capacity.reserved(memory) { folder(tree, secret()) { scan() } }

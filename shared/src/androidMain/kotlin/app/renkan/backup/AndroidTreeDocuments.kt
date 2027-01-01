@@ -114,9 +114,6 @@ internal class AndroidTreeDocuments(
             throw failure
         }
     }
-
-    // SAF has no conditional delete. A provider can replace the document after the last read.
-    override fun deleteIfUnchanged(id: String, digest: String) = false
 }
 
 /**

@@ -234,7 +234,7 @@ internal class TreeScheduledBackups(
 
     /** Only encrypted schedules may name a secret, and they must name a valid one. */
     private fun owner(settings: Properties): DailyStatus? = try {
-        settings.statusOfSchedule()?.takeIf { status -> status.encrypted == (status.secretId?.let(::Sha256) != null) }
+        settings.treeStatus()?.takeIf { status -> status.encrypted == (status.secretId?.let(::Sha256) != null) }
     } catch (_: RuntimeException) {
         null
     }
@@ -604,7 +604,7 @@ internal class TreeScheduledBackups(
         val after = withContext(Dispatchers.IO) { access.journal.read() } ?: return null
         val status = checkNotNull(owner(after))
         val attempt = after.unfinishedAttempt() ?: return null
-        return UnfinishedCopy(incomplete = after.containsKey("attempt"), encrypted = status.encrypted, attempt = attempt)
+        return UnfinishedCopy(encrypted = status.encrypted, attempt = attempt)
     }
 
     /**

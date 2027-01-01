@@ -144,11 +144,10 @@ data class ScheduleState(
 }
 
 /**
- * A copy left unfinished that turning off would forget. [incomplete] holds when the copy itself was never checked, so the
- * file may be incomplete, and is false when only checking older copies is left after a verified one. [encrypted] holds
- * for an encrypted schedule, whose key the device forgets too. Each question is for one schedule and one attempt.
+ * A copy left unfinished, never checked and so perhaps incomplete, that turning off would forget. [encrypted] holds for
+ * an encrypted schedule, whose key the device forgets too. Each question is for one schedule and one attempt.
  */
-data class UnfinishedCopy(val incomplete: Boolean, val encrypted: Boolean, internal val attempt: String)
+data class UnfinishedCopy(val encrypted: Boolean, internal val attempt: String)
 
 /**
  * The folder's file count relative to the limit for new backups, independent of the last verified save. [Unknown] when

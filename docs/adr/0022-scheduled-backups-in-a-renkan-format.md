@@ -89,7 +89,7 @@ The minimum retention count is 2 so a fallback remains if the newest copy breaks
    - SAF has no conditional delete, and no delete that refuses a directory that isn't empty: `FileSystemProvider.deleteDocument` deletes a directory's contents with it.
    - No identity a document has survives a crash in a way Renkan can check.
 
-   So `AndroidTreeDocuments.deleteIfUnchanged` always refuses. At setup the schedule says that it keeps every copy and that the person removes older ones by hand, keeping the chosen number of newest copies, never fewer than two. It warns when the folder is close to its file limit and says how to make room. Once the folder is full, it keeps warning and gives the date of the last verified copy. A run that verified its copy and left older ones reads as saved, not as a failure.
+   So Android's `TreeDocuments` has no delete, and a verified copy leaves no cleanup to finish or resume. At setup the schedule says that it keeps every copy and that the person removes older ones by hand, keeping the chosen number of newest verified copies, never fewer than two, and leaving alone any file they aren't sure about. It warns when the folder is close to its file limit and says how to make room. Once the folder is full, it keeps warning and gives the date of the last verified copy. A run that verified its copy reads as saved, not as a failure, and whether older copies are beyond the target comes from the folder's listing.
 
    This can change for a provider that offers a conditional delete or a stable document identity. It can also change for a delete made only within one uninterrupted operation and never replayed after a restart, once device evidence shows that is safe. The desktop keeps deleting older copies through `removeOwned`.
 
