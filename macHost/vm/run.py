@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 import fetch
 import images
@@ -765,18 +766,32 @@ def new_vms(run):
 EARLY_DEATH_DEADLINE = 5
 
 
+def window_inventories(run, start, limit=EARLY_DEATH_DEADLINE):
+    """Takes inventories of unnamed VMs from start until one finds none, and returns those that ended before the
+    limit as (began, ended, vms), in seconds from start. An inventory that ends past the limit settles nothing,
+    whatever it found."""
+    taken = []
+    while (began := time.monotonic() - start) < limit:
+        vms = new_vms(run)
+        ended = time.monotonic() - start
+        if ended >= limit:
+            break
+        taken.append((began, ended, vms))
+        if not vms:
+            break
+        time.sleep(0.0005)
+    return taken
+
+
+def cleared_ms(inventories):
+    """Milliseconds from start to the end of the first timely inventory that found no unnamed VM, or None."""
+    return next((ended * 1000 for _, ended, vms in inventories if not vms), None)
+
+
 def cleared_within(run, start, limit=EARLY_DEATH_DEADLINE):
     """Milliseconds from start to the end of an inventory that found no unnamed VM, or None unless one ended before
-    the limit. An inventory that ends past the limit settles nothing, whatever it found."""
-    while time.monotonic() - start < limit:
-        vms = new_vms(run)
-        elapsed = time.monotonic() - start
-        if elapsed >= limit:
-            return None
-        if not vms:
-            return elapsed * 1000
-        time.sleep(0.0005)
-    return None
+    the limit."""
+    return cleared_ms(window_inventories(run, start, limit))
 
 
 def owner_killed(run):
@@ -790,7 +805,7 @@ def early_death(label, decoy_after=False, **settings):
     unnamed-VM rule. Only the parent signals the owner: it has not reaped it, so the PID cannot name another
     process."""
     run = Run(mode="spawn", block=True, label=label, **settings)
-    decoy = None
+    decoy = decoy_ready = None
     try:
         run.wait_for("launched")
         deadline = time.monotonic() + 10
@@ -804,11 +819,16 @@ def early_death(label, decoy_after=False, **settings):
         start = time.monotonic()
         if decoy_after:
             decoy = blocked_run(f"{label}-decoy")
+            decoy_ready = time.monotonic() - start
         run.parent.wait(timeout=10)
-        cleared_ms = cleared_within(run, start)
+        inventories = window_inventories(run, start)
+        confirmed = cleared_ms(inventories)
         result = dict(namedBeforeKill=named_before_kill, candidatesAtKill=len(candidates_at_kill),
-                      confirmedMs=cleared_ms, refused=cleared_ms is None)
+                      confirmedMs=confirmed, refused=confirmed is None)
         if decoy is not None:
+            after = [vms for began, _, vms in inventories if began >= decoy_ready]
+            result.update(decoyReadyMs=decoy_ready * 1000, decoyInventories=len(after),
+                          decoyNamedInWindow=any(decoy.xpc in vms for vms in after))
             result["decoyUntouched"] = untouched(decoy)
             end_blocked(decoy)
             decoy = None
@@ -831,6 +851,17 @@ def early_death_passed(trial):
     return (not trial["namedBeforeKill"] and not trial["namedThroughEnd"] and trial["candidatesAtKill"] >= 1
             and trial["ownerKilled"] is True and not trial["refused"]
             and type(confirmed) in (int, float) and 0 <= confirmed < EARLY_DEATH_DEADLINE * 1000)
+
+
+def decoy_window_passed(t):
+    """A decoy started during the unnamed window passed only if an inventory that began once the decoy was ready and
+    ended within the deadline named it, no timely inventory cleared, and the rule cleared once the decoy ended. With
+    no such inventory, as when the decoy's setup took the whole window, the trial is inconclusive: None."""
+    if not t.get("decoyInventories"):
+        return None
+    return bool(t["refused"] and t["decoyNamedInWindow"] and t["decoyUntouched"] and t["clearedAfterDecoyEnded"]
+                and not t["namedBeforeKill"] and not t["namedThroughEnd"] and t["candidatesAtKill"] >= 1
+                and t["ownerKilled"] is True)
 
 
 def gate_attribution(repeats=5):
@@ -902,6 +933,7 @@ def gate_attribution(repeats=5):
         early[launch] = [early_death(f"early-{launch}", disclaim=disclaim) for _ in range(repeats)]
         early[f"{launch}-decoyDuringWindow"] = [early_death(f"earlyd-{launch}", disclaim=disclaim, decoy_after=True)]
 
+    decoy_trials = [t for name, trials in early.items() if "decoy" in name for t in trials]
     timed = [t for trials in cases.values() for t in trials if "crossCheck" in t]
     probe = [t for name, trials in cases.items() if name.endswith("-probe") for t in trials if "crossCheck" in t]
     app = [t for name, trials in cases.items() if name.endswith("-app") for t in trials if "crossCheck" in t]
@@ -918,16 +950,17 @@ def gate_attribution(repeats=5):
         "An owner killed with an unnamed VM running was confirmed by the unnamed-VM rule": all(
             early_death_passed(t) for name, trials in early.items() if "decoy" not in name for t in trials),
         "A decoy started during the unnamed window made the rule refuse, then clear": all(
-            t["refused"] and t["decoyUntouched"] and t["clearedAfterDecoyEnded"] and not t["namedBeforeKill"]
-            and not t["namedThroughEnd"] and t["candidatesAtKill"] >= 1 and t["ownerKilled"] is True
-            for name, trials in early.items() if "decoy" in name for t in trials),
+            decoy_window_passed(t) is True for t in decoy_trials),
     }
     responsibility = dict(
         probe=dict(vmIsOwner=all(t["responsible"]["vm"] == t["responsible"]["owner"] for t in probe)),
         app=dict(vmIsRunnerChain=all(t["responsible"]["vm"] == t["responsible"]["runner"] for t in app),
                  ownerIsRunnerChain=all(t["responsible"]["owner"] == t["responsible"]["runner"] for t in app)))
-    return dict(checks=checks, cases=cases, concurrent=concurrent, early=early, responsibility=responsibility,
-                bystandersAtStart=bystanders)
+    result = dict(checks=checks, cases=cases, concurrent=concurrent, early=early, responsibility=responsibility,
+                  bystandersAtStart=bystanders)
+    if any(decoy_window_passed(t) is None for t in decoy_trials):
+        result.update(status="INCONCLUSIVE", reason="a decoy's setup left no timely inventory after it was ready")
+    return result
 
 
 def differing_properties(first, second):
@@ -1207,14 +1240,31 @@ def tcc_trial():
 TCC_OUTCOMES = ("attributed", "attribution-failed", "start-failed", "invalid")
 # What VZ reports when the service itself was refused the disk: EPERM, the errno TCC gives for a denied file.
 VZ_PERMISSION_DENIED = re.compile(r"NSPOSIXErrorDomain Code=1\b|Operation not permitted")
-# Anything left that may name another file once the root image's path is taken out of an error.
-OTHER_FILE = re.compile(r"/|\.img\b")
+# What ends a path or file URL in VZ's error descriptions, and what may come before one.
+PATH_END = r"(?=$|[\s,;\"'<>(){}\[\]])"
+PATH_START = r"(?:^|(?<=[\s,;\"'<>(){}\[\]=]))"
+# Anything left that may name a file once the exact references to the root image are taken out of an error: a path,
+# a file URL, a file name with a disk image's extension, or the guest's kernel, whose file is named Image.
+OTHER_FILE = re.compile(r"/|file:|[\w.-]+\.(?i:img|raw|dmg|iso|asif|sparseimage|sparsebundle)(?![\w.-])|\bImage\b")
+
+
+def root_references(root):
+    """Every exact reference to [root] an error may hold: its path, or its file URL with or without a host and
+    percent-encoding, each bounded on both sides so that a longer path that contains it does not match."""
+    forms = {root, "file://" + root, "file://localhost" + root,
+             "file://" + urllib.parse.quote(root), "file://localhost" + urllib.parse.quote(root)}
+    alternatives = "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+    return re.compile(f"{PATH_START}(?:{alternatives}){PATH_END}")
 
 
 def denies_root(error, root):
-    """Whether VZ's error is EPERM for the tested root image and names no other file, such as the scratch disk."""
-    rest = error.replace("file://" + root, "").replace(root, "")
-    return bool(VZ_PERMISSION_DENIED.search(error)) and root in error and not OTHER_FILE.search(rest)
+    """Whether VZ's error is EPERM, names the tested root image by an exact path or file URL, and names no other
+    file: no other path or file URL, no path that merely starts with the root's, such as a backup beside it, and no
+    bare file name, such as the kernel's or the scratch disk's."""
+    if not root.startswith("/") or not VZ_PERMISSION_DENIED.search(error):
+        return False
+    rest, found = root_references(root).subn(" ", error)
+    return found > 0 and not OTHER_FILE.search(rest)
 
 
 def classify_tcc(report, events, root):
@@ -1284,8 +1334,8 @@ LIVE_CASES = {
     "appAndOwnerKilled": dict(recoveredMs=int, scratchFileLeftBeforeRecovery=bool, confirmed=bool),
     "ownerSurvivedRestart": dict(recoveredMs=int, ownerRunningAtRestart=bool, ownerGone=bool, vmGone=bool,
                                  secondRecordKept=bool),
-    "ownerOutlivedParent": dict(refused=bool, recordKept=bool, ownerRanOn=bool, recoveredAfterResume=bool,
-                                recoveredMs=int),
+    "ownerOutlivedParent": dict(signalsConfirmed=bool, refused=bool, recordKept=bool, ownerRanOn=bool,
+                                recoveredAfterResume=bool, recoveredMs=int),
 }
 ADAPTER_TRIALS = 5
 
@@ -1322,6 +1372,8 @@ def adapter_result(cases, expected):
         found[name] = trials
     if set(found) != set(LIVE_CASES):
         raise Inconclusive(f"expected the cases {', '.join(LIVE_CASES)}, found {', '.join(sorted(found)) or 'none'}")
+    if not all(t["signalsConfirmed"] for t in found["ownerOutlivedParent"]):
+        raise Inconclusive("a stopped owner could not be re-confirmed as the recorded process around its signals")
     checks = {
         "Every graceful end was confirmed by the adapter": all(t["confirmed"] for t in found["gracefulEnd"]),
         "A fresh start accounted for the guest of a killed app": all(t["confirmed"] for t in found["appKilled"]),

@@ -548,6 +548,59 @@ class Observer(unittest.TestCase):
         self.assertIsNone(trial["confirmedMs"])
         self.assertFalse(run.early_death_passed(trial))
 
+    DECOY_VM = 77
+
+    def decoy_window(self, setup_seconds, inventories):
+        """Runs the decoy-window trial with a decoy whose setup takes [setup_seconds] and the given inventories."""
+        clock = [0.0]
+        decoy = mock.Mock(xpc=self.DECOY_VM)
+
+        def setup(label, **settings):
+            clock[0] += setup_seconds
+            return decoy
+
+        def inventory():
+            clock[0] += 0.01
+            return next(inventories)
+
+        self.trial.parent.pid = 99
+        self.trial.parent.wait.return_value = 0
+        self.trial.scratch = None
+        self.trial.wait_for = mock.Mock(return_value={"launched": 0})
+        self.trial.records = list(self.KILLED)
+        self.trial.drain = self.trial.cleanup = mock.Mock()
+        self.trial.events = lambda: [{"event": "started"}]
+        with mock.patch("run.time.monotonic", side_effect=lambda: clock[0]), \
+                mock.patch("run.xpc_processes", side_effect=inventory), mock.patch("run.Run", return_value=self.trial), \
+                mock.patch("run.os.kill"), mock.patch("run.time.sleep"), \
+                mock.patch("run.blocked_run", side_effect=setup), mock.patch("run.end_blocked"), \
+                mock.patch("run.untouched", return_value=True):
+            return run.early_death("earlyd", decoy_after=True)
+
+    def test_a_decoy_window_credits_the_refusal_only_to_a_timely_inventory_that_named_the_decoy(self):
+        candidate, decoy = {(30, 1): 1}, {(self.DECOY_VM, 2): 1}
+        both = {**candidate, **decoy}
+        # Every inventory in the window names the decoy, and once the decoy ends one clears.
+        trial = self.decoy_window(0.5, iter([candidate] + [both] * 460 + [{}] * 10))
+        self.assertTrue(trial["decoyNamedInWindow"])
+        self.assertIs(run.decoy_window_passed(trial), True)
+        # A setup that took the whole window leaves no timely inventory: the trial is inconclusive, not refused.
+        trial = self.decoy_window(5.0, iter([candidate] + [both] * 460 + [{}] * 10))
+        self.assertEqual(trial["decoyInventories"], 0)
+        self.assertIsNone(run.decoy_window_passed(trial))
+        trial = self.decoy_window(6.0, iter([candidate] + [both] * 460 + [{}] * 10))
+        self.assertIsNone(run.decoy_window_passed(trial))
+        # Timely inventories that saw only the killed run's own candidate, never the decoy, credit nothing.
+        trial = self.decoy_window(0.5, iter([candidate] * 1000 + [{}] * 10))
+        self.assertFalse(trial["decoyNamedInWindow"])
+        self.assertIs(run.decoy_window_passed(trial), False)
+        passing = self.decoy_window(0.5, iter([candidate] + [both] * 460 + [{}] * 10))
+        for change in [dict(decoyNamedInWindow=False), dict(decoyInventories=0, decoyNamedInWindow=False),
+                       dict(refused=False), dict(decoyUntouched=False), dict(clearedAfterDecoyEnded=False),
+                       dict(ownerKilled=False), dict(candidatesAtKill=0)]:
+            with self.subTest(change=change):
+                self.assertIsNot(run.decoy_window_passed({**passing, **change}), True)
+
     def test_early_death_needs_the_parents_terminal_record_of_its_owners_sigkill(self):
         started = [{"event": "started"}]
         launched = {"event": "launched", "owner": 20}
@@ -784,8 +837,8 @@ class Results(unittest.TestCase):
         "appAndOwnerKilled": dict(recoveredMs=18, scratchFileLeftBeforeRecovery=True, confirmed=True),
         "ownerSurvivedRestart": dict(recoveredMs=30, ownerRunningAtRestart=True, ownerGone=True, vmGone=True,
                                      secondRecordKept=True),
-        "ownerOutlivedParent": dict(refused=True, recordKept=True, ownerRanOn=True, recoveredAfterResume=True,
-                                    recoveredMs=40),
+        "ownerOutlivedParent": dict(signalsConfirmed=True, refused=True, recordKept=True, ownerRanOn=True,
+                                    recoveredAfterResume=True, recoveredMs=40),
     }
 
     def adapter_cases(self, **changes):
@@ -818,6 +871,14 @@ class Results(unittest.TestCase):
             with self.subTest(cases=[(case["case"], len(case["trials"])) for case in broken]), \
                     self.assertRaises(run.Inconclusive):
                 run.adapter_result(broken, self.ADAPTER_EXPECTED)
+
+    def test_an_owner_not_reconfirmed_around_its_signals_makes_the_adapter_gate_inconclusive(self):
+        cases = [dict(case) for case in self.adapter_cases()]
+        unconfirmed = dict(signalsConfirmed=False, refused=False, recordKept=False, ownerRanOn=False,
+                           recoveredAfterResume=False, recoveredMs=0)
+        cases[4]["trials"] = [cases[4]["trials"][0]] * 4 + [unconfirmed]
+        with self.assertRaises(run.Inconclusive):
+            run.adapter_result(cases, self.ADAPTER_EXPECTED)
 
     def test_a_failed_adapter_trial_fails_its_check(self):
         cases = self.adapter_cases()
@@ -900,6 +961,27 @@ class Results(unittest.TestCase):
                                                          "Operation not permitted"}]:
             with self.subTest(error=error):
                 self.assertEqual(run.classify_tcc(*self.tcc(1, error), root=self.ROOT)["vm"], "inconclusive")
+
+    def test_tcc_denial_is_credited_only_to_an_exact_reference_to_the_root_alone(self):
+        def denial(reference):
+            return f"Error Domain=VZErrorDomain Code=2 UserInfo={{NSFilePath={reference}, NSUnderlyingError=Error " \
+                   "Domain=NSPOSIXErrorDomain Code=1 \"Operation not permitted\"}"
+
+        for reference in [self.ROOT, f"file://{self.ROOT}", f"file://localhost{self.ROOT}", f"'{self.ROOT}'"]:
+            with self.subTest(reference=reference):
+                self.assertTrue(run.denies_root(denial(reference), self.ROOT))
+        spaced = "/Volumes/Spare Drive/renkan-tcc-probe/root.img"
+        self.assertTrue(run.denies_root(denial("file:///Volumes/Spare%20Drive/renkan-tcc-probe/root.img"), spaced))
+        self.assertTrue(run.denies_root(denial(spaced), spaced))
+        for error in [denial(self.ROOT + ".backup"), denial(self.ROOT + "2"), denial(f"file://{self.ROOT}.backup"),
+                      denial(f"/other{self.ROOT}"), denial(f"file:///other{self.ROOT}"),
+                      denial(f"{self.ROOT}, Image"), denial(f"{self.ROOT}, NSURL=file:///private/tmp/tcc/Image"),
+                      denial(f"{self.ROOT}, root.img"), denial(f"{self.ROOT}, scratch.img"),
+                      denial(f"{self.ROOT}, file://{self.ROOT}.backup"), denial("root.img"),
+                      f"{self.ROOT}: Operation not permitted, other: Image",
+                      "Error Domain=VZErrorDomain Code=2 \"Operation not permitted\""]:
+            with self.subTest(error=error):
+                self.assertFalse(run.denies_root(error, self.ROOT))
 
     def test_tcc_decisions_on_different_volumes_settle_nothing(self):
         booted = {"event": "attributed", "vm": 3}

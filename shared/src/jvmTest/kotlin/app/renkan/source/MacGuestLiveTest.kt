@@ -55,10 +55,49 @@ class MacGuestLiveTest {
 
     private fun running(facts: ProcessFacts) = SystemProcessTable.observe(facts.pid) == Observation.Running(facts)
 
-    /** Sends [signal] by PID to the trusted owner this test's app started, once it checks out as the recorded process. */
-    private fun signal(owner: ProcessFacts, signal: String) {
-        assertTrue(running(owner), "The owner to signal is not the recorded one")
-        assertEquals(0, ProcessBuilder("/bin/kill", "-$signal", owner.pid.toString()).start().waitFor())
+    /** Whether the process table shows [pid] stopped by a signal. */
+    private fun stopped(pid: Long): Boolean {
+        val ps = ProcessBuilder("/bin/ps", "-o", "stat=", "-p", pid.toString()).start()
+        val state = ps.inputStream.bufferedReader().readText().trim()
+        return ps.waitFor() == 0 && state.startsWith("T")
+    }
+
+    /** Whether [owner] checks out as the recorded process on both sides of reading whether it is stopped. */
+    private fun ownerStopped(owner: ProcessFacts): Boolean? {
+        if (!running(owner)) return null
+        val stopped = stopped(owner.pid)
+        return stopped.takeIf { running(owner) }
+    }
+
+    /**
+     * Stops or resumes the trusted owner this test's app started, by PID. The owner's parent must be the adapter's
+     * JVM, which reaps its children on its own and cannot send these signals through a process handle, so nothing can
+     * hold the owner's PID while it is signalled. The owner does not end on its own here: it blocks while its app
+     * runs, and once stopped it cannot exit until it resumes. Returns whether the recorded owner checked out in the
+     * expected state before the signal and, after it, is that same process stopped, or after a resume, that same
+     * process or gone. A false result leaves the trial inconclusive.
+     */
+    private fun stopOrResume(owner: ProcessFacts, stop: Boolean): Boolean {
+        if (ownerStopped(owner) != !stop) return false
+        if (ProcessBuilder("/bin/kill", if (stop) "-STOP" else "-CONT", owner.pid.toString()).start().waitFor() != 0) return false
+        // Nothing signals that a stop took effect, or that a resumed owner that exited at once was reaped, so this
+        // polls to a deadline, blocking on each ps or table read between checks.
+        val deadline = TimeSource.Monotonic.markNow() + 2.seconds
+        while (!deadline.hasPassedNow()) {
+            if (stop) {
+                when (ownerStopped(owner)) {
+                    true -> return true
+                    null -> return false
+                    false -> continue
+                }
+            }
+            when (val now = SystemProcessTable.observe(owner.pid)) {
+                Observation.Absent -> return true
+                Observation.Unreadable -> continue
+                is Observation.Running -> return now.facts == owner
+            }
+        }
+        return false
     }
 
     /**
@@ -118,8 +157,8 @@ class MacGuestLiveTest {
         val trials = (1..5).map {
             val (app, earlier) = crashedApp()
             try {
-                app.destroyForcibly()
-                assertTrue(app.waitFor(10, TimeUnit.SECONDS))
+                app.process.destroyForcibly()
+                assertTrue(app.process.waitFor(10, TimeUnit.SECONDS))
                 val ownerRunningAtRestart = running(earlier.owner!!)
                 val started = TimeSource.Monotonic.markNow()
                 val second = launcher().start()
@@ -143,7 +182,7 @@ class MacGuestLiveTest {
                     "ownerGone" to ownerGone, "vmGone" to vmGone, "secondRecordKept" to secondRecordKept,
                 )
             } finally {
-                app.destroyForcibly()
+                app.process.destroyForcibly()
             }
         }
         record("ownerSurvivedRestart", trials)
@@ -152,24 +191,30 @@ class MacGuestLiveTest {
     /**
      * Stops the earlier owner before its app dies, so it outlives its parent as one would that missed the parent's
      * exit. Recovery must refuse and keep the record. Once the owner resumes, it sees its parent gone and ends
-     * itself, and the next start recovers.
+     * itself, and the next start recovers. A trial whose owner could not be re-confirmed around a signal records
+     * only that.
      */
     @Test
     fun anOwnerThatOutlivesItsParentMakesRecoveryRefuseUntilItEnds() {
+        val unconfirmed = mapOf(
+            "signalsConfirmed" to false, "refused" to false, "recordKept" to false, "ownerRanOn" to false,
+            "recoveredAfterResume" to false, "recoveredMs" to 0L,
+        )
         val trials = (1..5).map {
             val (app, earlier) = crashedApp()
+            val owner = earlier.owner!!
             var stopped = false
             try {
-                signal(earlier.owner!!, "STOP")
                 stopped = true
-                app.destroyForcibly()
-                assertTrue(app.waitFor(10, TimeUnit.SECONDS))
+                if (!stopOrResume(owner, stop = true)) return@map unconfirmed
+                app.process.destroyForcibly()
+                assertTrue(app.process.waitFor(10, TimeUnit.SECONDS))
                 val refused = runCatching { launcher().start() }.exceptionOrNull() is IOException
                 val recordKept = records() == listOf(earlier) && guest.runs.resolve(earlier.directory).exists()
-                val ownerRanOn = running(earlier.owner!!)
+                val ownerRanOn = running(owner)
                 assertTrue(refused && recordKept && ownerRanOn)
-                signal(earlier.owner!!, "CONT")
                 stopped = false
+                if (!stopOrResume(owner, stop = false)) return@map unconfirmed
                 val resumed = TimeSource.Monotonic.markNow()
                 val next = launcher().start()
                 val recovered = resumed.elapsedNow()
@@ -178,27 +223,43 @@ class MacGuestLiveTest {
                 next.killTree()
                 assertTrue(next.awaitExit(5.seconds))
                 mapOf(
-                    "refused" to refused, "recordKept" to recordKept, "ownerRanOn" to ownerRanOn,
+                    "signalsConfirmed" to true, "refused" to refused, "recordKept" to recordKept, "ownerRanOn" to ownerRanOn,
                     "recoveredAfterResume" to recoveredAfterResume, "recoveredMs" to recovered.inWholeMilliseconds,
                 )
             } finally {
-                if (stopped) signal(earlier.owner!!, "CONT")
-                app.destroyForcibly()
+                if (stopped) stopOrResume(owner, stop = false)
+                app.process.destroyForcibly()
             }
         }
         record("ownerOutlivedParent", trials)
     }
 
+    /** A running [MacGuestCrashApp], with what it says. */
+    private class CrashApp(val process: Process) {
+        private val says = process.inputStream.bufferedReader()
+
+        fun said(): String? = says.readLine()
+
+        /** Has the app end its owner through the handle it spawned the owner with, which nothing else signals. */
+        fun killOwner() {
+            process.outputStream.write("kill\n".encodeToByteArray())
+            process.outputStream.flush()
+            assertEquals("killed", said(), "The app did not end its owner")
+        }
+    }
+
     /** Starts [MacGuestCrashApp] and returns it with its run's record once its VM is named. */
-    private fun crashedApp(): Pair<Process, GuestRun> {
+    private fun crashedApp(): Pair<CrashApp, GuestRun> {
         val java = Path(System.getProperty("java.home"), "bin", "java").toString()
-        val app = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), MacGuestCrashApp::class.java.name, build.toString(), state.toString())
-            .redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val app = CrashApp(
+            ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), MacGuestCrashApp::class.java.name, build.toString(), state.toString())
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start(),
+        )
         try {
-            assertEquals("named", app.inputStream.bufferedReader().readLine(), "The app's guest was not named")
+            assertEquals("named", app.said(), "The app's guest was not named")
             return app to records().single()
         } catch (failure: Throwable) {
-            app.destroyForcibly()
+            app.process.destroyForcibly()
             throw failure
         }
     }
@@ -208,9 +269,9 @@ class MacGuestLiveTest {
         try {
             val scratch = guest.runs.resolve(earlier.directory)
             val killed = TimeSource.Monotonic.markNow()
-            if (killOwnerToo) signal(earlier.owner!!, "KILL")
-            app.destroyForcibly()
-            assertTrue(app.waitFor(10, TimeUnit.SECONDS))
+            if (killOwnerToo) app.killOwner()
+            app.process.destroyForcibly()
+            assertTrue(app.process.waitFor(10, TimeUnit.SECONDS))
             val leftScratch = scratch.resolve("scratch.img").exists()
             val next = launcher().start()
             val recovered = killed.elapsedNow()
@@ -220,7 +281,7 @@ class MacGuestLiveTest {
             assertTrue(next.awaitExit(5.seconds))
             return mapOf("recoveredMs" to recovered.inWholeMilliseconds, "scratchFileLeftBeforeRecovery" to leftScratch, "confirmed" to true)
         } finally {
-            app.destroyForcibly()
+            app.process.destroyForcibly()
         }
     }
 
@@ -251,8 +312,9 @@ class MacGuestLiveTest {
 }
 
 /**
- * Plays the app for [MacGuestLiveTest]: starts one guest, says "named" once its VM is named, then blocks reading its
- * input, which the test holds open until it kills this process.
+ * Plays the app for [MacGuestLiveTest]: starts one guest, says "named" once its VM is named, then reads its input,
+ * which the test holds open until it kills this process. On "kill" it ends its owner through the handle it spawned
+ * the owner with and says "killed".
  */
 object MacGuestCrashApp {
     @JvmStatic
@@ -267,6 +329,15 @@ object MacGuestCrashApp {
         if (process.input.read() < 0) exitProcess(3)
         println("named")
         System.out.flush()
-        while (System.`in`.read() >= 0) continue
+        val commands = System.`in`.bufferedReader()
+        while (true) {
+            when (commands.readLine() ?: break) {
+                "kill" -> {
+                    process.killTree()
+                    println("killed")
+                    System.out.flush()
+                }
+            }
+        }
     }
 }
