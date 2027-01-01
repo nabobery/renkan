@@ -185,6 +185,9 @@ class SourceControllerTest {
 
         suspend fun until(condition: (SourcesState) -> Boolean): SourcesState = withTimeout(20_000) { sources.state.first(condition) }
         suspend fun browsing(condition: (Browsing) -> Boolean): Browsing = until { it.browsing?.let(condition) == true }.browsing!!
+
+        /** The visit shown now, or 0, which numbers none, when nothing is browsed. */
+        fun visit(): Long = sources.state.value.browsing?.visit ?: 0L
         suspend fun found(condition: (SearchState<SearchedSource, ListedTitle>) -> Boolean) = withTimeout(20_000) { sources.found.first(condition) }
         suspend fun library(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
 
@@ -215,7 +218,7 @@ class SourceControllerTest {
         suspend fun openMatch(): EditionId {
             setUp()
             val edition = seedImported()
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.matches?.isNotEmpty() == true }
             return edition
         }
@@ -366,7 +369,7 @@ class SourceControllerTest {
             sources.loadFilters()
             assertEquals(first.offers, browsing { it.offersProblem == SourceProblem.Cancelled }.offers)
             server.chapters = { throw CancellationException() }
-            sources.open(first.titles.single())
+            sources.open(first.titles.single(), visit())
             assertEquals(SourceProblem.Cancelled, browsing { it.opened?.loading == false }.opened?.problem)
             assertNull(sources.state.value.notice)
         }
@@ -391,7 +394,7 @@ class SourceControllerTest {
             val timedOut = browsing { !it.loading }
             assertEquals(SourceProblem.TimedOut, timedOut.problem)
             assertEquals(1, timedOut.titles.size)
-            sources.retry()
+            sources.retry(visit())
             assertNull(browsing { it.titles.size == 2 }.problem)
         }
     }
@@ -405,7 +408,7 @@ class SourceControllerTest {
         val failed = browsing { it.problem != null }
         assertEquals(listOf("Title 1"), failed.titles.map { it.title })
         server.titles = answer
-        sources.retry()
+        sources.retry(visit())
         val whole = browsing { it.titles.size == 2 }
         assertFalse(whole.hasMore)
         sources.more()
@@ -441,7 +444,7 @@ class SourceControllerTest {
     @Test
     fun titleIsReadWithoutBeingAddedThenAddedAndAnotherOfTheNameOnlyWhenChosen() = sourcesTest {
         setUp()
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertEquals(listOf("One", "Two"), browsing { it.opened?.chapters != null }.opened!!.chapters!!.map { it.name })
         sources.read("/b/2")
         val reader = withTimeout(20_000) { library.reader.filterNotNull().first() }
@@ -453,7 +456,7 @@ class SourceControllerTest {
         assertEquals("Added “Title 1” to your library.", library { it.notice != null }.notice)
 
         setUp(1)
-        sources.open(ListedTitle("/s/1", "title  1"))
+        sources.open(ListedTitle("/s/1", "title  1"), visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         browsing { it.opened?.asksSameTitle == true }
@@ -479,7 +482,7 @@ class SourceControllerTest {
             "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) VALUES ('e-kept', 'c', '7', '/s/1', 0)",
             "INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added) VALUES ('e-kept', '${source.id.value}', '/s/1', NULL, 0, 0)",
         )
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
 
         sources.add()
@@ -547,7 +550,7 @@ class SourceControllerTest {
         assertEquals(PageStatus.Stopped, sources.found.value.of(waiting.single().source)?.status)
 
         server.titles = { _, _ -> ListedTitles(emptyList(), hasMore = false) }
-        sources.open(null)
+        sources.open(null, visit())
         assertNull(sources.state.value.browsing)
         assertEquals(listOf("Seed"), found { it.of(waiting.single().source)?.status == PageStatus.Complete }.of(found.source)?.entries?.map { it.title })
     }
@@ -636,7 +639,7 @@ class SourceControllerTest {
         setUp()
         suspend fun shown(page: String): TitleDetails {
             server.chapters = { ListedChapters("T", emptyList(), TitleDetails(author = "Writer", page = page)) }
-            sources.open(ListedTitle(page, "T"))
+            sources.open(ListedTitle(page, "T"), visit())
             return browsing { it.opened?.chapters != null && it.opened?.title?.key == page }.opened!!.details
         }
         assertEquals(TitleDetails(author = "Writer", page = "https://library.example/series/1?x=1"), shown("https://library.example/series/1?x=1"))
@@ -649,8 +652,8 @@ class SourceControllerTest {
     fun openedTitleSaysWhetherThisSourcesEditionIsInTheLibrary() = sourcesTest {
         val first = setUp()
         suspend fun inLibrary(): Boolean {
-            sources.open(null)
-            sources.open(sources.state.value.browsing!!.titles.single())
+            sources.open(null, visit())
+            sources.open(sources.state.value.browsing!!.titles.single(), visit())
             return browsing { it.opened?.chapters != null }.opened!!.added
         }
         assertFalse(inLibrary())
@@ -686,23 +689,23 @@ class SourceControllerTest {
                 else -> TestImages.png(1000, 1500)
             }
         }
-        val cover = assertNotNull(sources.cover(source.id, "/1"))
+        val cover = assertNotNull(sources.cover(source.id, "/1", visit = visit()))
         assertEquals(250 to 375, cover.width to cover.height)
-        assertTrue(cover === sources.cover(source.id, "/1"))
+        assertTrue(cover === sources.cover(source.id, "/1", visit = visit()))
         assertEquals(1, asked.get())
-        assertNull(sources.cover(source.id, "/broken"))
-        assertNull(sources.cover(source.id, "/interlaced"))
-        val webp = assertNotNull(sources.cover(source.id, "/webp"))
+        assertNull(sources.cover(source.id, "/broken", visit = visit()))
+        assertNull(sources.cover(source.id, "/interlaced", visit = visit()))
+        val webp = assertNotNull(sources.cover(source.id, "/webp", visit = visit()))
         assertEquals(250 to 375, webp.width to webp.height)
         assertTrue(close(bandColor(3), webp.colorAt(125, 300)))
-        assertNull(sources.cover(source.id, "/short"))
-        assertNull(sources.cover(source.id, "/lossless"))
+        assertNull(sources.cover(source.id, "/short", visit = visit()))
+        assertNull(sources.cover(source.id, "/lossless", visit = visit()))
         assertEquals(listOf(0L, 0L, 0L), listOf(resources.decoders, resources.inputBytes, resources.tileBytes).map { it.inUse })
         assertEquals(emptyList(), Files.list(root.resolve("pages")).use { it.toList() })
 
         sources.setEnabled(source.id, false)
         until { it.sources.single().standing == SourceStanding.Off }
-        assertNull(sources.cover(source.id, "/1"))
+        assertNull(sources.cover(source.id, "/1", visit = visit()))
     }
 
     @Test
@@ -741,6 +744,39 @@ class SourceControllerTest {
     }
 
     @Test
+    fun coverOfATitleFoundAfterAnotherKeyIsAskedForWithIt() = sourcesTest {
+        val source = setUp()
+        val asked = CopyOnWriteArrayList<String>()
+        server.cover = {
+            val key = runner.started.last().start.access.secret
+            asked += "$it $key"
+            if (key == "the-key") TestImages.png(30, 40) else TestImages.png(40, 30)
+        }
+        sources.browse(null)
+        sources.search("title")
+        val before = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        sources.openFound(before.source, before.entries.first())
+        browsing { it.opened?.loading == false }
+        val first = assertNotNull(sources.cover(source.id, "/cover", visit = visit()))
+        assertEquals(30 to 40, first.width to first.height)
+        // Back to what was found, then to the list of sources.
+        sources.open(null, visit())
+        until { it.browsing == null }
+        sources.pauseSearch()
+
+        sources.changeKey(source.id, "another-key")
+        found { it.sources.isEmpty() && it.query.isEmpty() }
+        // The search waits for the new key to be kept before it asks.
+        sources.search("title")
+        val after = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        sources.openFound(after.source, after.entries.first())
+        browsing { it.opened?.loading == false }
+        val second = assertNotNull(sources.cover(source.id, "/cover", visit = visit()))
+        assertEquals(40 to 30, second.width to second.height)
+        assertEquals(listOf("/cover the-key", "/cover another-key"), asked)
+    }
+
+    @Test
     fun nothingAnEarlierKeyFoundIsAskedForOnceAnotherIsBeingKept() {
         // Held before the new key is stored, then stored or refused, and held once stored while the source still runs with the one before.
         for ((stored, fails) in listOf(false to false, false to true, true to false)) sourcesTest {
@@ -766,7 +802,7 @@ class SourceControllerTest {
             sources.openFound(before.source, before.entries.single())
             sources.searchMore(before.source)
             sources.retrySearch(before.source)
-            assertNull(sources.cover(source.id, "/cover"))
+            assertNull(sources.cover(source.id, "/cover", visit = visit()))
             assertNull(sources.state.value.browsing)
             assertEquals("", sources.found.value.query)
 
@@ -800,10 +836,10 @@ class SourceControllerTest {
             withContext(NonCancellable) { go.await() }
             TestImages.png(30, 40)
         }
-        val first = List(2) { scope.async { sources.cover(source.id, "/$it") } }
+        val first = List(2) { scope.async { sources.cover(source.id, "/$it", visit = visit()) } }
         withTimeout(20_000) { both.await() }
         // Accepted once this returns, with no turn left for it.
-        val waiting = scope.async(start = CoroutineStart.UNDISPATCHED) { sources.cover(source.id, "/waiting") }
+        val waiting = scope.async(start = CoroutineStart.UNDISPATCHED) { sources.cover(source.id, "/waiting", visit = visit()) }
         assertFalse(waiting.isCompleted)
         sources.changeKey(source.id, "another-key")
         go.complete(Unit)
@@ -837,7 +873,7 @@ class SourceControllerTest {
                 if (currentCoroutineContext()[Job] === opening.get() && heldUp.complete(Unit)) withContext(NonCancellable) { go.await() }
             }
             opener.set(Thread.currentThread())
-            sources.open(ListedTitle("/old", "Old"))
+            sources.open(ListedTitle("/old", "Old"), visit())
             opener.set(null)
             withTimeout(20_000) { heldUp.await() }
             sources.changeKey(source.id, "another-key")
@@ -884,11 +920,17 @@ class SourceControllerTest {
         sources.openFound(found.source, found.entries.single())
         assertEquals(SourceProblem.Unavailable, browsing { it.opened?.loading == false }.opened!!.problem)
         server.cover = { TestImages.png(30, 40) }
-        assertNull(sources.cover(source.id, "/1"))
+        val opened = visit()
+        assertNull(sources.cover(source.id, "/1", visit = opened))
         extensionsChanged()
         until { it.sources.single().connection != found.source.connection }
-        assertNotNull(sources.cover(source.id, "/1"))
-        assertNull(sources.cover(source.id, "/1", from = found.source.connection))
+        // The visit was over the connection before, and only one over this connection asks for covers.
+        assertNull(sources.cover(source.id, "/1", visit = opened))
+        sources.browse(source.id)
+        val again = browsing { it.visit != opened && it.titles.isNotEmpty() && !it.loading }
+        assertEquals(sources.state.value.sources.single().connection, again.connection)
+        assertNotNull(sources.cover(source.id, "/1", visit = again.visit))
+        assertNull(sources.cover(source.id, "/1", from = found.source.connection, visit = again.visit))
     }
 
     @Test
@@ -906,9 +948,9 @@ class SourceControllerTest {
         sources.more()
         val listed = browsing { it.problem != null }
         assertEquals(SourceProblem.Unavailable, listed.problem)
-        sources.open(listed.titles.single())
+        sources.open(listed.titles.single(), visit())
         assertEquals(SourceProblem.Unavailable, browsing { it.opened?.loading == false }.opened!!.problem)
-        sources.open(null)
+        sources.open(null, visit())
         sources.loadFilters()
         assertEquals(SourceProblem.Unavailable, browsing { it.offersProblem != null }.offersProblem)
         assertEquals(emptyList(), asked)
@@ -932,7 +974,7 @@ class SourceControllerTest {
         val asked = CompletableDeferred<Unit>()
         val answer = CompletableDeferred<Unit>()
         server.cover = { asked.complete(Unit); withContext(NonCancellable) { answer.await() }; TestImages.png(30, 40) }
-        val cover = scope.async { sources.cover(source.id, "/1") }
+        val cover = scope.async { sources.cover(source.id, "/1", visit = visit()) }
         withTimeout(20_000) { asked.await() }
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false) }
         answer.complete(Unit)
@@ -942,7 +984,7 @@ class SourceControllerTest {
     @Test
     fun titleLeftWhileItIsAddedStillAppearsInTheLibrary() = sourcesTest {
         setUp()
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
         val adding = CompletableDeferred<Unit>()
         val left = CompletableDeferred<Unit>()
@@ -952,7 +994,7 @@ class SourceControllerTest {
         }
         sources.add()
         withTimeout(20_000) { adding.await() }
-        sources.open(null)
+        sources.open(null, visit())
         left.complete(Unit)
         assertEquals("Title 1", library { it.editions.isNotEmpty() }.editions.single().seriesTitle)
         assertNull(sources.state.value.browsing!!.opened)
@@ -961,7 +1003,7 @@ class SourceControllerTest {
     @Test
     fun checkForNewChaptersSaysWhatItFoundOrWhyNot() = sourcesTest {
         setUp()
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         val edition = library { it.editions.isNotEmpty() }.editions.single().id
@@ -983,7 +1025,7 @@ class SourceControllerTest {
     @Test
     fun aCheckWhoseSourceCallIsCancelledSaysItWasNotChecked() = sourcesTest {
         setUp()
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         val edition = library { it.editions.isNotEmpty() }.editions.single().id
@@ -1033,7 +1075,7 @@ class SourceControllerTest {
             assertEquals(listOf(found.source), sources.found.value.sources.map { it.source })
             sources.openFound(found.source, found.entries.first())
             browsing { it.opened?.chapters != null }
-            sources.open(null)
+            sources.open(null, visit())
             // What is known of another version says nothing about the active one.
             stands(standing, active.copy(versionCode = 9, digest = SourceFixture.digest(9)), SourceStanding.Ready)
         }
@@ -1049,7 +1091,7 @@ class SourceControllerTest {
         val covers = CopyOnWriteArrayList<String>()
         server.cover = { covers += it; TestImages.png(30, 40) }
         val source = setUp()
-        assertNotNull(sources.cover(source.id, "/1"))
+        assertNotNull(sources.cover(source.id, "/1", visit = visit()))
         val started = runner.started.size
         val status = ExtensionStatus(KOMGA, active = library.openDatabase().read { it.activation.record(KOMGA).active }!!)
         suspend fun stands(status: ExtensionStatus, expected: SourceStanding) {
@@ -1059,12 +1101,12 @@ class SourceControllerTest {
 
         // What already runs may finish with a damaged file, so it is still asked for covers.
         stands(status.copy(standing = Standing.Damaged), SourceStanding.ExtensionDamaged)
-        assertNotNull(sources.cover(source.id, "/2"))
+        assertNotNull(sources.cover(source.id, "/2", visit = visit()))
         assertEquals(listOf("/1", "/2"), covers.toList())
         assertEquals(started, runner.started.size)
 
         stands(status.copy(activeUsesRuntime = true), SourceStanding.RuntimeUnsupported)
-        assertNull(sources.cover(source.id, "/1"))
+        assertNull(sources.cover(source.id, "/1", visit = visit()))
         sources.browse(null)
         sources.search("again")
         assertEquals(emptyList(), found { it.query == "again" }.sources)
@@ -1289,7 +1331,7 @@ class SourceControllerTest {
         for (instance in instances) {
             sources.browse(instance.id)
             browsing { it.source == instance.id && it.titles.isNotEmpty() }
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.source == instance.id && it.opened?.chapters != null }
             sources.add(allowSameTitle = true)
             library { state -> state.editions.any { it.sourceId == instance.id } }
@@ -1383,7 +1425,7 @@ class SourceControllerTest {
     @Test
     fun checkAnsweredForTheKeyBeforeStoresNothingWhileThatKeyIsChanged() = sourcesTest {
         val source = setUp()
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         val edition = library { it.editions.isNotEmpty() }.editions.single().id
@@ -1484,7 +1526,7 @@ class SourceControllerTest {
                 SourceLinkFixture.title(seriesKey = it, sourceKey = SourceFixture.sourceIds.first().value.toString(), added = false)
             }
             val editions = SourceLinkFixture.restore(library.openDatabase(), titles)
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.matches?.isNotEmpty() == true }
             sources.linkMatch(editions.getValue("/s/1"))
             browsing { it.opened?.link != null }
@@ -1599,7 +1641,7 @@ class SourceControllerTest {
                 sources.confirmLink()
                 if (leaving) {
                     gate.awaitRead()
-                    sources.open(null)
+                    sources.open(null, visit())
                 }
             } finally {
                 gate.release()
@@ -1626,7 +1668,7 @@ class SourceControllerTest {
         sourcesTest(driver = driver) {
             setUp()
             val edition = seedImported(seriesKey = if (matching) "/s/1" else "/s/2")
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.chapters != null }
             damageExtension()
             val gate = ReadGate()
@@ -1661,7 +1703,7 @@ class SourceControllerTest {
         sourcesTest(driver = driver) {
             setUp()
             seedImported(seriesKey = "/s/2")
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.chapters != null }
             damageExtension()
             val gate = ReadGate()
@@ -1693,7 +1735,7 @@ class SourceControllerTest {
             val gate = ReadGate()
             driver.beforeReceipt = gate::hold
             try {
-                sources.open(ListedTitle("/s/1", "Title 1"))
+                sources.open(ListedTitle("/s/1", "Title 1"), visit())
                 gate.awaitRead()
                 sources.read("/b/1")
             } finally {
@@ -1714,7 +1756,7 @@ class SourceControllerTest {
         val source = setUp()
         val imported = seedImported()
         val title = ListedTitle("/s/2", "Title 2")
-        sources.open(title)
+        sources.open(title, visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         val stored = library { it.editions.isNotEmpty() }.editions.single()
@@ -1723,7 +1765,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(title)
+        sources.open(title, visit())
         browsing { it.opened?.added == true }
         gateway.changeSecret(other.id, "another")
         pending.agreement.awaitInvalidation()
@@ -1750,7 +1792,7 @@ class SourceControllerTest {
             setUpAndAwaitReads()
             seedImported(seriesKey = "/s/2")
             driver.refuseReceipt = true
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
             driver.refuseReceipt = false
 
@@ -1787,7 +1829,7 @@ class SourceControllerTest {
             setUp()
             val edition = seedImported()
             driver.refuseReceipt = true
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
             driver.refuseReceipt = false
             val pending = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
@@ -1835,7 +1877,7 @@ class SourceControllerTest {
                 val title = ListedTitle("/s/1", "Title 1")
                 if (retry) {
                     driver.refuseReceipt = true
-                    sources.open(title)
+                    sources.open(title, visit())
                     assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
                     driver.refuseReceipt = false
                 }
@@ -1846,7 +1888,7 @@ class SourceControllerTest {
                 try {
                     if (retry) sources.read("/b/1")
                     sources.linkToSource(pending)
-                    if (!retry) sources.open(title)
+                    if (!retry) sources.open(title, visit())
                     synchronized(checkNotNull(sources.privateField("lock"))) {
                         if (retry) {
                             // The retry runs first, skips the lookup and waits to publish under this lock.
@@ -1888,7 +1930,7 @@ class SourceControllerTest {
             val source = setUp()
             val edition = seedImported()
             driver.refuseReceipt = !recovering
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.chapters != null }
             driver.refuseReceipt = false
             if (recovering) damageExtension()
@@ -1896,6 +1938,7 @@ class SourceControllerTest {
             val match = ReadGate()
             val link = ReadGate()
             val reads = AtomicInteger()
+            var opened = 0L
             // Hold the last match read, then the link's collection read until the visit ends.
             driver.beforeReceipt = {
                 if (reads.incrementAndGet() == 2) {
@@ -1910,15 +1953,20 @@ class SourceControllerTest {
                 match.release()
                 link.awaitRead()
                 if (recovering) until { it.sources.single().standing == SourceStanding.Ready } else awaitOpening()
+                opened = visit()
                 gateway.changeSecret(source.id, "another")
                 pending.agreement.awaitInvalidation()
             } finally {
                 match.release()
                 link.release()
             }
-            assertIs<MatchLookup.Failed>(sources.state.value.browsing!!.opened!!.matchLookup)
+            // Another account is not the one that found the title: the link ends, and another visit begins without it.
+            val after = browsing { it.visit != opened && !it.loading }
+            assertNull(after.opened)
             assertNull(sources.state.value.notice)
             assertNull(library.reader.value)
+            // Opened again as that account, the title looks for its match afresh, and Read waits for the person.
+            sources.open(ListedTitle("/s/1", "Title 1"), after.visit)
             sources.read("/b/1")
             assertEquals(edition, awaitOpening().matches.single().editionId)
             assertEquals(listOf(edition), storedEditions())
@@ -1938,7 +1986,7 @@ class SourceControllerTest {
             val before = storedEditions()
             val reads = AtomicInteger()
             driver.beforeReceipt = { if (reads.incrementAndGet() == 3) throw IOException("unreadable collection") }
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             val partial = browsing { it.opened?.chapters != null }.opened!!
             assertEquals(1, assertIs<MatchLookup.Failed>(partial.matchLookup).matches.size)
 
@@ -1967,7 +2015,7 @@ class SourceControllerTest {
             setUp()
             val edition = seedImported()
             driver.refuseReceipt = true
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.chapters != null }
             driver.refuseReceipt = false
             sources.read("/b/1")
@@ -2042,7 +2090,7 @@ class SourceControllerTest {
             driver.beforeReceipt = {
                 if (reads.incrementAndGet() % 2 == 0) throw IOException("private details")
             }
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.chapters != null }
             sources.add()
             assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
@@ -2066,7 +2114,7 @@ class SourceControllerTest {
         sourcesTest(driver = driver) {
             setUp()
             driver.refuseReceipt = true
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
             sources.add()
             until { it.notice?.contains("nothing was stored") == true }
@@ -2105,7 +2153,7 @@ class SourceControllerTest {
     fun aTitleWithoutAChapterInCommonDoesNotInterruptAdd() = sourcesTest {
         setUp()
         val imported = seedImported(chapters = listOf("/b/9"))
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertTrue(assertIs<MatchLookup.Known>(awaitOpening().matchLookup).matches.isEmpty())
         sources.add()
         browsing { it.opened?.added == true }
@@ -2117,7 +2165,7 @@ class SourceControllerTest {
     fun aTitleWithoutImportedChaptersCanStillBeChosen() = sourcesTest {
         setUp()
         val imported = seedImported(chapters = emptyList())
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertEquals(imported, awaitOpening().matches.single().editionId)
     }
 
@@ -2126,7 +2174,7 @@ class SourceControllerTest {
         setUp()
         val imported = seedImported()
         rawExecute(databasePath, "DROP TABLE imported_chapter")
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
         sources.add()
         assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
@@ -2141,7 +2189,7 @@ class SourceControllerTest {
             setUp()
             seedImported(seriesKey = "/s/2")
             driver.refuseReceipt = true
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.chapters != null }
             val reads = AtomicInteger()
             driver.refuseReceipt = false
@@ -2268,7 +2316,7 @@ class SourceControllerTest {
             }
             try {
                 if (recovering) installed.value = ExtensionsState(loaded = true)
-                else sources.open(ListedTitle("/s/1", "Title 1"))
+                else sources.open(ListedTitle("/s/1", "Title 1"), visit())
                 withTimeout(20_000) { entered.await() }
                 val before = sources.state.value
                 val closing = scope.async(start = CoroutineStart.UNDISPATCHED) { sources.close() }
@@ -2294,7 +2342,7 @@ class SourceControllerTest {
             val first = seedTwoMatches()
             val reads = AtomicInteger()
             driver.beforeReceipt = { if (reads.incrementAndGet() == 3) throw IOException("unreadable collection") }
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             val shown = browsing { it.opened?.chapters != null }.opened!!
             assertEquals(3, reads.get())
             assertEquals(first, shown.matches.single().editionId)
@@ -2329,7 +2377,7 @@ class SourceControllerTest {
         val driver = RestoreDriver()
         sourcesTest(driver = driver) {
             seedTwoMatches()
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             assertEquals(2, browsing { it.opened?.chapters != null }.opened!!.matches.size)
             damageExtension()
             val reads = AtomicInteger()
@@ -2390,7 +2438,7 @@ class SourceControllerTest {
             try {
                 sources.confirmLink()
                 withTimeout(20_000) { gate.entered.await() }
-                sources.open(ListedTitle("/s/2", "Title 2"))
+                sources.open(ListedTitle("/s/2", "Title 2"), visit())
             } finally {
                 gate.gate.complete(Unit)
             }
@@ -2430,11 +2478,11 @@ class SourceControllerTest {
     private suspend fun Fixture.askAboutSameTitleAfterKeepingApart(): EditionId {
         setUp()
         val edition = seedImported()
-        sources.open(ListedTitle("/s/2", "Title 1"))
+        sources.open(ListedTitle("/s/2", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         library { it.editions.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.add()
         sources.keepApart()
@@ -2544,12 +2592,12 @@ class SourceControllerTest {
     @Test
     fun anAddRefusedForItsNameAfterTheSourceStoppedBeingReadyAsksNothing() = sourcesTest {
         setUp()
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.chapters != null }
         sources.add()
         library { it.editions.isNotEmpty() }
         val source = setUp(1)
-        sources.open(ListedTitle("/s/1", "title  1"))
+        sources.open(ListedTitle("/s/1", "title  1"), visit())
         browsing { it.opened?.chapters != null }
         val armed = AtomicBoolean(true)
         val adding = CompletableDeferred<Unit>()
@@ -2601,7 +2649,7 @@ class SourceControllerTest {
         val pending = startLibraryLink()
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.link != null }
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
         extensionsChanged()
@@ -2626,7 +2674,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.link != null }
 
         sources.read("/b/1")
@@ -2644,7 +2692,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         val pending = until { it.link != null }
@@ -2670,7 +2718,7 @@ class SourceControllerTest {
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
         until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertTrue(browsing { it.opened?.chapters != null }.opened!!.matches.isEmpty())
     }
 
@@ -2680,7 +2728,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
@@ -2741,7 +2789,7 @@ class SourceControllerTest {
 
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         val shown = browsing { it.opened?.chapters != null }.opened!!
         assertNull(shown.link)
         assertEquals(SourceLinkRefusal.NotEligible.words, sources.state.value.notice)
@@ -2756,7 +2804,7 @@ class SourceControllerTest {
         val pending = startLibraryLink()
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.link != null }
 
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
@@ -2795,7 +2843,7 @@ class SourceControllerTest {
             }
             val lookups = AtomicInteger()
             try {
-                sources.open(ListedTitle("/s/1", "Title 1"))
+                sources.open(ListedTitle("/s/1", "Title 1"), visit())
                 withTimeout(20_000) { listed.await() }
                 val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
                 installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
@@ -2853,17 +2901,23 @@ class SourceControllerTest {
             until { it.linkSourceSelection == LinkSourceSelection.Choosing }
             sources.chooseLinkSource(source.id)
             browsing { it.titles.isNotEmpty() }
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            val opened = visit()
+            sources.open(ListedTitle("/s/1", "Title 1"), opened)
+            val openingEnd = checkNotNull(sources.currentOpeningEnd)
             withTimeout(20_000) { counted.await() }
             val (context, continuation) = withTimeout(20_000) { heldBack.await() }
             withTimeout(20_000) { gateway.changeSecret(source.id, "another") }
             withTimeout(20_000) { pending.agreement.awaitInvalidation() }
             Dispatchers.Default.dispatch(context, continuation)
-            val shown = browsing { it.opened?.chapters != null }.opened!!
+            withTimeout(20_000) { openingEnd() }
+            // Another account is not the one the title was found as: the visit ends, and nothing it read comes back.
+            val after = browsing { it.visit != opened }
+            assertNull(after.opened)
             assertNull(sources.state.value.link)
+            sources.open(ListedTitle("/s/1", "Title 1"), after.visit)
+            val shown = browsing { it.opened?.chapters != null }.opened!!
             assertNull(shown.link)
             assertNull(shown.linkRefusal)
-            assertTrue(shown.matches.isEmpty())
             assertNull(importedLink(edition))
         }
     }
@@ -2874,7 +2928,7 @@ class SourceControllerTest {
         val edition = seedImported(added = true)
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.add()
         sources.linkMatch(edition)
@@ -2893,7 +2947,7 @@ class SourceControllerTest {
             val edition = seedImported()
             sources.browse(source.id)
             browsing { it.titles.isNotEmpty() }
-            sources.open(ListedTitle("/s/1", "Title 1"))
+            sources.open(ListedTitle("/s/1", "Title 1"), visit())
             browsing { it.opened?.matches?.isNotEmpty() == true }
 
             val lock = checkNotNull(sources.privateField("lock"))
@@ -2918,7 +2972,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
 
         val opened = browsing { it.opened?.link != null }.opened!!
         assertEquals(edition, opened.link!!.editionId)
@@ -2947,7 +3001,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
 
         val opened = browsing { it.opened?.linkRefusal != null }.opened!!
         assertEquals(SourceLinkRefusal.KeptSeparately, opened.linkRefusal)
@@ -2961,7 +3015,7 @@ class SourceControllerTest {
         // No link is being set up, so Read or Add asks about the title the backup has.
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
 
         sources.keepApart()
@@ -2981,7 +3035,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.link != null }
 
         gateway.changeSecret(source.id, "another")
@@ -2999,7 +3053,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
 
         sources.read("/b/1")
@@ -3028,7 +3082,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
 
         // The backup has /b/1 only, and the source lists /b/1 and /b/2.
@@ -3050,7 +3104,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.read("/b/1")
         sources.linkMatch(edition)
@@ -3083,7 +3137,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.link != null }
 
         gateway.changeSecret(source.id, "another")
@@ -3103,19 +3157,19 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         val chosen = assertNotNull(until { it.link != null }.link)
         browsing { it.opened?.link != null }
 
         // Going back to the list leaves the link that was chosen for the title.
-        sources.open(null)
+        sources.open(null, visit())
         until { it.browsing?.opened == null }
         assertFalse(chosen.agreement.active)
 
         // So the next title that matches asks about it again, rather than Add storing it beside the first.
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
     }
 
@@ -3126,7 +3180,7 @@ class SourceControllerTest {
         val pending = startLibraryLink()
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.link != null }
         val gate = assertNotNull(gated)
         try {
@@ -3178,7 +3232,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         browsing { it.opened?.link != null }
@@ -3202,7 +3256,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         browsing { it.opened?.link != null }
@@ -3211,7 +3265,7 @@ class SourceControllerTest {
         sources.confirmLink()
         withTimeout(20_000) { gate.entered.await() }
         // The person opens another title before the write checks the agreement, which leaves the window.
-        sources.open(ListedTitle("/s/2", "Title 2"))
+        sources.open(ListedTitle("/s/2", "Title 2"), visit())
         gate.gate.complete(Unit)
 
         val said = until { it.notice != null }.notice
@@ -3226,7 +3280,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         val chosen = assertNotNull(until { it.link != null }.link)
@@ -3250,7 +3304,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         val chosen = assertNotNull(until { it.link != null }.link)
@@ -3276,7 +3330,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
 
         // Nothing escapes, and the title says it can't be linked, naming nothing.
         val opened = browsing { it.opened?.linkRefusal != null }.opened!!
@@ -3291,16 +3345,16 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.read("/b/1")
 
         // Leaving the title ends what Read asked for.
-        sources.open(null)
+        sources.open(null, visit())
         until { it.browsing?.opened == null }
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.linkMatch(edition)
         browsing { it.opened?.link != null }
@@ -3320,7 +3374,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
         sources.read("/b/1")
 
@@ -3340,7 +3394,7 @@ class SourceControllerTest {
         val edition = seedImported()
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         browsing { it.opened?.matches?.isNotEmpty() == true }
 
         sources.add(allowSameTitle = true)
@@ -3378,7 +3432,7 @@ class SourceControllerTest {
         }
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertTrue(browsing { it.opened?.chapters != null }.opened!!.matches.isEmpty())
         sources.browse(null)
 
@@ -3388,7 +3442,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        sources.open(ListedTitle("/s/1", "Title 1"))
+        sources.open(ListedTitle("/s/1", "Title 1"), visit())
 
         val opened = browsing { it.opened?.chapters != null }.opened!!
         assertEquals(emptyList(), opened.matches)
