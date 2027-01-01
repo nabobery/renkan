@@ -177,14 +177,19 @@ jobs:
           set -euo pipefail
           command -v jq >/dev/null || { echo "::error::jq is missing"; exit 1; }
           jq -e 'type == "object"' <<<"$NEEDS" >/dev/null || { echo "::error::The needed jobs are not an object"; exit 1; }
+          # jq compares each value with the exact strings it may be, before bash reads it and drops trailing newlines.
+          result() {
+            jq -r --arg job "$1" '.[$job].result as $value
+              | if any(("success", "failure", "cancelled", "skipped"); . == $value) then $value else error end' <<<"$NEEDS"
+          }
+          selection() {
+            jq -r --arg job "$1" '.changes.outputs[$job] as $value
+              | if $value == "true" or $value == "false" then $value else error end' <<<"$NEEDS"
+          }
           passed=true
           expect() {
             local actual
-            actual=$(jq -r --arg job "$1" '.[$job].result // ""' <<<"$NEEDS")
-            case $actual in
-              success | failure | cancelled | skipped) ;;
-              *) echo "::error::$1 has no result GitHub gives: '$actual'"; exit 1 ;;
-            esac
+            actual=$(result "$1") || { echo "::error::$1 has no result GitHub gives"; exit 1; }
             if [ "$actual" = "$2" ]; then
               echo "$1: $actual"
             else
@@ -194,21 +199,21 @@ jobs:
           }
           expect changes success
           expect build success
-          changes=$(jq -r '.changes.result' <<<"$NEEDS")
+          changes=$(result changes) || { echo "::error::changes has no result GitHub gives"; exit 1; }
           if [ "$changes" = success ]; then
             for job in windows apple; do
-              selected=$(jq -r --arg job "$job" '.changes.outputs[$job] // ""' <<<"$NEEDS")
+              selected=$(selection "$job") || { echo "::error::Select jobs did not say whether $job runs"; exit 1; }
               case $selected in
                 true) expect "$job" success ;;
                 false) expect "$job" skipped ;;
-                *) echo "::error::Select jobs did not say whether $job runs: '$selected'"; exit 1 ;;
+                *) echo "::error::Select jobs did not say whether $job runs"; exit 1 ;;
               esac
             done
           else
             # Select jobs did not pass, so it chose no jobs, and the ones that depend on it did not run.
             for job in windows apple; do
-              result=$(jq -r --arg job "$job" '.[$job].result' <<<"$NEEDS")
-              echo "$job: $result"
+              actual=$(result "$job") || { echo "::error::$job has no result GitHub gives"; exit 1; }
+              echo "$job: $actual"
             done
           fi
           echo "passed=$passed" >> "$GITHUB_OUTPUT"

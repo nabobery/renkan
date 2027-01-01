@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from rerun_unstarted import AGGREGATE, AGGREGATE_READ, AGGREGATE_VERDICT, main, rerun, still_current
+from rerun_unstarted import (AGGREGATE, AGGREGATE_READ, AGGREGATE_VERDICT, CI_PATH, UnreadableInput,
+                             definition_commit, exemptable_aggregate, main, rerun, still_current, tested_pull)
 
 CI = Path(__file__).resolve().parent.parent / "workflows" / "ci.yml"
+REPO = "owner/repo"
+HEAD = "a" * 40
+MERGE = "b" * 40
+OTHER = "c" * 40
 
 READ = AGGREGATE_READ
 VERDICT = AGGREGATE_VERDICT
@@ -24,14 +32,14 @@ QUEUE_NOTICE = {"annotation_level": "notice", "title": "",
 ids = iter(range(1000, 100000))
 
 
-def step(name: str, conclusion: str, status: str = "completed") -> dict:
+def step(name: str, conclusion: str | None, status: str = "completed") -> dict:
     return {"name": name, "status": status, "conclusion": conclusion}
 
 
 def job(name: str, conclusion: str, steps: list[dict] | None = None) -> dict:
     number = next(ids)
     return {"id": number, "name": name, "status": "completed", "conclusion": conclusion,
-            "check_run_url": f"https://api.github.com/repos/owner/repo/check-runs/{number}",
+            "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/{number}",
             "runner_id": 7, "runner_name": "GitHub Actions 7", "labels": ["ubuntu-24.04"],
             "steps": [step("Set up job", "success"), step("Complete job", "success")] if steps is None else steps}
 
@@ -47,11 +55,64 @@ def required(conclusion: str = "failure", steps: list[dict] | None = None) -> di
         steps = [step("Set up job", "success"), step(READ, "success"), step(VERDICT, "failure"),
                  step("Check out the scripts", "skipped"), step("Download the Linux JVM test results", "skipped"),
                  step("Check the JVM test skips and the Windows shards", "skipped"), step("Complete job", "success")]
-    return job("Required checks", conclusion, steps=steps)
+    return job(AGGREGATE, conclusion, steps=steps)
 
 
 def took_by_no_runner(*jobs: dict) -> dict[int, list]:
     return {each["id"]: [NOT_ACQUIRED, QUEUE_NOTICE] for each in jobs}
+
+
+def ci_run(event: str = "pull_request", **changes) -> dict:
+    ref = "refs/pull/12/merge" if event == "pull_request" else "refs/heads/main"
+    sha = MERGE if event == "pull_request" else HEAD
+    run = {"id": 5, "name": "CI", "path": CI_PATH, "event": event, "status": "completed", "conclusion": "failure",
+           "run_attempt": 1, "head_sha": HEAD, "head_branch": "feature" if event == "pull_request" else "main",
+           "head_repository": {"full_name": REPO, "owner": {"login": "owner"}},
+           "referenced_workflows": [{"path": f"{REPO}/.github/workflows/apple.yml@{sha}", "ref": ref, "sha": sha},
+                                    {"path": f"{REPO}/.github/workflows/windows.yml@{sha}", "ref": ref, "sha": sha}]}
+    run.update(changes)
+    return run
+
+
+def pull(number: int = 12, head: str = HEAD, **changes) -> dict:
+    found = {"number": number, "state": "open", "head": {"sha": head, "ref": "feature", "repo": {"full_name": REPO}},
+             "base": {"repo": {"full_name": REPO}}}
+    found.update(changes)
+    return found
+
+
+class FakeGitHub:
+    def __init__(self, runs: list[dict], jobs: list, annotations: dict[int, list] | None = None,
+                 pulls: list[list] | None = None, files: dict[str, bytes] | None = None):
+        self.runs = list(runs)
+        self.job_list = jobs
+        self.annotation_lists = annotations or {}
+        self.pull_lists = [[pull()]] * 3 if pulls is None else list(pulls)
+        self.files = files if files is not None else {MERGE: TRUSTED, HEAD: TRUSTED}
+        self.reruns: list[int] = []
+        self.pull_reads: list[tuple[str, str]] = []
+
+    def run(self, run_id: int) -> object:
+        return self.runs.pop(0) if len(self.runs) > 1 else self.runs[0]
+
+    def jobs(self, run_id: int) -> list:
+        return self.job_list
+
+    def annotations(self, check_run_id: int) -> list:
+        return self.annotation_lists.get(check_run_id, [])
+
+    def open_pulls(self, owner: str, branch: str) -> list:
+        self.pull_reads.append((owner, branch))
+        return self.pull_lists.pop(0) if len(self.pull_lists) > 1 else self.pull_lists[0]
+
+    def file(self, path: str, sha: str) -> bytes | None:
+        return self.files.get(sha) if path == CI_PATH else None
+
+    def rerun_failed(self, run_id: int) -> None:
+        self.reruns.append(run_id)
+
+
+TRUSTED = b"name: CI\njobs:\n  required:\n    name: Required checks\n"
 
 
 class NotAcquiredTest(unittest.TestCase):
@@ -64,7 +125,7 @@ class NotAcquiredTest(unittest.TestCase):
                     steps=[step("Set up job", "success"), step("Run the shared tests on Kotlin/Native", "failure"),
                            step("Complete job", "success")])
         apple["labels"] = ["macos-26"]
-        self.assertFalse(rerun([job("Build and test", "success"), apple, required()], took_by_no_runner(apple)))
+        self.assertFalse(rerun([job("Build and test", "success"), apple], took_by_no_runner(apple)))
 
     def test_a_job_shaped_like_one_no_runner_took_needs_the_annotation_to_say_so(self):
         for case, annotations in {"no annotations": [], "queue notice only": [QUEUE_NOTICE],
@@ -90,7 +151,7 @@ class NotAcquiredTest(unittest.TestCase):
 
     def test_a_job_no_runner_took_beside_a_started_failure_is_not_rerun(self):
         apple = unstarted()
-        self.assertFalse(rerun([job("Build and test", "failure"), apple, required()], took_by_no_runner(apple)))
+        self.assertFalse(rerun([job("Build and test", "failure"), apple], took_by_no_runner(apple)))
 
     def test_a_queued_job_cancelled_because_its_matrix_stopped_is_not_rerun(self):
         arm = unstarted("macOS DMG (arm64)")
@@ -100,24 +161,24 @@ class NotAcquiredTest(unittest.TestCase):
 
     def test_a_run_whose_jobs_all_passed_is_not_rerun(self):
         jobs = [job("Build and test", "success"), job("Windows / JVM tests (1 of 2)", "skipped"),
-                job("Required checks", "success")]
+                job(AGGREGATE, "success")]
         self.assertFalse(rerun(jobs, {}))
 
+    def test_required_checks_counts_unless_it_is_left_out(self):
+        apple, aggregate = unstarted(), required()
+        self.assertFalse(rerun([apple, aggregate], took_by_no_runner(apple)))
+        self.assertTrue(rerun([apple, aggregate], took_by_no_runner(apple), aggregate))
 
-class RequiredChecksTest(unittest.TestCase):
-    def decide(self, aggregate: dict) -> bool:
-        apple = unstarted()
-        return rerun([job("Select jobs", "success"), job("Build and test", "success"), apple, aggregate],
-                     took_by_no_runner(apple))
 
-    def test_required_checks_failing_because_a_needed_job_did_not_pass_is_rerun(self):
-        self.assertTrue(self.decide(required()))
+class RequiredChecksStepsTest(unittest.TestCase):
+    def exempt(self, aggregate: dict) -> bool:
+        jobs = [job("Select jobs", "success"), job("Build and test", "success"), unstarted(), aggregate]
+        return exemptable_aggregate(ci_run(), jobs) is aggregate
 
-    def test_required_checks_no_runner_took_is_rerun(self):
-        aggregate = unstarted("Required checks")
-        self.assertTrue(rerun([job("Build and test", "success"), aggregate], took_by_no_runner(aggregate)))
+    def test_required_checks_failing_because_a_needed_job_did_not_pass_is_left_out(self):
+        self.assertTrue(self.exempt(required()))
 
-    def test_required_checks_whose_read_of_the_results_failed_is_not_rerun(self):
+    def test_required_checks_whose_read_of_the_results_failed_counts(self):
         cases = {
             "jq missing, exit 127": [step("Set up job", "success"), step(READ, "failure"), step(VERDICT, "skipped"),
                                      step("Complete job", "success")],
@@ -132,9 +193,9 @@ class RequiredChecksTest(unittest.TestCase):
         }
         for case, steps in cases.items():
             with self.subTest(case=case):
-                self.assertFalse(self.decide(required(steps=steps)))
+                self.assertFalse(self.exempt(required(steps=steps)))
 
-    def test_required_checks_that_went_wrong_in_another_way_is_not_rerun(self):
+    def test_required_checks_that_went_wrong_in_another_way_counts(self):
         cases = {
             "setup failed": required(steps=[step("Set up job", "failure"), step(READ, "skipped"),
                                             step(VERDICT, "skipped"), step("Complete job", "success")]),
@@ -162,33 +223,82 @@ class RequiredChecksTest(unittest.TestCase):
         }
         for case, aggregate in cases.items():
             with self.subTest(case=case):
-                self.assertFalse(self.decide(aggregate))
+                self.assertFalse(self.exempt(aggregate))
 
-    def test_required_checks_whose_steps_cannot_be_read_is_not_rerun(self):
+    def test_required_checks_whose_steps_cannot_be_read_counts(self):
         for steps in [None, [], "steps", [READ, VERDICT], [step(READ, "success"), {"name": VERDICT}],
                       [step(READ, "success"), {"name": VERDICT, "conclusion": "failure"}]]:
             with self.subTest(steps=steps):
                 aggregate = required()
                 aggregate["steps"] = steps
-                self.assertFalse(self.decide(aggregate))
+                self.assertFalse(self.exempt(aggregate))
         aggregate = required()
         del aggregate["steps"]
-        self.assertFalse(self.decide(aggregate))
+        self.assertFalse(self.exempt(aggregate))
+
+    def test_two_required_checks_jobs_are_never_left_out(self):
+        first, second = required(), required()
+        self.assertIsNone(exemptable_aggregate(ci_run(), [unstarted(), first, second]))
+
+    def test_required_checks_of_another_workflow_is_never_left_out(self):
+        for case, run in {"Apple": ci_run(name="Apple", path=".github/workflows/apple.yml"),
+                          "Desktop release": ci_run(name="Desktop release", path=".github/workflows/desktop-release.yml"),
+                          "named CI at another path": ci_run(path=".github/workflows/other.yml"),
+                          "ci.yml renamed": ci_run(name="Checks")}.items():
+            with self.subTest(case=case):
+                self.assertIsNone(exemptable_aggregate(run, [unstarted(), required()]))
 
 
-class RequiredChecksWorkflowTest(unittest.TestCase):
-    def test_the_verdict_step_follows_the_read_and_fails_only_by_exiting(self):
-        text = CI.read_text()
-        read = f"      - name: {AGGREGATE_READ}\n        id: needs\n"
-        verdict = (f"      - name: {AGGREGATE_VERDICT}\n        if: steps.needs.outputs.passed != 'true'\n"
-                   "        run: exit 1\n\n")
-        self.assertIn(f"    name: {AGGREGATE}\n", text)
-        self.assertEqual(1, text.count(read))
-        self.assertEqual(1, text.count(verdict))
-        self.assertEqual(1, text.count(f"- name: {AGGREGATE_VERDICT}\n"))
-        between = text[text.index(read) + len(read):text.index(verdict)]
-        self.assertNotIn("- name:", between)
-        self.assertIn('echo "passed=$passed" >> "$GITHUB_OUTPUT"\n', between)
+class DefinitionCommitTest(unittest.TestCase):
+    def test_a_pull_request_run_used_the_merge_commit_its_called_workflows_name(self):
+        self.assertEqual(MERGE, definition_commit(ci_run(), 12))
+
+    def test_a_push_or_merge_queue_run_used_its_head(self):
+        self.assertEqual(HEAD, definition_commit(ci_run("push"), None))
+        self.assertEqual(HEAD, definition_commit(ci_run("merge_group"), None))
+
+    def test_a_pull_request_run_whose_merge_commit_is_unclear_has_none(self):
+        run = ci_run()
+        cases = {
+            "no pull request": (run, None), "another pull request": (run, 13),
+            "no called workflows": (ci_run(referenced_workflows=[]), 12),
+            "called workflows missing": (ci_run(referenced_workflows=None), 12),
+            "two commits": (ci_run(referenced_workflows=[dict(run["referenced_workflows"][0]),
+                                                         dict(run["referenced_workflows"][1], sha=OTHER)]), 12),
+            "a workflow pinned to main": (ci_run(referenced_workflows=[
+                dict(run["referenced_workflows"][0]),
+                dict(run["referenced_workflows"][1], ref="refs/heads/main", sha=OTHER)]), 12),
+            "every workflow pinned to main": (ci_run(referenced_workflows=[
+                dict(each, ref="refs/heads/main", sha=OTHER) for each in run["referenced_workflows"]]), 12),
+            "not a commit": (ci_run(referenced_workflows=[dict(each, sha="main")
+                                                          for each in run["referenced_workflows"]]), 12),
+        }
+        for case, (candidate, number) in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(definition_commit(candidate, number))
+
+    def test_other_events_have_none(self):
+        for event in ["workflow_dispatch", "schedule", None]:
+            with self.subTest(event=event):
+                self.assertIsNone(definition_commit(ci_run(event=event), 12))
+
+
+class TestedPullTest(unittest.TestCase):
+    def test_the_one_open_pull_request_at_the_run_head_is_the_tested_one(self):
+        self.assertEqual(12, tested_pull(ci_run(), [pull()], REPO))
+
+    def test_a_pull_request_with_a_newer_head_is_stale(self):
+        self.assertIsNone(tested_pull(ci_run(), [pull(head=OTHER)], REPO))
+
+    def test_anything_but_one_matching_open_pull_request_has_none(self):
+        cases = {"none": [], "two": [pull(), pull(number=13)], "closed": [pull(state="closed")],
+                 "another branch": [pull(head={"sha": HEAD, "ref": "other", "repo": {"full_name": REPO}})],
+                 "from a fork": [pull(head={"sha": HEAD, "ref": "feature", "repo": {"full_name": "fork/repo"}})],
+                 "into another repository": [pull(base={"repo": {"full_name": "other/repo"}})],
+                 "boolean number": [pull(number=True)], "not an object": ["12"]}
+        for case, pulls in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(tested_pull(ci_run(), pulls, REPO))
 
 
 class StillCurrentTest(unittest.TestCase):
@@ -222,70 +332,223 @@ class StillCurrentTest(unittest.TestCase):
         self.assertFalse(still_current({}))
 
 
-class RerunUnstartedInputTest(unittest.TestCase):
+class RerunUnstartedMainTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
+        self.trusted = Path(folder.name) / "ci.yml"
+        self.trusted.write_bytes(TRUSTED)
 
-    def decide(self, text: str, *arguments: str) -> tuple[int, str]:
+    def decide(self, github: FakeGitHub, *extra: str) -> tuple[int, str]:
         output = io.StringIO()
+        arguments = ["--repo", REPO, "--run-id", "5", "--trusted-ci", str(self.trusted), *extra]
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-            try:
-                status = main(list(arguments), io.StringIO(text))
-            except SystemExit as exit:
-                status = exit.code
+            status = main(arguments, lambda repo: github)
         return status, output.getvalue()
 
-    def lines(self, *jobs: dict) -> str:
-        return "".join(json.dumps(each) + "\n" for each in jobs)
-
-    def save(self, job_id: int, text: str) -> None:
-        (self.folder / f"{job_id}.jsonl").write_text(text)
-
-    def test_the_candidates_are_the_jobs_shaped_like_ones_no_runner_took(self):
-        apple, build = unstarted(), job("Build and test", "failure")
-        self.assertEqual((0, f"{apple['id']}\n"), self.decide(self.lines(build, apple), "--candidates"))
-
-    def test_a_job_whose_saved_annotations_say_no_runner_took_it_is_rerun(self):
+    def ci_failure(self, run: dict | None = None, **options) -> FakeGitHub:
         apple = unstarted()
-        self.save(apple["id"], self.lines(NOT_ACQUIRED, QUEUE_NOTICE))
-        self.assertEqual((0, "rerun=true\n"), self.decide(self.lines(apple), "--annotations", str(self.folder)))
+        jobs = [job("Select jobs", "success"), job("Build and test", "success"), apple, required()]
+        run = run or ci_run()
+        return FakeGitHub([run, copy.deepcopy(run)], jobs, took_by_no_runner(apple), **options)
 
-    def test_a_job_without_saved_annotations_is_not_rerun(self):
-        self.assertEqual((0, "rerun=false\n"), self.decide(self.lines(unstarted()), "--annotations", str(self.folder)))
+    def test_a_pull_request_run_that_lost_a_job_to_no_runner_is_rerun(self):
+        github = self.ci_failure()
+        self.assertEqual((0, "rerun=true\n"), self.decide(github))
+        self.assertEqual([5], github.reruns)
+        self.assertEqual([("owner", "feature"), ("owner", "feature")], github.pull_reads)
 
-    def test_annotations_that_are_not_whole_fail_without_a_decision(self):
+    def test_a_push_run_that_lost_a_job_to_no_runner_is_rerun(self):
+        github = self.ci_failure(ci_run("push"))
+        self.assertEqual((0, "rerun=true\n"), self.decide(github))
+        self.assertEqual([5], github.reruns)
+        self.assertEqual([], github.pull_reads)
+
+    def test_a_dry_run_reruns_nothing(self):
+        github = self.ci_failure()
+        self.assertEqual((0, "rerun=true\n"), self.decide(github, "--dry-run"))
+        self.assertEqual([], github.reruns)
+
+    def test_a_run_whose_ci_yml_is_not_the_default_branchs_keeps_required_checks(self):
+        changed = TRUSTED.replace(b"Required checks\n", b"Required checks\n    steps: [{run: make check}]\n")
+        for case, files in {"changed verdict body": {MERGE: changed}, "a byte more": {MERGE: TRUSTED + b"\n"},
+                            "head changed, merge commit fetched": {HEAD: TRUSTED, MERGE: changed},
+                            "unreadable": {}}.items():
+            with self.subTest(case=case):
+                github = self.ci_failure(files=files)
+                self.assertEqual((0, "rerun=false\n"), self.decide(github))
+                self.assertEqual([], github.reruns)
+
+    def test_a_pull_request_run_whose_merge_commit_is_unclear_keeps_required_checks(self):
+        run = ci_run(referenced_workflows=[dict(each, ref="refs/heads/main", sha=HEAD)
+                                           for each in ci_run()["referenced_workflows"]])
+        github = self.ci_failure(run)
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+
+    def test_two_required_checks_jobs_are_not_rerun(self):
         apple = unstarted()
-        self.save(apple["id"], json.dumps(NOT_ACQUIRED)[:30])
-        self.assertEqual((1, ""), self.decide(self.lines(apple), "--annotations", str(self.folder)))
+        jobs = [job("Build and test", "success"), apple, required(), required()]
+        github = FakeGitHub([ci_run()], jobs, took_by_no_runner(apple))
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
 
-    def test_an_empty_job_list_fails_without_a_decision(self):
-        self.assertEqual((1, ""), self.decide("", "--annotations", str(self.folder)))
-        self.assertEqual((1, ""), self.decide("", "--candidates"))
+    def test_a_required_checks_failure_in_another_workflow_is_not_rerun(self):
+        apple = unstarted("iOS simulator build and test")
+        github = FakeGitHub([ci_run("workflow_dispatch", name="Apple", path=".github/workflows/apple.yml")],
+                            [apple, required()], took_by_no_runner(apple))
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
 
-    def test_a_job_list_cut_off_in_a_line_fails_without_a_decision(self):
-        whole = json.dumps(unstarted())
-        cut = json.dumps(job("Build and test", "failure"))[:20]
-        self.assertEqual((1, ""), self.decide(f"{whole}\n{cut}", "--annotations", str(self.folder)))
-        self.assertEqual((1, ""), self.decide(f"{whole}\n{cut}", "--candidates"))
+    def test_another_workflow_that_lost_a_job_to_no_runner_is_rerun(self):
+        apple = unstarted("iOS simulator build and test")
+        github = FakeGitHub([ci_run("workflow_dispatch", name="Apple", path=".github/workflows/apple.yml")],
+                            [apple], took_by_no_runner(apple))
+        self.assertEqual((0, "rerun=true\n"), self.decide(github))
+        self.assertEqual([5], github.reruns)
 
-    def test_a_job_list_holding_something_other_than_jobs_fails_without_a_decision(self):
-        self.assertEqual((1, ""), self.decide("[]\n", "--annotations", str(self.folder)))
+    def test_a_pull_request_run_whose_head_moved_on_is_not_rerun(self):
+        for case, pulls in {"moved before the decision": [[pull(head=OTHER)]],
+                            "moved before the rerun": [[pull()], [pull(head=OTHER)]],
+                            "closed before the rerun": [[pull()], []]}.items():
+            with self.subTest(case=case):
+                github = self.ci_failure(pulls=pulls)
+                self.assertEqual((0, "rerun=false\n"), self.decide(github))
+                self.assertEqual([], github.reruns)
 
-    def test_the_run_prints_whether_it_is_still_current(self):
-        run = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
-        self.assertEqual((0, "current=true\n"), self.decide(json.dumps(run), "--run"))
-        run["run_attempt"] = True
-        self.assertEqual((0, "current=false\n"), self.decide(json.dumps(run), "--run"))
+    def test_a_pull_request_run_of_another_workflow_whose_head_moved_on_is_not_rerun(self):
+        apple = unstarted("iOS simulator build and test")
+        run = ci_run(name="Apple", path=".github/workflows/apple.yml")
+        github = FakeGitHub([run], [apple], took_by_no_runner(apple), pulls=[[pull(head=OTHER)]])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
 
-    def test_a_run_that_is_not_whole_fails_without_a_decision(self):
-        self.assertEqual((1, ""), self.decide('{"status": "comp', "--run"))
-        self.assertEqual((1, ""), self.decide("[]", "--run"))
+    def test_a_run_that_is_no_longer_its_failed_first_attempt_is_not_rerun(self):
+        apple = unstarted()
+        for current in [ci_run(run_attempt=2), ci_run(status="in_progress"), ci_run(run_attempt=True)]:
+            with self.subTest(current=current):
+                github = FakeGitHub([ci_run("push"), current], [job("Build and test", "success"), apple],
+                                    took_by_no_runner(apple))
+                self.assertEqual((0, "rerun=false\n"), self.decide(github))
+                self.assertEqual([], github.reruns)
 
-    def test_no_mode_or_two_modes_fail_without_a_decision(self):
-        self.assertEqual((2, ""), self.decide(""))
-        self.assertEqual((2, ""), self.decide("", "--run", "--candidates"))
+    def test_a_run_with_no_job_no_runner_took_reads_nothing_more(self):
+        github = FakeGitHub([ci_run()], [job("Build and test", "failure"), required()], pulls=[])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.pull_reads)
+
+    def test_unreadable_answers_fail_without_a_decision(self):
+        for case, jobs in {"no jobs": [], "not jobs": [[]]}.items():
+            with self.subTest(case=case):
+                github = FakeGitHub([ci_run()], jobs)
+                self.assertEqual((1, ""), self.decide(github))
+                self.assertEqual([], github.reruns)
+        github = FakeGitHub([[]], [unstarted()])
+        self.assertEqual((1, ""), self.decide(github))
+
+    def test_an_answer_gh_could_not_give_fails_without_a_decision(self):
+        class Failing(FakeGitHub):
+            def jobs(self, run_id: int) -> list:
+                raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+        self.assertEqual((1, ""), self.decide(Failing([ci_run()], [])))
+
+    def test_a_job_list_cut_off_in_a_line_is_unreadable(self):
+        from rerun_unstarted import json_lines
+        with self.assertRaises(UnreadableInput):
+            json_lines([json.dumps(unstarted()), json.dumps(job("Build and test", "failure"))[:20]], "The job list")
+
+    def test_missing_arguments_fail_without_a_decision(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exit:
+                main(["--repo", REPO], lambda repo: FakeGitHub([ci_run()], []))
+        self.assertEqual((2, ""), (exit.exception.code, output.getvalue()))
+
+
+class RequiredChecksWorkflowTest(unittest.TestCase):
+    def test_the_verdict_step_follows_the_read_and_fails_only_by_exiting(self):
+        text = CI.read_text()
+        read = f"      - name: {AGGREGATE_READ}\n        id: needs\n"
+        verdict = (f"      - name: {AGGREGATE_VERDICT}\n        if: steps.needs.outputs.passed != 'true'\n"
+                   "        run: exit 1\n\n")
+        self.assertIn(f"    name: {AGGREGATE}\n", text)
+        self.assertIn("name: CI\n", text.splitlines(keepends=True)[0])
+        self.assertEqual(1, text.count(read))
+        self.assertEqual(1, text.count(verdict))
+        self.assertEqual(1, text.count(f"- name: {AGGREGATE_VERDICT}\n"))
+        between = text[text.index(read) + len(read):text.index(verdict)]
+        self.assertNotIn("- name:", between)
+        self.assertIn('echo "passed=$passed" >> "$GITHUB_OUTPUT"\n', between)
+
+
+def read_step_script() -> str:
+    lines = CI.read_text().splitlines()
+    start = lines.index(f"      - name: {AGGREGATE_READ}")
+    run = next(number for number in range(start, len(lines)) if lines[number] == "        run: |")
+    body = []
+    for line in lines[run + 1:]:
+        if line and not line.startswith("          "):
+            break
+        body.append(line[10:])
+    return "\n".join(body).rstrip() + "\n"
+
+
+def needs(changes: str = "success", build: str = "success", windows: str = "success", apple: str = "success",
+          selection=None) -> str:
+    selection = {"windows": "true", "apple": "true"} if selection is None else selection
+    return json.dumps({"changes": {"result": changes, "outputs": selection}, "build": {"result": build, "outputs": {}},
+                       "windows": {"result": windows, "outputs": {}}, "apple": {"result": apple, "outputs": {}}})
+
+
+class RequiredChecksReadStepTest(unittest.TestCase):
+    """Runs the read step of Required checks as GitHub runs a bash step."""
+
+    def read(self, value: str) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as folder:
+            script, output = Path(folder) / "read.sh", Path(folder) / "output"
+            script.write_text(read_step_script())
+            output.write_text("")
+            environment = dict(os.environ, NEEDS=value, GITHUB_OUTPUT=str(output))
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return result.returncode, output.read_text()
+
+    def test_every_needed_job_passed_or_was_not_needed(self):
+        self.assertEqual((0, "passed=true\n"), self.read(needs()))
+        self.assertEqual((0, "passed=true\n"), self.read(needs(windows="skipped", apple="skipped",
+                                                               selection={"windows": "false", "apple": "false"})))
+
+    def test_a_needed_job_that_did_not_pass_is_read_as_not_passed(self):
+        cases = {"apple failed": needs(apple="failure"), "apple cancelled": needs(apple="cancelled"),
+                 "apple needed but skipped": needs(apple="skipped"),
+                 "apple not needed but ran": needs(selection={"windows": "true", "apple": "false"}),
+                 "build failed": needs(build="failure"),
+                 "select jobs failed": needs(changes="failure", build="skipped", windows="skipped", apple="skipped",
+                                             selection={}),
+                 "select jobs cancelled": needs(changes="cancelled", windows="skipped", apple="skipped", selection={})}
+        for case, value in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual((0, "passed=false\n"), self.read(value))
+
+    def test_a_result_or_selection_that_is_not_exactly_a_known_value_fails_the_read(self):
+        cases = {"selection false and a newline": needs(selection={"windows": "true", "apple": "false\n"}),
+                 "selection true and a newline": needs(selection={"windows": "true\n", "apple": "true"}),
+                 "selection with a space": needs(selection={"windows": " true", "apple": "true"}),
+                 "selection boolean": needs(selection={"windows": True, "apple": True}),
+                 "selection missing": needs(selection={"windows": "true"}),
+                 "selection other": needs(selection={"windows": "true", "apple": "yes"}),
+                 "result and a newline": needs(build="success\n"),
+                 "result of a dependent and a newline": needs(changes="failure", windows="skipped\n",
+                                                              apple="skipped", selection={}),
+                 "result unknown": needs(apple="neutral"),
+                 "job missing": json.dumps({"changes": {"result": "success", "outputs": {"windows": "true",
+                                                                                        "apple": "true"}}}),
+                 "not an object": "[]", "not JSON": "not json"}
+        for case, value in cases.items():
+            with self.subTest(case=case):
+                status, output = self.read(value)
+                self.assertNotEqual(0, status)
+                self.assertEqual("", output)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,10 @@ name: Apple rerun
 # failed jobs once when every job that went wrong is one no runner took; a job
 # that started and failed, was cancelled or timed out is left for a person to
 # read. .github/scripts/rerun_unstarted.py makes the decision, from the default
-# branch's copy, and checks again that the run is still its failed first
-# attempt.
+# branch's copy. It leaves out CI's Required checks only when the run used the
+# default branch's ci.yml, and it checks again, just before the rerun, that the
+# run is still its failed first attempt and, for a pull request, still tested
+# its head.
 
 on:
   workflow_run:
@@ -32,36 +34,21 @@ jobs:
       actions: write
       checks: read
       contents: read
+      pull-requests: read
     steps:
-      - name: Check out the scripts
+      - name: Check out the scripts and CI's workflow
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-          sparse-checkout: /.github/scripts/
+          sparse-checkout: |
+            /.github/scripts/
+            /.github/workflows/ci.yml
           sparse-checkout-cone-mode: false
 
       - name: Rerun when every unsuccessful job is one no runner took
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs" --paginate --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"
-          python3 .github/scripts/rerun_unstarted.py --candidates < "$RUNNER_TEMP/jobs.jsonl" > "$RUNNER_TEMP/candidates.txt"
-          mkdir "$RUNNER_TEMP/annotations"
-          while read -r job; do
-            gh api "repos/$REPO/check-runs/$job/annotations" --paginate --jq '.[]' > "$RUNNER_TEMP/annotations/$job.jsonl" < /dev/null
-          done < "$RUNNER_TEMP/candidates.txt"
-          decision=$(python3 .github/scripts/rerun_unstarted.py --annotations "$RUNNER_TEMP/annotations" < "$RUNNER_TEMP/jobs.jsonl")
-          echo "$decision"
-          [ "$decision" = rerun=true ] || exit 0
-          # Someone may have rerun the run since it failed. Rerun it only if it is still the failed first attempt.
-          gh api "repos/$REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
-          current=$(python3 .github/scripts/rerun_unstarted.py --run < "$RUNNER_TEMP/run.json")
-          echo "$current"
-          if [ "$current" = current=true ]; then
-            gh run rerun "$RUN_ID" --repo "$REPO" --failed
-          fi
+        run: python3 .github/scripts/rerun_unstarted.py --repo "$REPO" --run-id "$RUN_ID" --trusted-ci .github/workflows/ci.yml
