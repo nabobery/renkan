@@ -22,6 +22,11 @@
         <activity
             android:name="app.renkan.backup.CopyFolderActivity"
             android:exported="false" />
+        <activity
+            android:name="app.renkan.capacity.ForegroundActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <provider
             android:name="app.renkan.backup.PickedFileProvider"
             android:authorities="${applicationId}.picked"
