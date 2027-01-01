@@ -18,6 +18,7 @@ MIB = 1024 * 1024
 RESTORE_TIMINGS = {
     "importWrite": 900,
     "competingSave": 120,
+    "readingPlaceSave": 110,
     "postCommitPublication": 200,
     "firstListing": 1000,
     "bookmarkRelist": 400,
@@ -31,6 +32,7 @@ MERGE_SCENARIOS = ("merge", "mergemeasured")
 
 MERGE_TIMINGS = {
     "importWrite": 900,
+    "readingPlaceSave": 700,
     "firstListing": 1000,
     "mixedRescan": 900,
     "localOnlyRescan": 300,
@@ -463,6 +465,22 @@ class SummarizeTest(unittest.TestCase):
         self.assertFalse(rows[1]["gates"]["firstListing"])
         self.assertIsNone(rows[1]["gates"]["competingSave"])
         self.assertEqual((900, 900), rows[1]["timings"]["mixedRescan"])
+
+    def test_a_reading_place_save_has_its_own_gate_beside_the_category_save_proxy(self):
+        slow = [result("desktop", "merge", run, 1000, 400 * MIB, 0) for run in range(1, 6)]
+        for run in slow:
+            run["timings"]["readingPlaceSave"] = 2500
+        gates = summarize.rows_for(slow)[0]["gates"]
+        self.assertFalse(gates["readingPlaceSave"])
+        self.assertIsNone(gates["competingSave"], "a merge times no category save")
+        unmeasured = [result("desktop", "restore", run, 1000, 400 * MIB, 0, drop=("readingPlaceSave",)) for run in range(1, 6)]
+        gates = summarize.rows_for(unmeasured)[0]["gates"]
+        self.assertFalse(gates["readingPlaceSave"], "a restore that didn't time the save has a gap")
+        self.assertTrue(gates["competingSave"])
+        historical = [
+            result("desktop", "mergemeasured", run, 1000, 400 * MIB, 0, drop=("readingPlaceSave",)) for run in range(1, 6)
+        ]
+        self.assertIsNone(summarize.rows_for(historical)[0]["gates"]["readingPlaceSave"])
 
     def test_historical_merge_refusals_have_no_timing_or_space_gates(self):
         refused = [runner_line("merge", run, "refusedNoMergeRoom", True, None) for run in range(1, 6)]
