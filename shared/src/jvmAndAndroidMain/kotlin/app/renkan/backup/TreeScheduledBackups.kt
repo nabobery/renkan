@@ -519,8 +519,10 @@ internal class TreeScheduledBackups(
             val problem = try {
                 // A folder or key read as missing can be a temporary failure, so only the person lets the copy go.
                 checkUnfinished()?.let { copy ->
+                    // Asked before the timer starts again, so that a reading which finds the copy checked drops it.
+                    mutableState.update { it.copy(forgetUnfinished = copy) }
                     keepOn()
-                    return@background mutableState.update { it.copy(working = false, forgetUnfinished = copy) }
+                    return@background mutableState.update { it.copy(working = false) }
                 }
                 stop()
             } catch (failure: Exception) {
