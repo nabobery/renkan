@@ -84,6 +84,13 @@ class CheckTestShardsTest(unittest.TestCase):
         self.assertIn("::error::", output)
         self.assertIn("names app.Gone, which is no test class", output)
 
+    def test_a_shard_list_that_names_a_class_twice_is_refused(self):
+        self.shard_list.write_text("# header\napp.A\napp.A\n")
+        status, output = self.check()
+        self.assertEqual(1, status)
+        self.assertIn("::error::", output)
+        self.assertIn("shard.txt:3 lists app.A twice", output)
+
     def test_a_class_no_shard_ran_fails(self):
         first = write_results(self.root / "first", A=["one", "two"])
         second = write_results(self.root / "second", C=["four!"])
