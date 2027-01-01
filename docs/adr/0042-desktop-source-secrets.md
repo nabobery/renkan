@@ -121,6 +121,65 @@ A desktop without a usable key store has no source secrets. There is no file, en
 
 Because builds are signed ad hoc, the macOS adapter can use only the login keychain. The item's access list names the program that created it, by its code hash, and each update changes that hash. Since the adapter never prompts, the updated build is refused, which reads as `Unavailable(Denied)` while the keychain is unlocked and never as a lost key, so no secret is replaced. Which status macOS gives an updated ad-hoc build hasn't been checked; one the table doesn't list reads as `Unavailable(Unavailable)`. The person can't use sources until something lets the new build read the item, such as a foreground prompt or a Developer ID. There are no access groups to share the key with another app, and none are needed. A Developer ID would make the access list survive updates, and would need no change in this format.
 
+## Proposed: checking the key store again, and starting over on Windows
+
+Not implemented. Nothing below changes the behaviour described above until it is built and this section is accepted.
+
+### When it occurs
+
+`CryptUnprotectData` answers `NTE_BAD_KEY_STATE` (`0x8009000B`) for `<folder>.key` when DPAPI can't decrypt the user's master key or the file isn't this user's. Windows doesn't say which of these it is:
+
+- **Password reset.** Someone set the account's password without the old one, as an administrator can with `net user`, Computer Management or `lusrmgr.msc`. The master key stays sealed under the old password. [Microsoft documents](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program-using-cryptprotectdata) that the data may not be recoverable. Windows never deletes master keys, so setting the old password again brings the key back. On a domain, DPAPI recovers through the domain controller's backup key without the person's help. A change through the person's own old password, or through a password reset disk, re-encrypts the master keys and never causes this.
+- **A passing failure.** Windows has logged `Master key decryption in memory failed` and then `NTE_BAD_KEY_STATE` on machines whose password never changed, a few times a day, with other calls succeeding between them ([Chromium issue 40125887](https://issues.chromium.org/issues/40125887)). Nobody has shown what causes it.
+- **Another user's file.** The folder was copied from another account, or the file was sealed by someone else or with other entropy. It never passes.
+
+A locked macOS login keychain is the other case this section covers. It passes once the person unlocks it, and today the screens ask them to restart Renkan after that.
+
+### What is kept
+
+Everything, until the person chooses otherwise:
+
+- `<folder>.key` is never replaced, renamed, rewritten or deleted because a load failed, however often it fails. The rules above already forbid that, and this section keeps them.
+- Every `.secret` file stays where it is, and no new key is made while the old one can't be read.
+- Signing out still deletes a source's file, since that needs no key.
+- A load that fails keeps nothing in memory, as now, so the next check asks DPAPI again.
+
+### Telling the answers apart
+
+`WindowsDpapiKeyStore.problemOf` gives `NTE_BAD_KEY_STATE` a problem of its own, `KeyStoreProblem.Unreadable`. Every other code keeps the mapping above. `FramedInput` reads `Unreadable` from an extension's answer as `SourceProblem.Failed`, as it does the three problems that exist now, so only Renkan can say it. The macOS adapter never answers it.
+
+### Checking again
+
+Either of two things asks the store again. Neither prompts, and each is one `load`.
+
+- **Automatic.** `SourceGateway` keeps the schedule it has for downloads: 15 seconds, 1 minute, then every 5 minutes for as long as Renkan runs. It applies the schedule to `Unreadable` and `Locked` as to `Unavailable`. Each check is one call on a file of at most 4 KiB and takes the `DesktopSourceSecrets` mutex, so checks never overlap with each other or with a read or write. Nothing retries inside the adapter.
+- **Check again.** The source screens offer Check again in place of asking the person to restart Renkan. One check runs at a time, and the control stays disabled until it ends. A second press within 2 seconds of the last check's end does nothing.
+
+A check that answers `Present` counts as a change of the sources, as it does for downloads now, so the screens, refreshes and downloads go on without a restart. The instance keeps the key from then on.
+
+### Starting over
+
+Only the person can give up on an unreadable key, and only on Windows. Start over appears beside Check again once Check again has answered `Unreadable` at least once, so a passing failure seen only in the background never offers it. It asks for confirmation and names every source that will be signed out.
+
+Starting over moves `<folder>` and `<folder>.key` aside together, to `<folder>.previous` and `<folder>.previous.key`, with the same atomic move that never replaces what is there. It deletes nothing. The next sign-in then finds no key, answers `Missing`, and makes a new key as a first sign-in does. If the person later sets their old password again, they can move the pair back by hand while Renkan is closed. Renkan keeps at most one pair aside. If a pair is already there, Start over names it and asks the person to delete it first, as a separate confirmed action.
+
+### What the person sees
+
+| Answer | Source screens | Actions |
+| --- | --- | --- |
+| `Locked` | The key store is locked. Unlock it, and Renkan checks again. | Check again |
+| `Denied` | The system key store refused Renkan. Check that you're signed in to the same user account. | Check again |
+| `Unreadable` | Windows can't unlock Renkan's key to your sign-ins. This happens after a Windows password is reset instead of changed. If you know your previous password, set it again and check again. | Check again, then Start over |
+| `Unavailable` | The key store can't be used right now. | Check again |
+
+Downloads keep waiting with `DownloadWait.SourceUnavailable`, and refreshes keep taking the failure as not started, once per source per stretch of a run, as the rules above say.
+
+### Open questions
+
+- Whether `Unreadable` should also cover `ERROR_INVALID_DATA` and `NTE_BAD_DATA`, which DPAPI gives for a damaged file and which never pass.
+- Whether to keep the pair set aside forever, or to offer its deletion once every source was signed in to again.
+- None of these Windows answers has been produced on a real machine yet. Resetting a test account's password from another administrator account would show which code a real reset gives, and whether setting the old password again brings the key back.
+
 ## Consequences
 
 The desktop can keep source secrets as strongly as Android. The core is tested without the real login keychain or any system prompt, through an in-memory `WrappingKeyStore` in `jvmTest`, and each adapter's mapping through a fake binding. `MacKeychainKeyStoreTest` also runs the real `SecurityKeychain`, `loginKeychain` and `DesktopSourceSecrets` over fake keychains whose default changes from one to another and back, and checks that one key is made and no file is rewritten. The source screens' cold starts are tested by writing with `DesktopSourceSecrets`, opening a new instance over the same folder and locking the store. `MacKeychainKeyStoreRealTest` runs the real Security.framework against a keychain file it makes in a temporary folder, opens by its path, locks and deletes, only with `-Prenkan.realKeychain=true`; it never opens the login keychain.
