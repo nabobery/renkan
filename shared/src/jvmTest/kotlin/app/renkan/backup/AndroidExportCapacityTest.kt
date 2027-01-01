@@ -9,23 +9,31 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
+import java.io.OutputStream
 import java.lang.management.ManagementFactory
 import java.lang.management.MemoryType
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.zip.GZIPInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.time.measureTimedValue
 
-/** Desktop observations only. Set RENKAN_EXPORT_CHAPTERS to measure an isolated generated library. */
+/**
+ * Desktop observations only. Set RENKAN_EXPORT_CHAPTERS to a comma-separated list of sizes to measure isolated generated
+ * libraries, and RENKAN_EXPORT_SAMPLES=1 to keep each file under `build/export/` for recipient restores.
+ */
 class AndroidExportCapacityTest {
     @Test
     fun measureProjectionThroughVerification() {
-        val count = System.getenv("RENKAN_EXPORT_CHAPTERS")?.toInt() ?: return
-        require(count in setOf(1000, 20000, 200000))
+        val counts = System.getenv("RENKAN_EXPORT_CHAPTERS")?.split(',')?.map(String::toInt) ?: return
+        require(counts.all { it in setOf(1000, 10000, 20000, 200000) })
+        val samples = if (System.getenv("RENKAN_EXPORT_SAMPLES") == "1") {
+            Files.createTempDirectory(Files.createDirectories(Path.of("build", "export")), "capacity-")
+        } else null
         val pools = ManagementFactory.getMemoryPoolMXBeans().filter { it.type == MemoryType.HEAP }
-        for (shape in Shape.entries) libraryTest { path ->
+        for (count in counts) for (shape in Shape.entries) libraryTest { path ->
             val folder = Path.of(path).parent
             val input = folder.resolve("input.tachibk")
             writeCapacityBackup(CapacitySpec(shape, count, 52), Files.newOutputStream(input))
@@ -50,6 +58,18 @@ class AndroidExportCapacityTest {
                 }
                 val peak = pools.sumOf { it.peakUsage.used } - before
                 println("Export $shape chapters=$count read=$read prepareAndVerify=$prepare gzipBytes=$size heapPoolPeakDelta=$peak")
+                for (target in AndroidBackupApp.entries) {
+                    val export = requireNotNull(projection.prepare(target, ExportChoices(privatePaths = true, searches = true)))
+                    val file = export.snapshot
+                    val (gzip, inflated) = export.withVerifiedFile(folder, BackupLimits()) { staged ->
+                        samples?.let { Files.copy(staged, it.resolve("$target-$shape-$count.tachibk")) }
+                        Files.size(staged) to GZIPInputStream(Files.newInputStream(staged)).use { it.transferTo(OutputStream.nullOutputStream()) }
+                    }
+                    println(
+                        "Recipient $target $shape chapters=$count titles=${file.series.size} writtenChapters=${file.series.sumOf { it.chapters.size }} " +
+                            "categories=${file.categories.size} searches=${file.savedSearches.size} gzipBytes=$gzip inflatedBytes=$inflated",
+                    )
+                }
             }
         }
     }
