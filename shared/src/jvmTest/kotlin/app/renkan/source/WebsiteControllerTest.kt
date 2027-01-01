@@ -132,15 +132,10 @@ class WebsiteControllerTest {
             notice()
         }
 
-        /**
-         * Says what its controller found of the active version, and returns once the sources have taken it in. They
-         * end what may no longer run after each change of the extensions, which [SourceGateway.sourceChanges] counts.
-         */
+        /** Says what its controller found of the active version. */
         suspend fun found(status: (ExtensionStatus) -> ExtensionStatus) {
             val active = library.openDatabase().read { it.activation.record(packageName).active }
-            val before = gateway.sourceChanges.value
             installed.value = ExtensionsState(loaded = true, extensions = listOf(status(ExtensionStatus(packageName, active = active))))
-            withTimeout(20_000) { gateway.sourceChanges.first { it > before } }
         }
 
         /** Asks for the website to be set up and returns why it was not, or null when it was. */
@@ -271,7 +266,12 @@ class WebsiteControllerTest {
     @Test
     fun extensionWhoseRepositoryWasJustTurnedOnIsNotCalledDamaged() = websiteTest {
         setUp()
+        // A turned-off extension shows no other standing, so the sources show one that does first. Ready
+        // again can then only come from what they know once they have taken in that it is turned off.
+        found { it.copy(standing = Standing.Unreadable) }
+        source { it.standing == SourceStanding.ExtensionUnreadable }
         found { it.copy(standing = Standing.TurnedOff) }
+        source { it.standing == SourceStanding.Ready }
         // Its controller gives no file before it knows that the repository is on.
         code = null
         publish()
