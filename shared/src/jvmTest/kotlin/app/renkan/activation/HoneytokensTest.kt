@@ -1,16 +1,22 @@
 package app.renkan.activation
 
 import app.renkan.source.FetchRequest
+import app.renkan.source.HelperConnection
 import app.renkan.source.HelperFrame
 import app.renkan.source.HelperFrameType
 import app.renkan.source.HelperFrameWriter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /** Positive controls for what the Windows integration test looks for: each planted value must be found, and only it. */
 class HoneytokensTest {
@@ -54,17 +60,29 @@ class HoneytokensTest {
             HelperFrame(HelperFrameType.Answer, 3, planted.drop(half).encodeToByteArray()),
         ) + byteArrayOf(99) + planted.encodeToByteArray()
         val ingress = HelperIngress()
-        ingress.tap(ByteArrayInputStream(sent)).readBytes()
+        ingress.relay(ByteArrayInputStream(sent)).readBytes()
         val pieces = ingress.pieces()
         assertEquals(listOf("everything", "fetch 1", "fetch 2", "unframed", "answer 3"), found(pieces))
         assertFalse(ingress.overflowed)
     }
 
     @Test
+    fun whatFollowsAFrameTheConnectionRejectedIsKeptWhole() {
+        val sent = frames(HelperFrame(HelperFrameType.Hello, 0)) + byteArrayOf(99, 0, 0, 0, 0, 0, 0, 0, 0, 0) + "after $planted".encodeToByteArray()
+        val ingress = HelperIngress()
+        val lost = CompletableFuture<IOException>()
+        HelperConnection(ingress.relay(ByteArrayInputStream(sent)), OutputStream.nullOutputStream(), lost = { lost.complete(it) }).start()
+        lost.get(10, TimeUnit.SECONDS)
+        assertTrue(ingress.awaitWhole(10.seconds))
+        assertEquals(sent.size.toLong(), ingress.received)
+        assertEquals(listOf("everything", "unframed"), found(ingress.pieces()))
+    }
+
+    @Test
     fun aValueSplitAcrossAnswerFramesIsFoundOnceTheyAreJoined() {
         val half = planted.length / 2
         val ingress = HelperIngress()
-        ingress.tap(
+        ingress.relay(
             ByteArrayInputStream(
                 frames(HelperFrame(HelperFrameType.Answer, 3, planted.take(half).encodeToByteArray()), HelperFrame(HelperFrameType.Answer, 3, planted.drop(half).encodeToByteArray())),
             ),
@@ -75,8 +93,10 @@ class HoneytokensTest {
     @Test
     fun anIngressThatKeptLessThanCameSaysSo() {
         val ingress = HelperIngress(limit = 4)
-        ingress.tap(ByteArrayInputStream(ByteArray(10))).readBytes()
+        ingress.relay(ByteArrayInputStream(ByteArray(10))).readBytes()
         assertTrue(ingress.overflowed)
+        assertFalse(ingress.awaitWhole(10.seconds))
+        assertEquals(10, ingress.received)
         assertEquals(4, ingress.snapshot().size)
     }
 }

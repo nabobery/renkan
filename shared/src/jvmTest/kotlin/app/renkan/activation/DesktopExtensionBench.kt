@@ -186,7 +186,7 @@ internal class DesktopExtensionBench private constructor(
 
                 override fun write(byte: Int) = write(byteArrayOf(byte.toByte()), 0, 1)
             }
-            val input = watched.sent.tap(process.input)
+            val input = watched.sent.relay(process.input)
             return object : HelperProcess by process {
                 override val input: InputStream = input
                 override val output: OutputStream = output

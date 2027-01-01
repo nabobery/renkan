@@ -7,8 +7,15 @@ import app.renkan.source.HelperSide
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
+import kotlin.time.Duration
 
 /**
  * Everything one helper sent Renkan, kept as it came and before Renkan judged any of it, so a test sees each
@@ -16,23 +23,114 @@ import java.util.Base64
  */
 internal class HelperIngress(private val limit: Int = 64 shl 20) {
     private val bytes = ByteArrayOutputStream()
+    private var count = 0L
+    private val ended = CompletableFuture<Boolean>()
 
     /** Whether more came than [limit], past which nothing more is kept and nothing kept counts as complete. */
     @Volatile
     var overflowed = false
         private set
 
-    fun take(chunk: ByteArray, offset: Int, length: Int) = synchronized(bytes) {
+    /** How many bytes came, kept or not, which a test compares with what the launcher says it relayed. */
+    val received: Long get() = synchronized(bytes) { count }
+
+    private fun take(chunk: ByteArray, length: Int) = synchronized(bytes) {
+        count += length
         val room = minOf(length, limit - bytes.size())
         if (room < length) overflowed = true
-        if (room > 0) bytes.write(chunk, offset, room)
+        if (room > 0) bytes.write(chunk, 0, room)
     }
 
-    /** [input] as it is, keeping a copy of every byte read from it. */
-    fun tap(input: InputStream): InputStream = object : FilterInputStream(input) {
-        override fun read(): Int = super.read().also { if (it != -1) take(byteArrayOf(it.toByte()), 0, 1) }
+    /**
+     * [input] as a reader of it would see it, fed by a thread of its own that keeps every byte as it comes until the
+     * stream ends, however much of it anyone reads on. So what is kept never depends on what Renkan's reader takes
+     * apart: bytes after a frame it rejected, or after it stopped, are kept as the launcher counted them.
+     */
+    fun relay(input: InputStream): InputStream {
+        val handoff = Handoff()
+        thread(isDaemon = true, name = "Renkan test ingress") {
+            val buffer = ByteArray(64 * 1024)
+            try {
+                input.use {
+                    while (true) {
+                        val read = it.read(buffer)
+                        if (read == -1) break
+                        take(buffer, read)
+                        handoff.put(buffer.copyOf(read))
+                    }
+                }
+                handoff.end(null)
+                ended.complete(true)
+            } catch (failure: IOException) {
+                handoff.end(failure)
+                ended.complete(false)
+            }
+        }
+        return handoff
+    }
 
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int = super.read(buffer, offset, length).also { if (it > 0) take(buffer, offset, it) }
+    /** Whether, within [timeout], the helper's stream was read to its end without failing and all of it was kept. */
+    fun awaitWhole(timeout: Duration): Boolean = try {
+        ended.get(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS) && !overflowed
+    } catch (_: TimeoutException) {
+        false
+    }
+
+    /** What the relay's thread has read and no reader took yet. A reader that closes it takes nothing more, and the thread reads on. */
+    private class Handoff : InputStream() {
+        private val lock = Object()
+        private val chunks = ArrayDeque<ByteArray>()
+        private var offset = 0
+        private var ended = false
+        private var failure: IOException? = null
+        private var closed = false
+
+        fun put(chunk: ByteArray) = synchronized(lock) {
+            if (!closed) chunks.addLast(chunk)
+            lock.notifyAll()
+        }
+
+        fun end(failure: IOException?) = synchronized(lock) {
+            ended = true
+            this.failure = failure
+            lock.notifyAll()
+        }
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) == -1) -1 else one[0].toInt() and 0xFF
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int = synchronized(lock) {
+            if (length == 0) return 0
+            while (chunks.isEmpty()) {
+                if (closed) throw IOException("The stream is closed.")
+                failure?.let { throw IOException("The helper's stream broke.", it) }
+                if (ended) return -1
+                try {
+                    lock.wait()
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("Interrupted while waiting for the helper.").apply { initCause(interrupted) }
+                }
+            }
+            if (closed) throw IOException("The stream is closed.")
+            val chunk = chunks.first()
+            val count = minOf(length, chunk.size - this.offset)
+            chunk.copyInto(buffer, offset, this.offset, this.offset + count)
+            this.offset += count
+            if (this.offset == chunk.size) {
+                chunks.removeFirst()
+                this.offset = 0
+            }
+            count
+        }
+
+        override fun close() = synchronized(lock) {
+            closed = true
+            chunks.clear()
+            lock.notifyAll()
+        }
     }
 
     fun snapshot(): ByteArray = synchronized(bytes) { bytes.toByteArray() }
