@@ -27,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -538,9 +539,13 @@ class DesktopScheduledBackupsTest {
             desktop.backups.foreground()
             space.awaitEntered()
             desktop.backups.pause()
-            val settings = root.resolve("data/scheduled-backups.properties")
+            // Windows can't replace a file another handle has open, so the settings are read under the lock they are saved under.
+            val lock = ScheduleLock(root.resolve("data/scheduled-backups.lock"))
             withTimeout(20_000) {
-                while (runCatching { Properties().apply { Files.newInputStream(settings).use(::load) } }.getOrNull()?.getProperty("paused") != "true") delay(10)
+                while (lock.holding { savedSettings(root).getProperty("paused") } != "true") {
+                    assertNotEquals(ScheduleProblem.SettingsFailed, desktop.backups.state.value.problem, "The pause could not save the settings")
+                    delay(10)
+                }
             }
             space.then = 0
             space.release()
