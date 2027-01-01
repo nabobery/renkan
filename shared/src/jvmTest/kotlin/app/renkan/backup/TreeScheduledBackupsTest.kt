@@ -32,10 +32,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
@@ -179,6 +182,7 @@ class TreeScheduledBackupsTest {
         operations: Mutex = Mutex(),
         beforeAwaitingForeground: suspend () -> Unit = {},
         afterRecovery: suspend () -> Unit = {},
+        shown: StateFlow<Boolean> = visible,
     ): Opened {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, failure -> escaped += failure })
         val picker = object : ChapterPicker {
@@ -191,12 +195,44 @@ class TreeScheduledBackupsTest {
         val access = journal?.let { TreeAccess(grants, it, Mutex(), operations) { emptySet() } } ?: checkNotNull(library.backupTrees)
         val backups = TreeScheduledBackups(
             library, access, { _, _ -> documents }, memory, capacity, keys,
-            SecretRemovals(keys, removals), trees, visible, scope, recoverySpace = { capacity.recoveryBytes },
+            SecretRemovals(keys, removals), trees, shown, scope, recoverySpace = { capacity.recoveryBytes },
             label = { it.substringAfterLast('/') }, now = { now }, format = { "at $it" }, afterRecovery = afterRecovery,
             beforeAwaitingForeground = beforeAwaitingForeground,
         )
         settled(backups) { it.loaded }
         return Opened(library, backups, scope)
+    }
+
+    /**
+     * [visible] as the schedule sees it, whose collectors hear of nothing while [hold] lasts, as when they haven't run yet,
+     * and then only of the value it has once [let] lets them. What a collector may emit is decided under [lock] with
+     * [hold], so one that read the value before [hold] emits that value and never one read after it.
+     */
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    private inner class LaggingVisibility : StateFlow<Boolean> {
+        private val lock = Any()
+        private val open = MutableStateFlow(true)
+        @Volatile private var watching = false
+
+        /** Completes once the schedule reads, after [hold], that no window is shown. */
+        val readHidden = CompletableDeferred<Unit>()
+
+        override val value: Boolean get() = visible.value.also { if (!it && watching) readHidden.complete(Unit) }
+        override val replayCache: List<Boolean> get() = listOf(visible.value)
+
+        override suspend fun collect(collector: FlowCollector<Boolean>): Nothing = visible.collect {
+            val seen = synchronized(lock) { if (open.value) visible.value else null }
+            collector.emit(seen ?: open.first { it }.let { visible.value })
+        }
+
+        fun hold() = synchronized(lock) {
+            open.value = false
+            watching = true
+        }
+
+        fun let() {
+            open.value = true
+        }
     }
 
     private suspend fun settled(backups: ScheduledBackups, until: (ScheduleState) -> Boolean): ScheduleState =
@@ -385,6 +421,30 @@ class TreeScheduledBackupsTest {
             trees.answer(2, tree)
             settled(backups) { it.manualCleanup == ManualCleanup.Normal && !it.working }
         } finally {
+            opened.close()
+        }
+    }
+
+    @Test
+    fun aCheckRefusedWhileHiddenIsMadeOnceAWindowIsShownAlsoWhenTheHidingWentUnheard() = libraryTest { path ->
+        val shown = LaggingVisibility()
+        val opened = open(path, shown = shown)
+        val backups = opened.backups
+        try {
+            opened.setUp()
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            now += day
+            shown.hold()
+            visible.value = false
+            backups.foreground()
+            // The check is refused, since no window is shown, and the window is shown before the schedule hears it was hidden.
+            withTimeout(10_000) { shown.readHidden.await() }
+            visible.value = true
+            shown.let()
+            assertEquals(now, settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }.schedule!!.lastSuccess!!.epochMillis)
+        } finally {
+            shown.let()
             opened.close()
         }
     }
