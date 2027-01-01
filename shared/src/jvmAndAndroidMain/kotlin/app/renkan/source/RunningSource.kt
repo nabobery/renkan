@@ -8,6 +8,8 @@ import app.renkan.library.storage.SourceServer
 
 /** Where a source's requests may go, and what only Renkan adds to them. */
 internal sealed interface SourceAccess {
+    /** Whether the requests of this start are still made as the account it started as. */
+    val current: Boolean get() = true
 
     /** The person's own [server], signing in with [secret] in the header named [header]. */
     class Server(val server: SourceServer, val header: String, val secret: String) : SourceAccess {
@@ -20,6 +22,10 @@ internal sealed interface SourceAccess {
      */
     class Sites(origins: Set<SiteOrigin>, val session: SiteSession, val requests: SiteRequests, private val renewed: () -> Unit = {}) : SourceAccess {
         private var ended = false
+        private val startedAs = session.token
+
+        /** False once an answer took the account away, since what the source found as it may stay in it. */
+        override val current: Boolean get() = session.token == startedAs
 
         @Volatile
         var origins: Set<SiteOrigin> = origins

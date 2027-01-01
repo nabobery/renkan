@@ -4,6 +4,7 @@ import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -12,18 +13,18 @@ import kotlinx.coroutines.sync.withLock
  * cookies, which keeps the account, and once they removed every cookie it has none.
  */
 class SiteSession(cookies: SiteCookies, token: AccountToken = AccountToken.None) {
+    /** Its cookies and the account they sign in as, which change together. */
     @Volatile
-    var cookies: SiteCookies = cookies
-        private set
+    private var current = SiteCookies.Stored(cookies, if (cookies.isEmpty) AccountToken.None else token)
+
+    val cookies: SiteCookies get() = current.cookies
 
     /** The account its requests are made as: [AccountToken.None] while it has no cookie. */
-    @Volatile
-    var token: AccountToken = if (cookies.isEmpty) AccountToken.None else token
-        private set
+    val token: AccountToken get() = current.token
 
     /** What is kept of it on the device. Only [SiteSessions] changes it, one at a time. */
     @Volatile
-    internal var stored: SiteCookies.Stored = SiteCookies.Stored(cookies, this.token)
+    internal var stored: SiteCookies.Stored = current
 
     /** Whether answers changed what is not stored yet. */
     val isUnsaved: Boolean get() = now() != stored
@@ -34,8 +35,7 @@ class SiteSession(cookies: SiteCookies, token: AccountToken = AccountToken.None)
     fun header(site: SiteOrigin): String? = cookies.header(site)
 
     /** Its cookies and account at once. */
-    @Synchronized
-    internal fun now() = SiteCookies.Stored(cookies, token)
+    internal fun now(): SiteCookies.Stored = current
 
     /**
      * Renews the cookie [name] of [site] and its copies at [others], or removes them when [value] is null, if signing in
@@ -44,11 +44,11 @@ class SiteSession(cookies: SiteCookies, token: AccountToken = AccountToken.None)
      */
     @Synchronized
     fun changed(site: SiteOrigin, name: String, value: String?, others: Collection<SiteOrigin> = emptyList()): Boolean {
-        val before = cookies
-        val after = before.changed(site, name, value, others)
-        if (after.isEmpty) token = AccountToken.None
-        cookies = after
-        return after !== before
+        val before = current
+        val after = before.cookies.changed(site, name, value, others)
+        if (after === before.cookies) return false
+        current = SiteCookies.Stored(after, if (after.isEmpty) AccountToken.None else before.token)
+        return true
     }
 }
 
@@ -56,11 +56,15 @@ class SiteSession(cookies: SiteCookies, token: AccountToken = AccountToken.None)
 class SiteSessions(private val secrets: SourceSecrets) {
     /** Held while reading or writing, so no renewal is written after its session ended. */
     private val gate = Mutex()
-    private val current = HashMap<SourceInstanceId, SiteSession>()
+    /** Written only while holding [gate], and read without it by [known]. */
+    private val current = ConcurrentHashMap<SourceInstanceId, SiteSession>()
 
     /** The session of [id], which is empty and has no account when nobody signed in or what was kept cannot be read. */
     @Throws(IOException::class)
     suspend fun open(id: SourceInstanceId): SiteSession = gate.withLock { current[id] ?: stored(id).also { current[id] = it } }
+
+    /** The session of [id] once one was opened or begun, without waiting for what is being stored. */
+    fun known(id: SourceInstanceId): SiteSession? = current[id]
 
     /** Whether [id] is signed in now, also when that is not stored yet. */
     @Throws(IOException::class)
