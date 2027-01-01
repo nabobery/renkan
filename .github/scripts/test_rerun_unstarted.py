@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import base64
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,8 @@ from pathlib import Path
 from unittest import mock
 
 from rerun_unstarted import (AGGREGATE, AGGREGATE_READ, AGGREGATE_VERDICT, CI_PATH, GitHub, GitHubError,
-                             UnreadableInput, definition_commit, exemptable_aggregate, main, rerun, still_current,
-                             tested_pull)
+                             UnreadableInput, definition_commit, exemptable_aggregate, main, pull_identity, rerun,
+                             still_current, tested_pull)
 
 CI = Path(__file__).resolve().parent.parent / "workflows" / "ci.yml"
 REPO = "owner/repo"
@@ -69,6 +70,7 @@ def ci_run(event: str = "pull_request", **changes) -> dict:
     ref = "refs/pull/12/merge" if event == "pull_request" else "refs/heads/main"
     sha = MERGE if event == "pull_request" else HEAD
     run = {"id": 5, "name": "CI", "path": CI_PATH, "event": event, "status": "completed", "conclusion": "failure",
+           "pull_requests": [{"number": 12}] if event == "pull_request" else [],
            "run_attempt": 1, "head_sha": HEAD, "head_branch": "feature" if event == "pull_request" else "main",
            "head_repository": {"full_name": REPO, "owner": {"login": "owner"}},
            "referenced_workflows": [{"path": f"{REPO}/.github/workflows/apple.yml@{sha}", "ref": ref, "sha": sha},
@@ -77,8 +79,8 @@ def ci_run(event: str = "pull_request", **changes) -> dict:
     return run
 
 
-def pull(number: int = 12, head: str = HEAD, **changes) -> dict:
-    found = {"number": number, "state": "open", "head": {"sha": head, "ref": "feature", "repo": {"full_name": REPO}},
+def pull(number: int = 12, sha: str = HEAD, **changes) -> dict:
+    found = {"number": number, "state": "open", "head": {"sha": sha, "ref": "feature", "repo": {"full_name": REPO}},
              "base": {"repo": {"full_name": REPO}}}
     found.update(changes)
     return found
@@ -156,6 +158,12 @@ class NotAcquiredTest(unittest.TestCase):
         apple = unstarted()
         self.assertFalse(rerun([job("Build and test", "failure"), apple], took_by_no_runner(apple)))
 
+    def test_a_job_no_runner_took_beside_one_that_timed_out_or_has_no_conclusion_is_not_rerun(self):
+        for conclusion in ["timed_out", None, "action_required", "neutral", "stale"]:
+            with self.subTest(conclusion=conclusion):
+                apple = unstarted()
+                self.assertFalse(rerun([job("Build and test", conclusion), apple], took_by_no_runner(apple)))
+
     def test_a_queued_job_cancelled_because_its_matrix_stopped_is_not_rerun(self):
         arm = unstarted("macOS DMG (arm64)")
         intel = job("macOS DMG (x86_64)", "failure",
@@ -223,6 +231,8 @@ class RequiredChecksStepsTest(unittest.TestCase):
                                               step(VERDICT, "success"), step("Complete job", "failure")]),
             "verdict twice": required(steps=[step("Set up job", "success"), step(READ, "success"),
                                              step(VERDICT, "failure"), step(VERDICT, "failure")]),
+            "not completed": dict(required(), status="in_progress"),
+            "status missing": {key: value for key, value in required().items() if key != "status"},
         }
         for case, aggregate in cases.items():
             with self.subTest(case=case):
@@ -254,11 +264,13 @@ class RequiredChecksStepsTest(unittest.TestCase):
 
 class DefinitionCommitTest(unittest.TestCase):
     def test_a_pull_request_run_used_the_merge_commit_its_called_workflows_name(self):
-        self.assertEqual(MERGE, definition_commit(ci_run(), 12))
+        self.assertEqual(MERGE, definition_commit(ci_run(), 12, REPO))
 
     def test_a_push_or_merge_queue_run_used_its_head(self):
-        self.assertEqual(HEAD, definition_commit(ci_run("push"), None))
-        self.assertEqual(HEAD, definition_commit(ci_run("merge_group"), None))
+        self.assertEqual(HEAD, definition_commit(ci_run("push"), None, REPO))
+
+    def test_a_merge_queue_run_has_none_while_no_merge_queue_is_in_use(self):
+        self.assertIsNone(definition_commit(ci_run("merge_group"), None, REPO))
 
     def test_a_pull_request_run_whose_merge_commit_is_unclear_has_none(self):
         run = ci_run()
@@ -275,15 +287,24 @@ class DefinitionCommitTest(unittest.TestCase):
                 dict(each, ref="refs/heads/main", sha=OTHER) for each in run["referenced_workflows"]]), 12),
             "not a commit": (ci_run(referenced_workflows=[dict(each, sha="main")
                                                           for each in run["referenced_workflows"]]), 12),
+            "a workflow of another repository": (ci_run(referenced_workflows=[
+                dict(run["referenced_workflows"][0]),
+                dict(run["referenced_workflows"][1], path=f"other/repo/.github/workflows/windows.yml@{MERGE}")]), 12),
+            "a path outside the workflows folder": (ci_run(referenced_workflows=[
+                dict(each, path=f"{REPO}/elsewhere/apple.yml@{MERGE}") for each in run["referenced_workflows"]]), 12),
+            "a path at another commit": (ci_run(referenced_workflows=[
+                dict(each, path=f"{REPO}/.github/workflows/apple.yml@{OTHER}") for each in run["referenced_workflows"]]),
+                12),
+            "a path missing": (ci_run(referenced_workflows=[{"ref": "refs/pull/12/merge", "sha": MERGE}]), 12),
         }
         for case, (candidate, number) in cases.items():
             with self.subTest(case=case):
-                self.assertIsNone(definition_commit(candidate, number))
+                self.assertIsNone(definition_commit(candidate, number, REPO))
 
     def test_other_events_have_none(self):
         for event in ["workflow_dispatch", "schedule", None]:
             with self.subTest(event=event):
-                self.assertIsNone(definition_commit(ci_run(event=event), 12))
+                self.assertIsNone(definition_commit(ci_run(event=event), 12, REPO))
 
 
 class TestedPullTest(unittest.TestCase):
@@ -291,17 +312,59 @@ class TestedPullTest(unittest.TestCase):
         self.assertEqual(12, tested_pull(ci_run(), [pull()], REPO))
 
     def test_a_pull_request_with_a_newer_head_is_stale(self):
-        self.assertIsNone(tested_pull(ci_run(), [pull(head=OTHER)], REPO))
+        self.assertIsNone(tested_pull(ci_run(), [pull(sha=OTHER)], REPO))
 
     def test_anything_but_one_matching_open_pull_request_has_none(self):
         cases = {"none": [], "two": [pull(), pull(number=13)], "closed": [pull(state="closed")],
                  "another branch": [pull(head={"sha": HEAD, "ref": "other", "repo": {"full_name": REPO}})],
                  "from a fork": [pull(head={"sha": HEAD, "ref": "feature", "repo": {"full_name": "fork/repo"}})],
                  "into another repository": [pull(base={"repo": {"full_name": "other/repo"}})],
-                 "boolean number": [pull(number=True)], "not an object": ["12"]}
+                 "boolean number": [pull(number=True)], "not an object": ["12"], "number 0": [pull(number=0)]}
         for case, pulls in cases.items():
             with self.subTest(case=case):
                 self.assertIsNone(tested_pull(ci_run(), pulls, REPO))
+
+    def test_an_open_pull_request_from_a_fork_is_the_tested_one(self):
+        run = ci_run(head_repository={"full_name": "fork/repo", "owner": {"login": "fork"}})
+        found = pull(head={"sha": HEAD, "ref": "feature", "repo": {"full_name": "fork/repo"}})
+        self.assertEqual(12, tested_pull(run, [found], REPO))
+
+    def test_missing_values_never_match_each_other(self):
+        deleted = pull(head={"sha": HEAD, "ref": "feature", "repo": None})
+        cases = {"deleted fork": (ci_run(head_repository={"full_name": None, "owner": {"login": "ghost"}}), deleted),
+                 "no branch": (ci_run(head_branch=None), pull(head={"sha": HEAD, "ref": None, "repo": {"full_name": REPO}})),
+                 "empty branch": (ci_run(head_branch=""), pull(head={"sha": HEAD, "ref": "", "repo": {"full_name": REPO}})),
+                 "no head": (ci_run(head_sha=None), pull(head={"sha": None, "ref": "feature", "repo": {"full_name": REPO}})),
+                 "head not a commit": (ci_run(head_sha="main"),
+                                       pull(head={"sha": "main", "ref": "feature", "repo": {"full_name": REPO}})),
+                 "no repository names": (ci_run(head_repository={"full_name": "", "owner": {"login": "o"}}),
+                                         pull(head={"sha": HEAD, "ref": "feature", "repo": {"full_name": ""}})),
+                 "no base name": (ci_run(), pull(base={"repo": {}}))}
+        for case, (run, found) in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(tested_pull(run, [found], REPO))
+
+
+class PullIdentityTest(unittest.TestCase):
+    def test_the_run_names_its_pull_request(self):
+        self.assertEqual(12, pull_identity(ci_run(), REPO))
+        self.assertEqual(12, pull_identity(ci_run(referenced_workflows=[]), REPO))
+        self.assertEqual(12, pull_identity(ci_run(pull_requests=[]), REPO))
+
+    def test_a_run_that_names_no_pull_request_or_two_has_none(self):
+        run = ci_run()
+        cases = {"none": ci_run(pull_requests=[], referenced_workflows=[]),
+                 "two in the run": ci_run(pull_requests=[{"number": 12}, {"number": 13}]),
+                 "the run and its merge commit disagree": ci_run(pull_requests=[{"number": 13}]),
+                 "two merge commits": ci_run(referenced_workflows=[
+                     dict(run["referenced_workflows"][0]),
+                     dict(run["referenced_workflows"][1], ref="refs/pull/13/merge")]),
+                 "not numbers": ci_run(pull_requests=[{"number": True}, {"number": "12"}, {"number": 0}, "12"],
+                                       referenced_workflows=[]),
+                 "missing": ci_run(pull_requests=None, referenced_workflows=None)}
+        for case, candidate in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(pull_identity(candidate, REPO))
 
 
 class StillCurrentTest(unittest.TestCase):
@@ -421,8 +484,8 @@ class RerunUnstartedMainTest(unittest.TestCase):
         self.assertEqual([5], github.reruns)
 
     def test_a_pull_request_run_whose_head_moved_on_is_not_rerun(self):
-        for case, pulls in {"moved before the decision": [[pull(head=OTHER)]],
-                            "moved before the rerun": [[pull()], [pull(head=OTHER)]],
+        for case, pulls in {"moved before the decision": [[pull(sha=OTHER)]],
+                            "moved before the rerun": [[pull()], [pull(sha=OTHER)]],
                             "closed before the rerun": [[pull()], []]}.items():
             with self.subTest(case=case):
                 github = self.ci_failure(pulls=pulls)
@@ -439,10 +502,52 @@ class RerunUnstartedMainTest(unittest.TestCase):
         self.assertEqual((0, "rerun=false\n"), self.decide(github))
         self.assertEqual([], github.reruns)
 
+    def test_a_run_for_one_pull_request_is_not_rerun_for_another_at_the_same_head(self):
+        apple, aggregate = unstarted(), unstarted(AGGREGATE)
+        jobs = [job("Build and test", "success"), apple, aggregate]
+        github = FakeGitHub([ci_run(), ci_run()], jobs, took_by_no_runner(apple, aggregate),
+                            pulls=[[pull(13)], [pull(13)]])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+        other = unstarted("iOS simulator build and test")
+        run = ci_run(name="Apple", path=".github/workflows/apple.yml", referenced_workflows=[])
+        github = FakeGitHub([run], [other], took_by_no_runner(other), pulls=[[pull(13)]])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+
+    def test_a_pull_request_run_that_names_no_pull_request_is_not_rerun(self):
+        apple = unstarted("iOS simulator build and test")
+        run = ci_run(name="Apple", path=".github/workflows/apple.yml", pull_requests=[], referenced_workflows=[])
+        github = FakeGitHub([run], [apple], took_by_no_runner(apple))
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+
+    def test_a_fork_pull_request_run_named_by_its_merge_commit_is_rerun(self):
+        fork = {"full_name": "fork/repo", "owner": {"login": "fork"}}
+        run = ci_run(pull_requests=[], head_repository=fork)
+        found = pull(head={"sha": HEAD, "ref": "feature", "repo": {"full_name": "fork/repo"}})
+        github = self.ci_failure(run, pulls=[[found]])
+        self.assertEqual((0, "rerun=true\n"), self.decide(github))
+        self.assertEqual([("fork", "feature"), ("fork", "feature")], github.pull_reads)
+
+    def test_a_run_still_in_progress_when_first_read_is_not_rerun(self):
+        apple = unstarted()
+        github = FakeGitHub([ci_run("push", status="in_progress", conclusion=None), ci_run("push")],
+                            [job("Build and test", "success"), apple], took_by_no_runner(apple))
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+
+    def test_a_merge_queue_run_is_not_rerun_while_no_merge_queue_is_in_use(self):
+        apple = unstarted()
+        run = ci_run("merge_group", head_branch="gh-readonly-queue/main/pr-12-" + HEAD)
+        github = FakeGitHub([run], [job("Build and test", "success"), apple], took_by_no_runner(apple))
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+
     def test_a_pull_request_run_of_another_workflow_whose_head_moved_on_is_not_rerun(self):
         apple = unstarted("iOS simulator build and test")
         run = ci_run(name="Apple", path=".github/workflows/apple.yml")
-        github = FakeGitHub([run], [apple], took_by_no_runner(apple), pulls=[[pull(head=OTHER)]])
+        github = FakeGitHub([run], [apple], took_by_no_runner(apple), pulls=[[pull(sha=OTHER)]])
         self.assertEqual((0, "rerun=false\n"), self.decide(github))
         self.assertEqual([], github.reruns)
 
@@ -492,7 +597,8 @@ class RerunUnstartedMainTest(unittest.TestCase):
 class WorkflowCommandTest(unittest.TestCase):
     """Job names come from the workflow a pull request may change, and the runner acts on `::` commands."""
 
-    NAMES = ["::error::x", "::add-mask::secret", "  ::warning::indented", "x\n::set-output name=a::b",
+    NAMES = ["##[error]x", "prefix ##[add-mask]secret", "##[stop-commands]token", "x ##[stop-commands]tok",
+             "::error::x", "::add-mask::secret", "  ::warning::indented", "x\n::set-output name=a::b",
              "x\r::stop-commands::token"]
 
     def output(self, github: FakeGitHub) -> tuple[int, str, str]:
@@ -505,6 +611,7 @@ class WorkflowCommandTest(unittest.TestCase):
         return status, stdout.getvalue(), stderr.getvalue()
 
     def assert_no_commands(self, text: str) -> None:
+        self.assertNotIn("##[", text)
         for line in text.replace("\r", "\n").splitlines():
             self.assertFalse(line.lstrip().startswith("::"), repr(line))
 
@@ -516,7 +623,7 @@ class WorkflowCommandTest(unittest.TestCase):
                 status, stdout, stderr = self.output(github)
                 self.assertEqual((0, "rerun=false\n"), (status, stdout))
                 self.assert_no_commands(stderr)
-                self.assertIn("%3A%3A", stderr)
+                self.assertTrue("%3A%3A" in stderr or "%23%23" in stderr, stderr)
 
     def test_an_error_prints_as_one_workflow_command(self):
         class Failing(FakeGitHub):
@@ -530,13 +637,13 @@ class WorkflowCommandTest(unittest.TestCase):
 
 
 FAKE_GH = """#!{python}
-import json, os, sys
+import base64, json, os, sys
 arguments = " ".join(sys.argv[1:])
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(arguments + "\\n")
 for pattern, status, stdout, stderr in json.load(open(os.environ["FAKE_GH_RULES"])):
     if pattern in arguments:
-        sys.stdout.write(stdout)
+        sys.stdout.buffer.write(base64.b64decode(stdout["base64"]) if isinstance(stdout, dict) else stdout.encode())
         sys.stderr.write(stderr)
         sys.exit(status)
 sys.stderr.write("fake gh: no rule for " + arguments + "\\n")
@@ -620,6 +727,35 @@ class GitHubAdapterTest(unittest.TestCase):
                               errors)
                 self.assertIn(stderr.strip().split("(")[-1], errors)
                 self.assertEqual([], self.reruns())
+
+    def test_a_line_holding_a_character_splitlines_would_split_on_is_one_job(self):
+        apple = unstarted("Apple\u0085 / iOS\u2028simulator")
+        jobs = [job("Build and test", "success"), apple]
+        raw = "".join(json.dumps(each, ensure_ascii=False) + "\n" for each in jobs).encode()
+        self.assertIn(b"\xc2\x85", raw)
+        self.rules(("actions/runs/5/attempts/1/jobs", 0, {"base64": base64.b64encode(raw).decode()}, ""),
+                   ("actions/runs/5", 0, json.dumps(ci_run("push")), ""),
+                   (f"check-runs/{apple['id']}/annotations", 0, json.dumps(NOT_ACQUIRED) + "\n", ""),
+                   ("run rerun 5", 0, "", ""))
+        self.assertEqual((0, "rerun=true\n"), self.main()[:2])
+
+    def test_answers_that_are_not_utf_8_fail_without_a_decision(self):
+        invalid = {"base64": base64.b64encode(b'{"id": 1, "name": "\xff"}\n').decode()}
+        for case, rules in {"jobs": [("actions/runs/5/attempts/1/jobs", 0, invalid, ""),
+                                     ("actions/runs/5", 0, json.dumps(ci_run("push")), "")],
+                            "run": [("actions/runs/5", 0, invalid, "")]}.items():
+            with self.subTest(case=case):
+                self.rules(*rules)
+                status, stdout, errors = self.main()
+                self.assertEqual((1, ""), (status, stdout))
+                self.assertIn("::error::", errors)
+                self.assertEqual([], self.reruns())
+
+    def test_the_branch_is_encoded_in_the_pull_request_lookup(self):
+        self.rules(("pulls?state=open", 0, "", ""))
+        self.assertEqual([], GitHub(REPO).open_pulls("owner", "feat/a&b=c?d#e"))
+        self.assertEqual([f"api repos/{REPO}/pulls?state=open&head=owner%3Afeat%2Fa%26b%3Dc%3Fd%23e&per_page=100 "
+                          "--paginate --jq .[]"], self.log.read_text().splitlines())
 
     def test_a_rerun_that_gh_refuses_fails_with_a_message(self):
         self.ci_failure_rules(("run rerun 5", 1, "", "gh: run 5 cannot be rerun (HTTP 403)\n"))

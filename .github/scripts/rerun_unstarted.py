@@ -5,8 +5,8 @@
 It reads the run and its first attempt's jobs through `gh api`, prints `rerun=true` or `rerun=false` and why,
 and with `rerun=true` asks `gh run rerun --failed`, unless --dry-run is given. It exits 1 with an error,
 printing no decision and rerunning nothing, when gh fails or GitHub's answers cannot be read, and exits 1 with
-an error when gh refuses the rerun. Names and values from GitHub are printed with their colons, percent signs
-and line breaks encoded, so a job name cannot act as a workflow command.
+an error when gh refuses the rerun. Names and values from GitHub are printed with their colons, percent signs,
+line breaks and number signs encoded, so a job name cannot act as a workflow command.
 
 A job counts as one no runner took only when it is cancelled with no steps, runner 0 and no runner name, and
 its check run has a failure annotation that says "The job was not acquired by Runner of type hosted". A job
@@ -16,20 +16,24 @@ shape, so the shape alone is no proof.
 CI's Required checks job fails whenever a job it needs did not pass, so it is left out when that is all it
 did. That holds only when all of these do:
 - the run is CI's, from .github/workflows/ci.yml, and has exactly one Required checks job;
-- the ci.yml the run used is byte for byte the default branch's. A push or merge queue run uses the file at
-  its head commit. A pull request run uses the file at the merge commit that each workflow it calls names,
-  with the ref refs/pull/<number>/merge of the pull request whose head the run tested;
-- Required checks failed, its step that reads the needed jobs' results passed, its step that fails because a
+- the ci.yml the run used is byte for byte the default branch's. A push run uses the file at its head commit.
+  A pull request run uses the file at the merge commit that each workflow it calls names, with a path in this
+  repository's .github/workflows at that commit and the ref refs/pull/<number>/merge of the pull request the
+  run tested;
+- Required checks completed and failed, its step that reads the needed jobs' results passed, its step that fails because a
   needed job did not pass is its one failed step, and every other step passed or was skipped.
 Otherwise Required checks counts as any other job. So a ci.yml that is not the default branch's takes away
 only this exemption: a run whose Required checks job is itself one no runner took, or that has no Required
 checks job, is still judged job by job. The run is rerun only when at least one counted job was unsuccessful
 and every unsuccessful counted job is one no runner took.
 
-Just before it asks for the rerun, it reads the run again and reruns only while the run is completed, failed
-and on its first attempt. A pull request run is rerun only while the one open pull request from its branch
-is the same pull request as at the start and still has the head the run tested, since a rerun keeps the old
-head and would cancel the newer head's run.
+The run must be completed, failed and on its first attempt when it is first read, before its jobs are, and
+again just before the rerun is asked for. A merge queue run is never rerun: no merge queue is in use.
+
+A pull request run must name exactly one pull request, through its pull_requests list and the
+refs/pull/<number>/merge refs of the workflows it calls, and is rerun only while the one open pull request
+from its branch is that pull request and still has the head the run tested, both at the start and just
+before the rerun, since a rerun keeps the old head and would cancel the newer head's run.
 """
 
 from __future__ import annotations
@@ -50,6 +54,7 @@ AGGREGATE_READ = "Read the results of the needed jobs"
 AGGREGATE_VERDICT = "Fail because a needed job did not pass"
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted"
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
+MERGE_REF = re.compile(r"refs/pull/([1-9][0-9]*)/merge\Z")
 
 
 class UnreadableInput(Exception):
@@ -62,7 +67,8 @@ class GitHubError(Exception):
 
 def neutral(value) -> str:
     """A value from GitHub as text the runner cannot take for a workflow command."""
-    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A")
+    return (str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A")
+            .replace("#", "%23"))
 
 
 def command_data(text: str) -> str:
@@ -102,7 +108,7 @@ def finished(step: dict, *conclusions: str) -> bool:
 
 def failed_only_because_a_needed_job_did(job: dict) -> bool:
     steps = job.get("steps")
-    if job.get("conclusion") != "failure" or not isinstance(steps, list):
+    if job.get("status") != "completed" or job.get("conclusion") != "failure" or not isinstance(steps, list):
         return False
     if not all(isinstance(step, dict) for step in steps):
         return False
@@ -137,39 +143,66 @@ def still_current(run: dict) -> bool:
     return run.get("status") == "completed" and run.get("conclusion") == "failure" and is_int(attempt) and attempt == 1
 
 
+def text(value) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def positive(value) -> int | None:
+    return value if is_int(value) and value > 0 else None
+
+
+def mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def pull_request_head(run: dict) -> tuple[str, str] | None:
     """The owner and branch a pull request run's head came from."""
-    repository = run.get("head_repository")
-    owner = repository.get("owner") if isinstance(repository, dict) else None
-    login = owner.get("login") if isinstance(owner, dict) else None
-    branch = run.get("head_branch")
-    if not isinstance(login, str) or not login or not isinstance(branch, str) or not branch:
+    login = text(mapping(mapping(run.get("head_repository")).get("owner")).get("login"))
+    branch = text(run.get("head_branch"))
+    if login is None or branch is None:
         return None
     return login, branch
 
 
+def pull_identity(run: dict, repo: str) -> int | None:
+    """The one pull request a pull request run names, through its pull_requests list and the merge refs of the
+    workflows it calls, or None when it names none or more than one."""
+    numbers: set = set()
+    pulls = run.get("pull_requests")
+    for each in pulls if isinstance(pulls, list) else []:
+        numbers.add(positive(mapping(each).get("number")))
+    references = run.get("referenced_workflows")
+    for each in references if isinstance(references, list) else []:
+        ref = mapping(each).get("ref")
+        match = MERGE_REF.match(ref) if isinstance(ref, str) else None
+        if match:
+            numbers.add(int(match.group(1)))
+    if len(numbers) != 1 or None in numbers:
+        return None
+    return numbers.pop()
+
+
 def tested_pull(run: dict, pulls: list, repo: str) -> int | None:
     """The number of the one open pull request from the run's branch, when its head is still the run's head."""
-    repository = run.get("head_repository")
-    if not isinstance(repository, dict) or len(pulls) != 1 or not isinstance(pulls[0], dict):
+    if len(pulls) != 1 or not isinstance(pulls[0], dict):
         return None
     pull = pulls[0]
-    head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
-    base = pull.get("base") if isinstance(pull.get("base"), dict) else {}
-    head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
-    base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
-    if (pull.get("state") == "open" and is_int(pull.get("number"))
-            and isinstance(run.get("head_sha"), str) and head.get("sha") == run["head_sha"]
-            and head.get("ref") == run.get("head_branch")
-            and head_repo.get("full_name") == repository.get("full_name") and base_repo.get("full_name") == repo):
+    head = mapping(pull.get("head"))
+    head_sha, branch = text(run.get("head_sha")), text(run.get("head_branch"))
+    head_repo = text(mapping(run.get("head_repository")).get("full_name"))
+    if (pull.get("state") == "open" and positive(pull.get("number")) is not None
+            and head_sha is not None and COMMIT.match(head_sha) and head.get("sha") == head_sha
+            and branch is not None and head.get("ref") == branch
+            and head_repo is not None and text(mapping(head.get("repo")).get("full_name")) == head_repo
+            and text(repo) is not None and text(mapping(mapping(pull.get("base")).get("repo")).get("full_name")) == repo):
         return pull["number"]
     return None
 
 
-def definition_commit(run: dict, pull: int | None) -> str | None:
+def definition_commit(run: dict, pull: int | None, repo: str) -> str | None:
     """The commit whose ci.yml the run used."""
     event = run.get("event")
-    if event in ("push", "merge_group"):
+    if event == "push":
         sha = run.get("head_sha")
         return sha if isinstance(sha, str) and COMMIT.match(sha) else None
     if event != "pull_request" or pull is None:
@@ -182,7 +215,13 @@ def definition_commit(run: dict, pull: int | None) -> str | None:
     if refs != {f"refs/pull/{pull}/merge"} or len(shas) != 1:
         return None
     sha = shas.pop()
-    return sha if isinstance(sha, str) and COMMIT.match(sha) else None
+    if not isinstance(sha, str) or not COMMIT.match(sha):
+        return None
+    for each in references:
+        path = each.get("path")
+        if not isinstance(path, str) or not path.startswith(f"{repo}/.github/workflows/") or not path.endswith(f"@{sha}"):
+            return None
+    return sha
 
 
 def json_lines(lines: Iterable[str], what: str) -> list:
@@ -190,6 +229,13 @@ def json_lines(lines: Iterable[str], what: str) -> list:
         return [json.loads(line) for line in lines if line.strip()]
     except json.JSONDecodeError as error:
         raise UnreadableInput(f"{what} is not whole: {error}") from error
+
+
+def utf8(data: bytes, what: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise UnreadableInput(f"{what} is not UTF-8: {error}") from error
 
 
 class GitHub:
@@ -207,11 +253,11 @@ class GitHub:
         return self._gh("api", *arguments)
 
     def _lines(self, path: str, jq: str, what: str) -> list:
-        return json_lines(self._api(path, "--paginate", "--jq", jq).decode().splitlines(), what)
+        return json_lines(utf8(self._api(path, "--paginate", "--jq", jq), what).split("\n"), what)
 
     def run(self, run_id: int) -> object:
         try:
-            return json.loads(self._api(f"repos/{self.repo}/actions/runs/{run_id}"))
+            return json.loads(utf8(self._api(f"repos/{self.repo}/actions/runs/{run_id}"), "The run"))
         except json.JSONDecodeError as error:
             raise UnreadableInput(f"The run is not whole: {error}") from error
 
@@ -267,13 +313,14 @@ def current_pull(github, run: dict, repo: str) -> int | None:
     return number
 
 
-def trusted_exemption(github, run: dict, jobs: list[dict], trusted_ci: bytes, pull: int | None) -> dict | None:
+def trusted_exemption(github, run: dict, jobs: list[dict], trusted_ci: bytes, pull: int | None,
+                      repo: str) -> dict | None:
     """The Required checks job to leave out, or None to count it as any other job, which is all a ci.yml that
     is not the default branch's changes."""
     aggregate = exemptable_aggregate(run, jobs)
     if aggregate is None:
         return None
-    sha = definition_commit(run, pull)
+    sha = definition_commit(run, pull, repo)
     if sha is None:
         say(f"{AGGREGATE} counts: cannot tell which commit's {CI_PATH} the run used")
         return None
@@ -286,6 +333,13 @@ def trusted_exemption(github, run: dict, jobs: list[dict], trusted_ci: bytes, pu
 
 def decide(github, repo: str, run_id: int, trusted_ci: bytes) -> bool:
     run = read_run(github, run_id)
+    if not still_current(run):
+        say(f"Run: {neutral(run.get('status'))}, {neutral(run.get('conclusion'))}, "
+            f"attempt {neutral(repr(run.get('run_attempt')))}: not a failed first attempt that finished")
+        return False
+    if run.get("event") == "merge_group":
+        say("A merge queue run is not rerun: no merge queue is in use")
+        return False
     jobs = github.jobs(run_id)
     if not jobs:
         raise UnreadableInput("The job list is empty")
@@ -299,10 +353,16 @@ def decide(github, repo: str, run_id: int, trusted_ci: bytes) -> bool:
         return False
     pull = None
     if run.get("event") == "pull_request":
-        pull = current_pull(github, run, repo)
+        pull = pull_identity(run, repo)
         if pull is None:
+            say("The run does not name exactly one pull request")
             return False
-    if not rerun(jobs, annotations, trusted_exemption(github, run, jobs, trusted_ci, pull)):
+        found = current_pull(github, run, repo)
+        if found != pull:
+            if found is not None:
+                say(f"The run tested pull request {pull}, and the open pull request at its head is {neutral(found)}")
+            return False
+    if not rerun(jobs, annotations, trusted_exemption(github, run, jobs, trusted_ci, pull, repo)):
         return False
     current = read_run(github, run_id)
     say(f"Run: {neutral(current.get('status'))}, {neutral(current.get('conclusion'))}, "
