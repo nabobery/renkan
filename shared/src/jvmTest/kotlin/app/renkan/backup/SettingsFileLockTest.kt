@@ -11,6 +11,7 @@ import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
@@ -18,6 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.future.await
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -37,10 +39,13 @@ internal class LockChannels(@Volatile var lettingGo: LettingGo = LettingGo.Norma
     /** Called first whenever a lock file is opened, before [refusal] decides whether it opens. */
     @Volatile var beforeOpen: () -> Unit = {}
 
+    /** The file system's own channel for each lock file opened, which an interrupt closes. */
+    val opened = ConcurrentLinkedQueue<FileChannel>()
+
     fun open(path: Path): FileChannel {
         beforeOpen()
         refusal(path)?.let { throw it }
-        return Hooked(openLockFile(path))
+        return Hooked(openLockFile(path).also(opened::add))
     }
 
     private inner class Hooked(private val file: FileChannel) : FileChannel() {
@@ -129,9 +134,17 @@ class SettingsFileLockTest {
                     holder.awaitLocked()
                     val lock = SettingsFileLock(file, channels::open)
                     Thread { outcome.complete(runCatching { lock.holding { ran.set(true) } }.exceptionOrNull()) }.start()
-                    withTimeout(20_000) { waiting.await() }.interrupt()
+                    val waiter = withTimeout(20_000) { waiting.await() }
+                    // On Windows an interrupt closes the waiting channel but then waits for its lock call to return,
+                    // which it does only once the holder lets go. So the interrupt comes from a thread of its own, and
+                    // the holder ends once the channel is closed, so the lock can no longer be taken for the waiter.
+                    val interrupting = CompletableFuture.runAsync { waiter.interrupt() }
+                    val channel = channels.opened.single()
+                    withTimeout(20_000) { until { !channel.isOpen } }
+                    withTimeout(20_000) { holder.reaped() }
                     assertIs<IOException>(outcome.get(20, TimeUnit.SECONDS))
                     assertFalse(ran.get())
+                    withTimeout(20_000) { interrupting.await() }
                 },
                 { holder.reaped() },
             )

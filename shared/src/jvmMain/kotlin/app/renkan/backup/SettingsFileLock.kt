@@ -20,7 +20,8 @@ internal class SettingsFileLock(file: Path, private val open: (Path) -> FileChan
 
     /**
      * Runs [block] holding the lock, waiting for whoever holds it. Throws [IOException] without running [block] when the
-     * lock can't be taken, including when the wait is interrupted. What [block] returned is kept when letting go fails.
+     * lock can't be taken, including when the wait is interrupted. On Windows the thread that interrupts the wait is held
+     * until the wait ends, when whoever holds the lock lets go. What [block] returned is kept when letting go fails.
      */
     fun <T> holding(block: () -> T): T = synchronized(monitor) {
         Files.createDirectories(file.parent)
