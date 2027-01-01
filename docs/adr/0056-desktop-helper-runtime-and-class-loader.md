@@ -28,4 +28,15 @@ Proposed. Keep Windows sources off, as [ADR 0038](./0038-confining-the-windows-s
 
 ## Phase 2 scope
 
-Phase 2 runs real Keiyoushi JARs and adds the Android shims they need. This phase does not start it.
+Phase 2 runs real Keiyoushi JARs and adds the Android shims they need. This phase does not start it. A static read of two published desktop JARs, `tachiyomi-ar.despairmanga` 1.6.4 and `tachiyomi-en.heytoon` 1.6.2 from the same Keiyoushi release, lists what they name that `helper.jar` lacks. The read parsed their class files' constant pools and ran none of their code. Two packages of one release are a sample, not a survey, so phase 2 has to repeat the read over the whole repository.
+
+| Needed | What the JARs use |
+| --- | --- |
+| `android.net.Uri` | As the type of `Page.uri`, so `PageUri` must be `android.net.Uri` on the desktop too, and `Uri.toString()` |
+| `android.os.LocaleList` | `getDefault()`, `size()` and `get(int)` |
+| `android.util.Log` | `e(String, String, Throwable)` |
+| `android.app.Activity`, `android.content.Intent`, `android.os.Bundle`, `android.content.ActivityNotFoundException` | An activity that opens a source's links in the app: `onCreate(Bundle)`, `Intent.getData()`, `setAction` and `putExtra` |
+| Newer extension library types | `SChapter.ContentAccess` with `Locked`, `Open`, `Scheduled` and `Unlocked`, `SChapter.Stats`, and `SManga.ContentRating`, `ExternalLink`, `ExtraInfo`, `Rating`, `ReadingMode`, `Stats` and `Tracker` |
+| Libraries | `org.jsoup`, OkHttp's Brotli and Zstandard decoders, and kotlinx serialization's Okio streams |
+
+Both JARs also carry icons below `res/` and a `resources.arsc`, which `HelperClassLoader` serves as resources and nothing reads. The link activity is started by Android only, so a shim of its classes needs no behavior. The Android library lacks the newer library types too. The APK builds of these packages were not read, but they are likely to name the same types.
