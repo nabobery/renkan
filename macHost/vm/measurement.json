@@ -159,82 +159,82 @@
       "appAndOwnerKilled": [
         {
           "confirmed": true,
-          "recoveredMs": 66,
+          "recoveredMs": 49,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 53,
+          "recoveredMs": 44,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 79,
+          "recoveredMs": 48,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 61,
+          "recoveredMs": 42,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 129,
+          "recoveredMs": 44,
           "scratchFileLeftBeforeRecovery": true
         }
       ],
       "appKilled": [
         {
           "confirmed": true,
-          "recoveredMs": 105,
+          "recoveredMs": 77,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 68,
+          "recoveredMs": 174,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 60,
+          "recoveredMs": 58,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 83,
+          "recoveredMs": 57,
           "scratchFileLeftBeforeRecovery": true
         },
         {
           "confirmed": true,
-          "recoveredMs": 62,
+          "recoveredMs": 57,
           "scratchFileLeftBeforeRecovery": true
         }
       ],
       "gracefulEnd": [
         {
           "confirmed": true,
-          "endConfirmedMs": 11,
-          "helloMs": 339
+          "endConfirmedMs": 7,
+          "helloMs": 251
         },
         {
           "confirmed": true,
           "endConfirmedMs": 5,
-          "helloMs": 262
+          "helloMs": 244
+        },
+        {
+          "confirmed": true,
+          "endConfirmedMs": 6,
+          "helloMs": 279
         },
         {
           "confirmed": true,
           "endConfirmedMs": 3,
-          "helloMs": 264
+          "helloMs": 246
         },
         {
           "confirmed": true,
-          "endConfirmedMs": 3,
-          "helloMs": 272
-        },
-        {
-          "confirmed": true,
-          "endConfirmedMs": 4,
-          "helloMs": 273
+          "endConfirmedMs": 2,
+          "helloMs": 242
         }
       ],
       "ownerOutlivedParent": [
@@ -242,71 +242,76 @@
           "ownerRanOn": true,
           "recordKept": true,
           "recoveredAfterResume": true,
-          "recoveredMs": 76,
-          "refused": true
+          "recoveredMs": 54,
+          "refused": true,
+          "signalsConfirmed": true
         },
         {
           "ownerRanOn": true,
           "recordKept": true,
           "recoveredAfterResume": true,
-          "recoveredMs": 93,
-          "refused": true
+          "recoveredMs": 53,
+          "refused": true,
+          "signalsConfirmed": true
         },
         {
           "ownerRanOn": true,
           "recordKept": true,
           "recoveredAfterResume": true,
-          "recoveredMs": 94,
-          "refused": true
+          "recoveredMs": 79,
+          "refused": true,
+          "signalsConfirmed": true
         },
         {
           "ownerRanOn": true,
           "recordKept": true,
           "recoveredAfterResume": true,
-          "recoveredMs": 91,
-          "refused": true
+          "recoveredMs": 72,
+          "refused": true,
+          "signalsConfirmed": true
         },
         {
           "ownerRanOn": true,
           "recordKept": true,
           "recoveredAfterResume": true,
-          "recoveredMs": 101,
-          "refused": true
+          "recoveredMs": 71,
+          "refused": true,
+          "signalsConfirmed": true
         }
       ],
       "ownerSurvivedRestart": [
         {
           "ownerGone": true,
           "ownerRunningAtRestart": true,
-          "recoveredMs": 65,
+          "recoveredMs": 50,
           "secondRecordKept": true,
           "vmGone": true
         },
         {
           "ownerGone": true,
           "ownerRunningAtRestart": true,
-          "recoveredMs": 64,
+          "recoveredMs": 52,
           "secondRecordKept": true,
           "vmGone": true
         },
         {
           "ownerGone": true,
           "ownerRunningAtRestart": true,
-          "recoveredMs": 62,
+          "recoveredMs": 50,
           "secondRecordKept": true,
           "vmGone": true
         },
         {
           "ownerGone": true,
           "ownerRunningAtRestart": true,
-          "recoveredMs": 55,
+          "recoveredMs": 52,
           "secondRecordKept": true,
           "vmGone": true
         },
         {
           "ownerGone": true,
           "ownerRunningAtRestart": true,
-          "recoveredMs": 62,
+          "recoveredMs": 48,
           "secondRecordKept": true,
           "vmGone": true
         }
@@ -321,15 +326,15 @@
       "The restarted run's end left the next run's record in place": true,
       "While an earlier owner outlived its parent, recovery refused and kept its record": true
     },
-    "fingerprint": "24b6cacfced024de0d39a6c901d5268ebbbba35eb3faed9866bc4c723abcaf4e",
+    "fingerprint": "4be23928abdcf2b63d9e845fcfc2a146fda88ddf9c528c3aa367de95e1378c7a",
     "inputs": {
       "shared/src/jvmMain/kotlin/app/renkan/source/HelperProcess.kt": "8bbc0bb38b0fa65045b1bd02072e2092d127618fd5a390ba71ecea443bc5fccf",
       "shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt": "238a4ba63caf7f8b4ed0d0c981b5973e8945a3ae3d6a2a9d456747359e7f203f",
-      "shared/src/jvmMain/kotlin/app/renkan/source/MacGuestLauncher.kt": "1a8b54ec1a7363500504a71f7731f62b3fab538508a1552c3ba89eb40115f1a0",
+      "shared/src/jvmMain/kotlin/app/renkan/source/MacGuestLauncher.kt": "f1788d5f8af74b9b6242dde03253cd9a5f1aa036be6863668b249909d818e0f2",
       "shared/src/jvmMain/kotlin/app/renkan/source/ProcessTable.kt": "64cfaedd7f6fb0bcc29a15bbbce3cfdde20b76bdf702119f2668187b121abc89",
-      "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt": "e9c872f64a9662e038b7b67f1d54cf570d130361671d1968dd238cb40ce2a20f"
+      "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt": "c521d40cc59e6b1cf701e62beebaa87fd46cabf3a7a601726bc1d87871a9a960"
     },
-    "invocation": "871a1a02259702832e0682a32de61956",
+    "invocation": "8943471d43be0c12e6e93c20c7d50980",
     "macOS": "26.5.2"
   },
   "gate2": {
@@ -1276,7 +1281,7 @@
         {
           "crossCheck": {
             "newVMs": [
-              14734
+              35856
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1284,22 +1289,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.433542162179947,
-            "vm": 1.3696672394871712
+            "owner": 2.8382083401083946,
+            "vm": 1.6806251369416714
           },
-          "ownerGoneMs": 2.016291953623295,
+          "ownerGoneMs": 2.3300410248339176,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.681042205542326
+          "vmGoneMs": 1.2750830501317978
         },
         {
           "crossCheck": {
             "newVMs": [
-              14738
+              35863
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1307,22 +1312,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.980208955705166,
-            "vm": 1.6825837083160877
+            "owner": 4.4543747790157795,
+            "vm": 3.229374997317791
           },
-          "ownerGoneMs": 2.3277089931070805,
+          "ownerGoneMs": 3.8682501763105392,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.7104170508682728
+          "vmGoneMs": 1.9870828837156296
         },
         {
           "crossCheck": {
             "newVMs": [
-              14751
+              35868
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1330,22 +1335,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 6.388291716575623,
-            "vm": 5.068082828074694
+            "owner": 3.1729592010378838,
+            "vm": 2.067750319838524
           },
-          "ownerGoneMs": 5.715166684240103,
+          "ownerGoneMs": 2.6547922752797604,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 3.1934170983731747
+          "vmGoneMs": 1.4903750270605087
         },
         {
           "crossCheck": {
             "newVMs": [
-              14784
+              35873
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1353,22 +1358,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.354708034545183,
-            "vm": 1.3721673749387264
+            "owner": 4.318874794989824,
+            "vm": 3.106040880084038
           },
-          "ownerGoneMs": 1.9504171796143055,
+          "ownerGoneMs": 3.748999908566475,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6799171678721905
+          "vmGoneMs": 1.3946248218417168
         },
         {
           "crossCheck": {
             "newVMs": [
-              14787
+              35877
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1376,10 +1381,186 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.5353338569402695,
-            "vm": 1.4390419237315655
+            "owner": 2.3197918199002743,
+            "vm": 1.3685417361557484
           },
-          "ownerGoneMs": 1.9663339480757713,
+          "ownerGoneMs": 2.0224996842443943,
+          "responsible": {
+            "owner": 51811,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 51811
+          },
+          "vmGoneMs": 0.6804997101426125
+        }
+      ],
+      "cancellation-probe": [
+        {
+          "crossCheck": {
+            "newVMs": [
+              35496
+            ],
+            "onlyNewVMIsNamed": true,
+            "responsibleIsOwner": true
+          },
+          "decoyUntouched": true,
+          "grandchildState": "S",
+          "kqueueMs": {
+            "owner": 5.313416011631489,
+            "vm": 3.671125043183565
+          },
+          "ownerGoneMs": 4.325957968831062,
+          "responsible": {
+            "owner": 35495,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 35495
+          },
+          "vmGoneMs": 1.359875313937664
+        },
+        {
+          "crossCheck": {
+            "newVMs": [
+              35499
+            ],
+            "onlyNewVMIsNamed": true,
+            "responsibleIsOwner": true
+          },
+          "decoyUntouched": true,
+          "grandchildState": "S",
+          "kqueueMs": {
+            "owner": 6.030833814293146,
+            "vm": 2.3940838873386383
+          },
+          "ownerGoneMs": 3.727208822965622,
+          "responsible": {
+            "owner": 35498,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 35498
+          },
+          "vmGoneMs": 1.9418341107666492
+        },
+        {
+          "crossCheck": {
+            "newVMs": [
+              35526
+            ],
+            "onlyNewVMIsNamed": true,
+            "responsibleIsOwner": true
+          },
+          "decoyUntouched": true,
+          "grandchildState": "S",
+          "kqueueMs": {
+            "owner": 3.3656670711934566,
+            "vm": 2.228749915957451
+          },
+          "ownerGoneMs": 2.872999757528305,
+          "responsible": {
+            "owner": 35515,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 35515
+          },
+          "vmGoneMs": 1.444667112082243
+        },
+        {
+          "crossCheck": {
+            "newVMs": [
+              35537
+            ],
+            "onlyNewVMIsNamed": true,
+            "responsibleIsOwner": true
+          },
+          "decoyUntouched": true,
+          "grandchildState": "S",
+          "kqueueMs": {
+            "owner": 2.8872922994196415,
+            "vm": 1.6437922604382038
+          },
+          "ownerGoneMs": 2.2920421324670315,
+          "responsible": {
+            "owner": 35532,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 35532
+          },
+          "vmGoneMs": 0.7083332166075706
+        },
+        {
+          "crossCheck": {
+            "newVMs": [
+              35540
+            ],
+            "onlyNewVMIsNamed": true,
+            "responsibleIsOwner": true
+          },
+          "decoyUntouched": true,
+          "grandchildState": "S",
+          "kqueueMs": {
+            "owner": 2.4780831299722195,
+            "vm": 1.384166069328785
+          },
+          "ownerGoneMs": 1.9672908820211887,
+          "responsible": {
+            "owner": 35539,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 35539
+          },
+          "vmGoneMs": 0.6946660578250885
+        }
+      ],
+      "decoy-app": [
+        {
+          "kqueueMs": {
+            "owner": 10.124791879206896,
+            "vm": 8.000416681170464
+          },
+          "ownerGoneMs": 9.28191700950265,
+          "responsible": {
+            "owner": 51811,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 51811
+          },
+          "untouched": true,
+          "vmGoneMs": 3.2337079755961895
+        }
+      ],
+      "decoy-probe": [
+        {
+          "kqueueMs": {
+            "owner": 2.6990408077836037,
+            "vm": 1.7892909236252308
+          },
+          "ownerGoneMs": 2.433499787002802,
+          "responsible": {
+            "owner": 35483,
+            "parent": 51811,
+            "runner": 51811,
+            "vm": 35483
+          },
+          "untouched": true,
+          "vmGoneMs": 1.3082907535135746
+        }
+      ],
+      "ownerKilled-app": [
+        {
+          "crossCheck": {
+            "newVMs": [
+              35936
+            ],
+            "onlyNewVMIsNamed": true,
+            "responsibleIsOwner": false
+          },
+          "decoyUntouched": true,
+          "grandchildState": "S",
+          "kqueueMs": {
+            "owner": 1.1967089958488941,
+            "vm": 1.5090000815689564
+          },
+          "ownerGoneMs": 0.6841248832643032,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
@@ -1387,164 +1568,11 @@
             "vm": 51811
           },
           "vmGoneMs": 0.6884997710585594
-        }
-      ],
-      "cancellation-probe": [
-        {
-          "crossCheck": {
-            "newVMs": [
-              14488
-            ],
-            "onlyNewVMIsNamed": true,
-            "responsibleIsOwner": true
-          },
-          "decoyUntouched": true,
-          "grandchildState": "S",
-          "kqueueMs": {
-            "owner": 13.278749771416187,
-            "vm": 4.141457844525576
-          },
-          "ownerGoneMs": 6.6922917030751705,
-          "responsible": {
-            "owner": 14487,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 14487
-          },
-          "vmGoneMs": 3.30783287063241
         },
         {
           "crossCheck": {
             "newVMs": [
-              14510
-            ],
-            "onlyNewVMIsNamed": true,
-            "responsibleIsOwner": true
-          },
-          "decoyUntouched": true,
-          "grandchildState": "S",
-          "kqueueMs": {
-            "owner": 12.26629177108407,
-            "vm": 4.220874980092049
-          },
-          "ownerGoneMs": 7.400874979794025,
-          "responsible": {
-            "owner": 14509,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 14509
-          },
-          "vmGoneMs": 3.3223750069737434
-        },
-        {
-          "crossCheck": {
-            "newVMs": [
-              14514
-            ],
-            "onlyNewVMIsNamed": true,
-            "responsibleIsOwner": true
-          },
-          "decoyUntouched": true,
-          "grandchildState": "S",
-          "kqueueMs": {
-            "owner": 13.656832743436098,
-            "vm": 5.806624889373779
-          },
-          "ownerGoneMs": 9.045041166245937,
-          "responsible": {
-            "owner": 14513,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 14513
-          },
-          "vmGoneMs": 5.2254158072173595
-        },
-        {
-          "crossCheck": {
-            "newVMs": [
-              14522
-            ],
-            "onlyNewVMIsNamed": true,
-            "responsibleIsOwner": true
-          },
-          "decoyUntouched": true,
-          "grandchildState": "S",
-          "kqueueMs": {
-            "owner": 10.279124602675438,
-            "vm": 1.4309156686067581
-          },
-          "ownerGoneMs": 4.541249945759773,
-          "responsible": {
-            "owner": 14521,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 14521
-          },
-          "vmGoneMs": 0.676207710057497
-        },
-        {
-          "crossCheck": {
-            "newVMs": [
-              14525
-            ],
-            "onlyNewVMIsNamed": true,
-            "responsibleIsOwner": true
-          },
-          "decoyUntouched": true,
-          "grandchildState": "S",
-          "kqueueMs": {
-            "owner": 10.33133314922452,
-            "vm": 2.1275002509355545
-          },
-          "ownerGoneMs": 7.120542228221893,
-          "responsible": {
-            "owner": 14524,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 14524
-          },
-          "vmGoneMs": 1.3724169693887234
-        }
-      ],
-      "decoy-app": [
-        {
-          "kqueueMs": {
-            "owner": 3.7542078644037247,
-            "vm": 2.7702911756932735
-          },
-          "ownerGoneMs": 3.3338330686092377,
-          "responsible": {
-            "owner": 51811,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 51811
-          },
-          "untouched": true,
-          "vmGoneMs": 1.415083184838295
-        }
-      ],
-      "decoy-probe": [
-        {
-          "kqueueMs": {
-            "owner": 13.022833038121462,
-            "vm": 5.9836250729858875
-          },
-          "ownerGoneMs": 9.727958124130964,
-          "responsible": {
-            "owner": 14457,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 14457
-          },
-          "untouched": true,
-          "vmGoneMs": 5.899124778807163
-        }
-      ],
-      "ownerKilled-app": [
-        {
-          "crossCheck": {
-            "newVMs": [
-              14831
+              35940
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1552,22 +1580,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 1.012374646961689,
-            "vm": 1.195207703858614
+            "owner": 1.015208661556244,
+            "vm": 1.1748746037483215
           },
-          "ownerGoneMs": 0.6573330610990524,
+          "ownerGoneMs": 0.6536250002682209,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6594578735530376
+          "vmGoneMs": 0.6555840373039246
         },
         {
           "crossCheck": {
             "newVMs": [
-              14843
+              35966
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1575,22 +1603,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 1.1614160612225533,
-            "vm": 1.4947080053389072
+            "owner": 1.4843330718576908,
+            "vm": 1.69412512332201
           },
-          "ownerGoneMs": 0.6726658903062344,
+          "ownerGoneMs": 0.6616669707000256,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6751250475645065
+          "vmGoneMs": 0.6642499938607216
         },
         {
           "crossCheck": {
             "newVMs": [
-              14847
+              35969
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1598,22 +1626,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 1.2244167737662792,
-            "vm": 1.494374591857195
+            "owner": 1.3651670888066292,
+            "vm": 1.5597501769661903
           },
-          "ownerGoneMs": 0.67137461155653,
+          "ownerGoneMs": 0.6717504002153873,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6740419194102287
+          "vmGoneMs": 1.3301670551300049
         },
         {
           "crossCheck": {
             "newVMs": [
-              14851
+              35996
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1621,47 +1649,24 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 1.1002919636666775,
-            "vm": 1.3689580373466015
+            "owner": 1.1004162952303886,
+            "vm": 1.2950832024216652
           },
-          "ownerGoneMs": 0.6804997101426125,
+          "ownerGoneMs": 0.6602499634027481,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6850417703390121
-        },
-        {
-          "crossCheck": {
-            "newVMs": [
-              14854
-            ],
-            "onlyNewVMIsNamed": true,
-            "responsibleIsOwner": false
-          },
-          "decoyUntouched": true,
-          "grandchildState": "S",
-          "kqueueMs": {
-            "owner": 6.678417325019836,
-            "vm": 2.3433752357959747
-          },
-          "ownerGoneMs": 0.6589582189917564,
-          "responsible": {
-            "owner": 51811,
-            "parent": 51811,
-            "runner": 51811,
-            "vm": 51811
-          },
-          "vmGoneMs": 1.3038329780101776
+          "vmGoneMs": 0.6632083095610142
         }
       ],
       "ownerKilled-probe": [
         {
           "crossCheck": {
             "newVMs": [
-              14545
+              35614
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1669,22 +1674,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 1.0239160619676113,
-            "vm": 1.2240409851074219
+            "owner": 1.0405844077467918,
+            "vm": 1.2572500854730606
           },
-          "ownerGoneMs": 0.6624162197113037,
+          "ownerGoneMs": 0.6645424291491508,
           "responsible": {
-            "owner": 14544,
+            "owner": 35613,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14544
+            "vm": 35613
           },
-          "vmGoneMs": 0.6647501140832901
+          "vmGoneMs": 0.6670001894235611
         },
         {
           "crossCheck": {
             "newVMs": [
-              14548
+              35627
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1692,22 +1697,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 1.0087080299854279,
-            "vm": 1.2423750013113022
+            "owner": 1.0843337513506413,
+            "vm": 1.261499710381031
           },
-          "ownerGoneMs": 0.6575826555490494,
+          "ownerGoneMs": 0.6565838120877743,
           "responsible": {
-            "owner": 14547,
+            "owner": 35626,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14547
+            "vm": 35626
           },
-          "vmGoneMs": 0.6601247005164623
+          "vmGoneMs": 0.6584590300917625
         },
         {
           "crossCheck": {
             "newVMs": [
-              14551
+              35630
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1715,22 +1720,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.3259171284735203,
-            "vm": 2.1337084472179413
+            "owner": 2.2252919152379036,
+            "vm": 2.4483338929712772
           },
-          "ownerGoneMs": 0.6610001437366009,
+          "ownerGoneMs": 0.6995839066803455,
           "responsible": {
-            "owner": 14550,
+            "owner": 35629,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14550
+            "vm": 35629
           },
-          "vmGoneMs": 1.3284171000123024
+          "vmGoneMs": 1.362999901175499
         },
         {
           "crossCheck": {
             "newVMs": [
-              14554
+              35633
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1738,22 +1743,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 5.863499827682972,
-            "vm": 1.6138749197125435
+            "owner": 6.545583251863718,
+            "vm": 6.840582937002182
           },
-          "ownerGoneMs": 0.6642499938607216,
+          "ownerGoneMs": 0.6818328984081745,
           "responsible": {
-            "owner": 14553,
+            "owner": 35632,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14553
+            "vm": 35632
           },
-          "vmGoneMs": 0.6664167158305645
+          "vmGoneMs": 0.6838329136371613
         },
         {
           "crossCheck": {
             "newVMs": [
-              14558
+              35637
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1761,24 +1766,24 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.178375143557787,
-            "vm": 1.3620411045849323
+            "owner": 1.282332930713892,
+            "vm": 1.4822501689195633
           },
-          "ownerGoneMs": 0.6641661748290062,
+          "ownerGoneMs": 0.6602909415960312,
           "responsible": {
-            "owner": 14557,
+            "owner": 35636,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14557
+            "vm": 35636
           },
-          "vmGoneMs": 0.6665410473942757
+          "vmGoneMs": 0.6627910770475864
         }
       ],
       "parentKilled-app": [
         {
           "crossCheck": {
             "newVMs": [
-              14799
+              35881
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1786,22 +1791,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 3.5890419967472553,
-            "vm": 2.4926671758294106
+            "owner": 3.3427495509386063,
+            "vm": 2.218166831880808
           },
-          "ownerGoneMs": 3.1415000557899475,
+          "ownerGoneMs": 2.858666703104973,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 1.4583333395421505
+          "vmGoneMs": 1.3844589702785015
         },
         {
           "crossCheck": {
             "newVMs": [
-              14802
+              35892
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1809,22 +1814,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 6.776249967515469,
-            "vm": 5.628957878798246
+            "owner": 3.217583056539297,
+            "vm": 2.0721247419714928
           },
-          "ownerGoneMs": 6.265332922339439,
+          "ownerGoneMs": 2.6378328911960125,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 2.5849170051515102
+          "vmGoneMs": 1.3650418259203434
         },
         {
           "crossCheck": {
             "newVMs": [
-              14806
+              35927
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1832,22 +1837,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 3.2812077552080154,
-            "vm": 2.18158308416605
+            "owner": 3.844374790787697,
+            "vm": 2.7302498929202557
           },
-          "ownerGoneMs": 2.831624820828438,
+          "ownerGoneMs": 3.306291066110134,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 1.3622078113257885
+          "vmGoneMs": 2.0422907546162605
         },
         {
           "crossCheck": {
             "newVMs": [
-              14810
+              35930
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1855,22 +1860,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 3.4989160485565662,
-            "vm": 2.3055830970406532
+            "owner": 3.335708286613226,
+            "vm": 2.238958142697811
           },
-          "ownerGoneMs": 2.958625089377165,
+          "ownerGoneMs": 2.8862501494586468,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 1.893291249871254
+          "vmGoneMs": 1.3721249997615814
         },
         {
           "crossCheck": {
             "newVMs": [
-              14813
+              35933
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -1878,24 +1883,24 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 4.538083914667368,
-            "vm": 3.4062499180436134
+            "owner": 3.5235825926065445,
+            "vm": 2.305582631379366
           },
-          "ownerGoneMs": 4.059666767716408,
+          "ownerGoneMs": 2.946457825601101,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 2.77579203248024
+          "vmGoneMs": 1.3724998570978642
         }
       ],
       "parentKilled-probe": [
         {
           "crossCheck": {
             "newVMs": [
-              14528
+              35545
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1903,22 +1908,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 12.586500030010939,
-            "vm": 2.466917037963867
+            "owner": 3.6361669190227985,
+            "vm": 2.6566251181066036
           },
-          "ownerGoneMs": 6.932166870683432,
+          "ownerGoneMs": 3.295999951660633,
           "responsible": {
-            "owner": 14527,
+            "owner": 35544,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14527
+            "vm": 35544
           },
-          "vmGoneMs": 2.147125080227852
+          "vmGoneMs": 2.377042081207037
         },
         {
           "crossCheck": {
             "newVMs": [
-              14532
+              35548
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1926,22 +1931,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 11.085290927439928,
-            "vm": 3.8945828564465046
+            "owner": 2.9827910475432873,
+            "vm": 1.909458078444004
           },
-          "ownerGoneMs": 7.747207768261433,
+          "ownerGoneMs": 2.5508329272270203,
           "responsible": {
-            "owner": 14531,
+            "owner": 35547,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14531
+            "vm": 35547
           },
-          "vmGoneMs": 3.3009997569024563
+          "vmGoneMs": 1.4184159226715565
         },
         {
           "crossCheck": {
             "newVMs": [
-              14535
+              35551
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1949,22 +1954,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 8.855124935507774,
-            "vm": 2.3099170066416264
+            "owner": 2.931124996393919,
+            "vm": 1.9423342309892178
           },
-          "ownerGoneMs": 5.527125205844641,
+          "ownerGoneMs": 2.5927922688424587,
           "responsible": {
-            "owner": 14534,
+            "owner": 35550,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14534
+            "vm": 35550
           },
-          "vmGoneMs": 2.0126248709857464
+          "vmGoneMs": 1.3581672683358192
         },
         {
           "crossCheck": {
             "newVMs": [
-              14538
+              35554
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1972,22 +1977,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 10.989833623170853,
-            "vm": 3.516084048897028
+            "owner": 4.497417248785496,
+            "vm": 3.413666971027851
           },
-          "ownerGoneMs": 5.444083828479052,
+          "ownerGoneMs": 4.053832963109016,
           "responsible": {
-            "owner": 14537,
+            "owner": 35553,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14537
+            "vm": 35553
           },
-          "vmGoneMs": 1.9561666995286942
+          "vmGoneMs": 2.6147919707000256
         },
         {
           "crossCheck": {
             "newVMs": [
-              14542
+              35563
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -1995,24 +2000,24 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 20.92670788988471,
-            "vm": 6.333999801427126
+            "owner": 2.6432499289512634,
+            "vm": 1.6992082819342613
           },
-          "ownerGoneMs": 14.734833035618067,
+          "ownerGoneMs": 2.346749883145094,
           "responsible": {
-            "owner": 14541,
+            "owner": 35557,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14541
+            "vm": 35557
           },
-          "vmGoneMs": 3.541332669556141
+          "vmGoneMs": 1.3551251031458378
         }
       ],
       "sigterm-app": [
         {
           "crossCheck": {
             "newVMs": [
-              14857
+              36000
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -2020,22 +2025,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 14.320417307317257,
-            "vm": 3.6758342757821083
+            "owner": 2.651291899383068,
+            "vm": 1.5822499990463257
           },
-          "ownerGoneMs": 8.711792062968016,
+          "ownerGoneMs": 2.229916863143444,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 3.3405418507754803
+          "vmGoneMs": 0.6789998151361942
         },
         {
           "crossCheck": {
             "newVMs": [
-              14861
+              36003
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -2043,22 +2048,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 7.2554172948002815,
-            "vm": 1.6236668452620506
+            "owner": 2.230625133961439,
+            "vm": 1.2776250950992107
           },
-          "ownerGoneMs": 2.278416883200407,
+          "ownerGoneMs": 1.9221673719584942,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6870841607451439
+          "vmGoneMs": 0.6846250034868717
         },
         {
           "crossCheck": {
             "newVMs": [
-              14864
+              36007
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -2066,22 +2071,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.6394580490887165,
-            "vm": 1.459707971662283
+            "owner": 3.1424998305737972,
+            "vm": 2.0801248028874397
           },
-          "ownerGoneMs": 2.0968331955373287,
+          "ownerGoneMs": 2.715833019465208,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6924578920006752
+          "vmGoneMs": 1.3440418988466263
         },
         {
           "crossCheck": {
             "newVMs": [
-              14867
+              36010
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -2089,22 +2094,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 2.7454160153865814,
-            "vm": 1.5803328715264797
+            "owner": 2.7054999954998493,
+            "vm": 1.5284172259271145
           },
-          "ownerGoneMs": 2.231250051409006,
+          "ownerGoneMs": 2.165375277400017,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.7221661508083344
+          "vmGoneMs": 0.6884592585265636
         },
         {
           "crossCheck": {
             "newVMs": [
-              14871
+              36015
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": false
@@ -2112,24 +2117,24 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 3.4292498603463173,
-            "vm": 2.243666909635067
+            "owner": 2.8317091055214405,
+            "vm": 1.56429223716259
           },
-          "ownerGoneMs": 2.886666916310787,
+          "ownerGoneMs": 2.2202092222869396,
           "responsible": {
             "owner": 51811,
             "parent": 51811,
             "runner": 51811,
             "vm": 51811
           },
-          "vmGoneMs": 0.6987499073147774
+          "vmGoneMs": 0.6953752599656582
         }
       ],
       "sigterm-probe": [
         {
           "crossCheck": {
             "newVMs": [
-              14562
+              35648
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -2137,22 +2142,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 7.6044169254601,
-            "vm": 1.4499998651444912
+            "owner": 4.76333312690258,
+            "vm": 3.627792000770569
           },
-          "ownerGoneMs": 5.306332837790251,
+          "ownerGoneMs": 4.263957962393761,
           "responsible": {
-            "owner": 14561,
+            "owner": 35647,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14561
+            "vm": 35647
           },
-          "vmGoneMs": 0.677832867950201
+          "vmGoneMs": 2.529500052332878
         },
         {
           "crossCheck": {
             "newVMs": [
-              14565
+              35651
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -2160,22 +2165,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 10.506624821573496,
-            "vm": 2.1576248109340668
+            "owner": 2.6850420981645584,
+            "vm": 1.4815423637628555
           },
-          "ownerGoneMs": 3.7140827625989914,
+          "ownerGoneMs": 2.1333331242203712,
           "responsible": {
-            "owner": 14564,
+            "owner": 35650,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14564
+            "vm": 35650
           },
-          "vmGoneMs": 1.3669580221176147
+          "vmGoneMs": 0.6920420564711094
         },
         {
           "crossCheck": {
             "newVMs": [
-              14569
+              35667
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -2183,22 +2188,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 9.81433317065239,
-            "vm": 1.5263333916664124
+            "owner": 2.936792094260454,
+            "vm": 1.5982920303940773
           },
-          "ownerGoneMs": 6.634917110204697,
+          "ownerGoneMs": 2.249250188469887,
           "responsible": {
-            "owner": 14568,
+            "owner": 35666,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14568
+            "vm": 35666
           },
-          "vmGoneMs": 1.3348329812288284
+          "vmGoneMs": 0.6971252150833607
         },
         {
           "crossCheck": {
             "newVMs": [
-              14572
+              35682
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -2206,22 +2211,22 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 10.842208750545979,
-            "vm": 2.592291682958603
+            "owner": 5.33262500539422,
+            "vm": 3.5593751817941666
           },
-          "ownerGoneMs": 5.1749167032539845,
+          "ownerGoneMs": 4.19900007545948,
           "responsible": {
-            "owner": 14571,
+            "owner": 35681,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14571
+            "vm": 35681
           },
-          "vmGoneMs": 1.4000418595969677
+          "vmGoneMs": 1.3405000790953636
         },
         {
           "crossCheck": {
             "newVMs": [
-              14577
+              35685
             ],
             "onlyNewVMIsNamed": true,
             "responsibleIsOwner": true
@@ -2229,17 +2234,17 @@
           "decoyUntouched": true,
           "grandchildState": "S",
           "kqueueMs": {
-            "owner": 7.731707766652107,
-            "vm": 3.3383327536284924
+            "owner": 2.224542200565338,
+            "vm": 1.224625390022993
           },
-          "ownerGoneMs": 5.337915848940611,
+          "ownerGoneMs": 1.8664579838514328,
           "responsible": {
-            "owner": 14575,
+            "owner": 35684,
             "parent": 51811,
             "runner": 51811,
-            "vm": 14575
+            "vm": 35684
           },
-          "vmGoneMs": 1.3478328473865986
+          "vmGoneMs": 0.6822082214057446
         }
       ]
     },
@@ -2259,150 +2264,150 @@
         {
           "bothNew": [
             [
-              14877,
-              14878
+              36021,
+              36022
             ],
             [
-              14877,
-              14878
+              36021,
+              36022
             ]
           ],
           "distinct": true,
           "firstGone": [
-            2.0588748157024384,
-            0.6707906723022461
+            2.856084145605564,
+            0.675541814416647
           ],
           "owners": [
-            14875,
-            14876
+            36019,
+            36020
           ],
           "responsible": [
             51811,
             51811
           ],
           "secondGone": [
-            2.294540870934725,
-            0.6355829536914825
+            2.1143341436982155,
+            0.6429171189665794
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14883,
-              14884
+              36027,
+              36028
             ],
             [
-              14883,
-              14884
+              36027,
+              36028
             ]
           ],
           "distinct": true,
           "firstGone": [
-            5.6725419126451015,
-            4.050875082612038
+            3.3718752674758434,
+            0.8109579794108868
           ],
           "owners": [
-            14882,
-            14881
+            36025,
+            36026
           ],
           "responsible": [
             51811,
             51811
           ],
           "secondGone": [
-            5.793292075395584,
-            0.6500417366623878
+            3.1584170646965504,
+            1.3255421072244644
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14911,
-              14912
+              36033,
+              36034
             ],
             [
-              14911,
-              14912
+              36033,
+              36034
             ]
           ],
           "distinct": true,
           "firstGone": [
-            2.087082713842392,
-            0.6856666877865791
+            3.5060830414295197,
+            1.3446658849716187
           ],
           "owners": [
-            14909,
-            14910
+            36031,
+            36032
           ],
           "responsible": [
             51811,
             51811
           ],
           "secondGone": [
-            2.252791076898575,
-            0.8725831285119057
+            2.5246660225093365,
+            1.3128751888871193
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14917,
-              14918
+              36041,
+              36042
             ],
             [
-              14917,
-              14918
+              36041,
+              36042
             ]
           ],
           "distinct": true,
           "firstGone": [
-            5.223541986197233,
-            0.6779166869819164
+            4.7214580699801445,
+            0.6694579496979713
           ],
           "owners": [
-            14915,
-            14916
+            36039,
+            36040
           ],
           "responsible": [
             51811,
             51811
           ],
           "secondGone": [
-            7.613542024046183,
-            3.828624729067087
+            2.3847906850278378,
+            1.2900405563414097
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14924,
-              14925
+              36047,
+              36048
             ],
             [
-              14924,
-              14925
+              36047,
+              36048
             ]
           ],
           "distinct": true,
           "firstGone": [
-            2.210875041782856,
-            0.6882497109472752
+            2.38724984228611,
+            1.3384576886892319
           ],
           "owners": [
-            14922,
-            14923
+            36045,
+            36046
           ],
           "responsible": [
             51811,
             51811
           ],
           "secondGone": [
-            2.8154999017715454,
-            0.7371669635176659
+            2.777374815195799,
+            1.3269581831991673
           ],
           "secondUntouched": true
         }
@@ -2411,150 +2416,150 @@
         {
           "bothNew": [
             [
-              14621,
-              14622
+              35690,
+              35691
             ],
             [
-              14621,
-              14622
+              35690,
+              35691
             ]
           ],
           "distinct": true,
           "firstGone": [
-            6.360499653965235,
-            3.3627497032284737
+            2.4103326722979546,
+            0.6766249425709248
           ],
           "owners": [
-            14620,
-            14619
+            35688,
+            35689
           ],
           "responsible": [
-            14620,
-            14619
+            35688,
+            35689
           ],
           "secondGone": [
-            8.027916308492422,
-            3.9422083646059036
+            2.0726248621940613,
+            0.6368337199091911
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14628,
-              14629
+              35696,
+              35697
             ],
             [
-              14628,
-              14629
+              35696,
+              35697
             ]
           ],
           "distinct": true,
           "firstGone": [
-            5.643624812364578,
-            3.3268327824771404
+            2.2803330793976784,
+            0.6731250323355198
           ],
           "owners": [
-            14626,
-            14627
+            35695,
+            35694
           ],
           "responsible": [
-            14626,
-            14627
+            35695,
+            35694
           ],
           "secondGone": [
-            7.827041205018759,
-            3.212166018784046
+            2.620500046759844,
+            1.2763338163495064
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14634,
-              14635
+              35702,
+              35703
             ],
             [
-              14634,
-              14635
+              35702,
+              35703
             ]
           ],
           "distinct": true,
           "firstGone": [
-            5.9354170225560665,
-            1.445000059902668
+            2.617041114717722,
+            1.339999958872795
           ],
           "owners": [
-            14632,
-            14633
+            35701,
+            35700
           ],
           "responsible": [
-            14632,
-            14633
+            35701,
+            35700
           ],
           "secondGone": [
-            6.725208833813667,
-            3.255249932408333
+            2.915958408266306,
+            1.4239163137972355
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14641,
-              14642
+              35709,
+              35710
             ],
             [
-              14641,
-              14642
+              35709,
+              35710
             ]
           ],
           "distinct": true,
           "firstGone": [
-            5.046375095844269,
-            1.3615409843623638
+            2.2731246426701546,
+            0.6920420564711094
           ],
           "owners": [
-            14639,
-            14640
+            35707,
+            35708
           ],
           "responsible": [
-            14639,
-            14640
+            35707,
+            35708
           ],
           "secondGone": [
-            8.851750288158655,
-            4.64404234662652
+            2.5536250323057175,
+            0.6788750179111958
           ],
           "secondUntouched": true
         },
         {
           "bothNew": [
             [
-              14647,
-              14648
+              35715,
+              35716
             ],
             [
-              14647,
-              14648
+              35715,
+              35716
             ]
           ],
           "distinct": true,
           "firstGone": [
-            6.58162496984005,
-            1.9733752124011517
+            1.9384999759495258,
+            0.6711669266223907
           ],
           "owners": [
-            14646,
-            14645
+            35713,
+            35714
           ],
           "responsible": [
-            14646,
-            14645
+            35713,
+            35714
           ],
           "secondGone": [
-            8.34525004029274,
-            4.48537478223443
+            2.439791802316904,
+            0.6461669690907001
           ],
           "secondUntouched": true
         }
@@ -2564,7 +2569,7 @@
       "app": [
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 10.718042030930519,
+          "confirmedMs": 11.018041986972094,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2573,7 +2578,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 12.070582713931799,
+          "confirmedMs": 11.71983266249299,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2582,7 +2587,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 10.17199968919158,
+          "confirmedMs": 11.946124956011772,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2591,7 +2596,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 11.601709295064211,
+          "confirmedMs": 11.689332779496908,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2600,7 +2605,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 11.94729097187519,
+          "confirmedMs": 11.614125221967697,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2613,6 +2618,9 @@
           "candidatesAtKill": 1,
           "clearedAfterDecoyEnded": true,
           "confirmedMs": null,
+          "decoyInventories": 2423,
+          "decoyNamedInWindow": true,
+          "decoyReadyMs": 421.2017082609236,
           "decoyUntouched": true,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
@@ -2624,7 +2632,7 @@
       "probe": [
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 11.135042179375887,
+          "confirmedMs": 11.573499999940395,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2633,7 +2641,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 11.918083764612675,
+          "confirmedMs": 10.442708618938923,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2642,7 +2650,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 10.160749778151512,
+          "confirmedMs": 12.04399997368455,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2651,7 +2659,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 23.488583974540234,
+          "confirmedMs": 12.090249918401241,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2660,7 +2668,7 @@
         },
         {
           "candidatesAtKill": 1,
-          "confirmedMs": 12.406166642904282,
+          "confirmedMs": 11.658207979053259,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
           "ownerKilled": true,
@@ -2673,6 +2681,9 @@
           "candidatesAtKill": 1,
           "clearedAfterDecoyEnded": true,
           "confirmedMs": null,
+          "decoyInventories": 2451,
+          "decoyNamedInWindow": true,
+          "decoyReadyMs": 364.9587919935584,
           "decoyUntouched": true,
           "namedBeforeKill": false,
           "namedThroughEnd": false,
@@ -6743,6 +6754,227 @@
             "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt": "e8e3fbb2694910c800153eecfe1c2cc4e41ddbb008d6016051d6a01853f0f957"
           },
           "invocation": "d0daf49abd7abaddaa37ad4b3c7945b7",
+          "macOS": "26.5.2"
+        }
+      },
+      "guestBuilds": {
+        "Image": {
+          "bytes": 4415496,
+          "first": "576c88519c4f2db614548bd60b742b28beecad72530b0dae452e699016091c75",
+          "identical": true,
+          "second": "576c88519c4f2db614548bd60b742b28beecad72530b0dae452e699016091c75"
+        },
+        "root.img": {
+          "bytes": 23117824,
+          "first": "fe7e0b518d146578bf5b2329423e396debfae70df1302be8d0d7ee492bdfe9d9",
+          "identical": true,
+          "second": "fe7e0b518d146578bf5b2329423e396debfae70df1302be8d0d7ee492bdfe9d9"
+        }
+      },
+      "host": "macOS 26.5.2 (25F84), Mac16,1, arm64, Xcode 26.2",
+      "owner": {
+        "adhoc": true,
+        "cdhash": "b2c16e250a4e9b0353e76313a717772b0b472083",
+        "identifier": "app.renkan.test.vmowner",
+        "runtime": true
+      }
+    },
+    {
+      "buildInputs": {
+        "builder/Builder.swift": "0cf43ae41ce929a5030bdc691897cf41ea9cbed6b2dfe441251f26bfed20ec45",
+        "guest/Probe.java": "413885334299cc9d64491dcb01808c80d4b05b908729cdc6403caa050f09368e",
+        "guest/build.sh": "719875a99f0ca9ea112073aa42e8194939a6fd893de35b5f5590be8f85465887",
+        "guest/buildenv-packages": "72afaf32e01e1f4c86fef62d3905b5f4b44783d6ca1180277a770b4984a3021b",
+        "guest/buildenv.lock": "c905401ab754e2242ad14e7f31a6cf54753e7f791d95e6771e0347de43301c83",
+        "guest/init.c": "ef7d72a756a4018e3d0fbc6688ce01cb5def46ff94358fde25cf85dfa3c65537",
+        "guest/install.sh": "45bae809238a81f30ac086c43dc66771293290be6de175e3943d3d5f43170956",
+        "guest/kernel.config": "2f4cc5b2b80d7d11c7a05e45a2a4e8bde0c62116c4a7e3903bc66c03dd00f251",
+        "guest/kernel.fragment": "0f01b0ebc061da44e3e5217c8a448669b664a19401ae5e3f70b197ba4e784529",
+        "guest/vscan.c": "6ff0328f87b89f2d196c01dccda46a45e2083c0219fca9fb13cb8d07a8e58c98",
+        "images.py": "e04fa7444dc5f49f44d70a503544e64c11786a8c51a2687ea70bb2f22df82c43",
+        "launch.c": "2ef85f69df677352e42a36a425755c97a9182653d3490cb34572ea6de44d4ac4",
+        "owner/Owner.swift": "892ccc059f2cb8063ab80eeb5d3d38acdb0f24a6bd3870378bd1709d2c011a77",
+        "package/probe-resources.gradle": "a8ca27bb7aa60f219bfff7801f91f4491e4e04ecba5604c46129ea688202a824",
+        "pins.json": "e0833a2d273ebfa9228a3bae2d1e7ebe2e949ac2438856113844521ed6cef379",
+        "responsibility/host.c": "c7fa63498a04af3137756f11a32360222a8d3643ac0f025449124b532e83f0b5"
+      },
+      "gates": {
+        "gate11adapter": {
+          "cases": {
+            "appAndOwnerKilled": [
+              {
+                "confirmed": true,
+                "recoveredMs": 66,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 53,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 79,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 61,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 129,
+                "scratchFileLeftBeforeRecovery": true
+              }
+            ],
+            "appKilled": [
+              {
+                "confirmed": true,
+                "recoveredMs": 105,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 68,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 60,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 83,
+                "scratchFileLeftBeforeRecovery": true
+              },
+              {
+                "confirmed": true,
+                "recoveredMs": 62,
+                "scratchFileLeftBeforeRecovery": true
+              }
+            ],
+            "gracefulEnd": [
+              {
+                "confirmed": true,
+                "endConfirmedMs": 11,
+                "helloMs": 339
+              },
+              {
+                "confirmed": true,
+                "endConfirmedMs": 5,
+                "helloMs": 262
+              },
+              {
+                "confirmed": true,
+                "endConfirmedMs": 3,
+                "helloMs": 264
+              },
+              {
+                "confirmed": true,
+                "endConfirmedMs": 3,
+                "helloMs": 272
+              },
+              {
+                "confirmed": true,
+                "endConfirmedMs": 4,
+                "helloMs": 273
+              }
+            ],
+            "ownerOutlivedParent": [
+              {
+                "ownerRanOn": true,
+                "recordKept": true,
+                "recoveredAfterResume": true,
+                "recoveredMs": 76,
+                "refused": true
+              },
+              {
+                "ownerRanOn": true,
+                "recordKept": true,
+                "recoveredAfterResume": true,
+                "recoveredMs": 93,
+                "refused": true
+              },
+              {
+                "ownerRanOn": true,
+                "recordKept": true,
+                "recoveredAfterResume": true,
+                "recoveredMs": 94,
+                "refused": true
+              },
+              {
+                "ownerRanOn": true,
+                "recordKept": true,
+                "recoveredAfterResume": true,
+                "recoveredMs": 91,
+                "refused": true
+              },
+              {
+                "ownerRanOn": true,
+                "recordKept": true,
+                "recoveredAfterResume": true,
+                "recoveredMs": 101,
+                "refused": true
+              }
+            ],
+            "ownerSurvivedRestart": [
+              {
+                "ownerGone": true,
+                "ownerRunningAtRestart": true,
+                "recoveredMs": 65,
+                "secondRecordKept": true,
+                "vmGone": true
+              },
+              {
+                "ownerGone": true,
+                "ownerRunningAtRestart": true,
+                "recoveredMs": 64,
+                "secondRecordKept": true,
+                "vmGone": true
+              },
+              {
+                "ownerGone": true,
+                "ownerRunningAtRestart": true,
+                "recoveredMs": 62,
+                "secondRecordKept": true,
+                "vmGone": true
+              },
+              {
+                "ownerGone": true,
+                "ownerRunningAtRestart": true,
+                "recoveredMs": 55,
+                "secondRecordKept": true,
+                "vmGone": true
+              },
+              {
+                "ownerGone": true,
+                "ownerRunningAtRestart": true,
+                "recoveredMs": 62,
+                "secondRecordKept": true,
+                "vmGone": true
+              }
+            ]
+          },
+          "checks": {
+            "A fresh start accounted for the guest of a killed app": true,
+            "A fresh start removed the scratch a killed owner left": true,
+            "A restart while the earlier owner still ran waited for it to end on its own and confirmed its VM": true,
+            "Every graceful end was confirmed by the adapter": true,
+            "Once that owner resumed, it ended on its own and the next start recovered": true,
+            "The restarted run's end left the next run's record in place": true,
+            "While an earlier owner outlived its parent, recovery refused and kept its record": true
+          },
+          "fingerprint": "24b6cacfced024de0d39a6c901d5268ebbbba35eb3faed9866bc4c723abcaf4e",
+          "inputs": {
+            "shared/src/jvmMain/kotlin/app/renkan/source/HelperProcess.kt": "8bbc0bb38b0fa65045b1bd02072e2092d127618fd5a390ba71ecea443bc5fccf",
+            "shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt": "238a4ba63caf7f8b4ed0d0c981b5973e8945a3ae3d6a2a9d456747359e7f203f",
+            "shared/src/jvmMain/kotlin/app/renkan/source/MacGuestLauncher.kt": "1a8b54ec1a7363500504a71f7731f62b3fab538508a1552c3ba89eb40115f1a0",
+            "shared/src/jvmMain/kotlin/app/renkan/source/ProcessTable.kt": "64cfaedd7f6fb0bcc29a15bbbce3cfdde20b76bdf702119f2668187b121abc89",
+            "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt": "e9c872f64a9662e038b7b67f1d54cf570d130361671d1968dd238cb40ce2a20f"
+          },
+          "invocation": "871a1a02259702832e0682a32de61956",
           "macOS": "26.5.2"
         }
       },
