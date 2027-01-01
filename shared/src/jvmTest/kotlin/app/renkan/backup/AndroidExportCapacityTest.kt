@@ -28,7 +28,7 @@ class AndroidExportCapacityTest {
     @Test
     fun measureProjectionThroughVerification() {
         val counts = System.getenv("RENKAN_EXPORT_CHAPTERS")?.split(',')?.map(String::toInt) ?: return
-        require(counts.all { it in setOf(1000, 10000, 20000, 200000) })
+        require(counts.all { it in setOf(1000, 10000, 20000, 200000) } && counts.distinct() == counts) { "Sizes must be distinct supported sizes: $counts" }
         val samples = if (System.getenv("RENKAN_EXPORT_SAMPLES") == "1") {
             Files.createTempDirectory(Files.createDirectories(Path.of("build", "export")), "capacity-")
         } else null
