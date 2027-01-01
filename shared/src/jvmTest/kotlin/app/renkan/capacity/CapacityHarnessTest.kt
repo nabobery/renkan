@@ -17,6 +17,8 @@ import app.renkan.backup.RestoreFrame
 import app.renkan.backup.RestoreStatus
 import app.renkan.backup.RestoreStep
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.ReadingStateResetException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -25,6 +27,7 @@ import kotlin.io.path.createDirectories
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.awaitCancellation
@@ -166,6 +169,15 @@ class CapacityHarnessTest {
         assertEquals(true, result.checks["placeFoundNoChapter"], "the reading-place save found a chapter to save")
         assertTrue(result.timings.getValue(TimingNames.PostCommitPublication) > 0, "the listing waited for nothing")
         assertTrue(!result.toJsonLine().contains(database.parent.toString()), "The result names a path")
+    }
+
+    @Test
+    fun onlyTheLibrarysRefusalOfAPlaceWithNoChapterCountsAsExpected() = runBlocking {
+        assertEquals(true, placeSaveOutcome {})
+        assertEquals(false, placeSaveOutcome { throw LibraryStaleStateException("The chapter has no pages.") })
+        assertNull(placeSaveOutcome { throw ReadingStateResetException("The chapter's reading state was started over.") })
+        assertNull(placeSaveOutcome { throw IOException() })
+        assertNull(placeSaveOutcome { throw IllegalStateException() })
     }
 
     @Test

@@ -37,6 +37,7 @@ import app.renkan.library.access.LocalDocuments
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.MergeLimits
 import app.renkan.library.storage.PageAnchor
@@ -404,7 +405,7 @@ private class CapacityRun(
     private var listingStartedNanos = 0L
 
     /** How long the reading-place save asked for during the write took, and whether it stored the place. */
-    private val placeSaved = CompletableDeferred<Pair<Long, Boolean>>()
+    private val placeSaved = CompletableDeferred<Pair<Long, Boolean?>>()
 
     @Volatile
     private var placeStartedNanos = 0L
@@ -824,20 +825,17 @@ private class CapacityRun(
                 val begun = System.nanoTime()
                 placeStartedNanos = begun
                 scope.launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
-                    val saved = try {
-                        db.write { it.saveReadingPosition(update) }
-                        true
-                    } catch (failure: Exception) {
-                        if (failure is CancellationException) throw failure
-                        false
-                    }
+                    val saved = placeSaveOutcome { db.write { it.saveReadingPosition(update) } }
                     placeSaved.complete((System.nanoTime() - begun) / 1_000_000 to saved)
                 }
             }
         }
     }
 
-    /** Records how long the reading-place save took, and that it [saved] the place exactly when it had one to save. */
+    /**
+     * Records how long the reading-place save took, and that it [saved] the place exactly when it had one to save. A
+     * save that failed other than as [placeSaveOutcome] expects fails the check either way.
+     */
     private suspend fun recordPlace(saved: Boolean) {
         val (millis, stored) = withTimeoutOrNull(30_000) { placeSaved.await() } ?: return report.check(TimingNames.ReadingPlaceSave, false)
         report.timings[TimingNames.ReadingPlaceSave] = millis
@@ -1252,4 +1250,16 @@ private fun zlib(data: ByteArray): ByteArray {
     } finally {
         deflater.end()
     }
+}
+
+/**
+ * Whether [save] stored a reading place: false when the library refused it with the [LibraryStaleStateException] a
+ * place in a chapter it doesn't have meets, and null when it failed any other way, which no scenario expects.
+ */
+internal suspend fun placeSaveOutcome(save: suspend () -> Unit): Boolean? = try {
+    save()
+    true
+} catch (failure: Exception) {
+    if (failure is CancellationException) throw failure
+    if (failure::class == LibraryStaleStateException::class) false else null
 }
