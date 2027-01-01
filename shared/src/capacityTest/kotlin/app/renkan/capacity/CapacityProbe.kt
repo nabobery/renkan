@@ -3,6 +3,7 @@ package app.renkan.capacity
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.LockSupport
 
 /** What the platform can say about memory at one moment. A figure it cannot read is null. */
@@ -137,6 +138,10 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
     private var disk = DiskPeaks(initialDb = size(database, null))
     private var ballast = 0L
 
+    /** Whether the sampling thread read the heap since [start], and whether it measured the files once. Guarded by [lock]. */
+    private var heapSampled = false
+    private var diskSampled = false
+
     /** The phase that a figure belongs to. Every measurement of the recorded capacities sets it. */
     @Volatile
     private var phase = Phase(START)
@@ -155,6 +160,8 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
             phasePeaks.clear()
             phasePages.clear()
             disk = DiskPeaks(initialDb = size(database, null))
+            heapSampled = false
+            diskSampled = false
         }
         running = true
         thread = sampling("capacity-sampler", ::sampleUntilStopped)
@@ -171,15 +178,44 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
         phase = Phase(name)
     }
 
-    /** Stops sampling. Every caller that started the sampler must reach this. */
+    /** Set once [stop] has told the sampling threads to end, before it waits for them. */
+    internal val stopBegun = CountDownLatch(1)
+
+    /**
+     * Stops sampling, and returns once the sampling threads have ended, so nothing they read comes after. Every caller
+     * that started the sampler must reach this. A run that ended before the sampling thread read the heap gets one
+     * reading now, for its overall peak only. An interrupt while waiting is kept for the caller.
+     */
     fun stop() {
         running = false
         val samplers = listOfNotNull(thread, pagesThread)
         thread = null
         pagesThread = null
+        if (samplers.isEmpty()) return
+        samplers.forEach(LockSupport::unpark)
+        stopBegun.countDown()
+        var interrupted = false
         for (sampler in samplers) {
-            LockSupport.unpark(sampler)
-            runCatching { sampler.join(5_000) }
+            while (true) {
+                try {
+                    sampler.join()
+                    break
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        }
+        try {
+            val (needsHeap, needsDisk) = synchronized(lock) { !heapSampled to !diskSampled }
+            if (!needsHeap && !needsDisk) return
+            val sample = if (needsHeap) runCatching { probe.sample() }.getOrNull() else null
+            val sizes = if (needsDisk) sizes() else null
+            synchronized(lock) {
+                if (sample != null) overall = overall.higher(sample)
+                if (sizes != null) disk = disk.higher(sizes)
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -205,9 +241,11 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
             val sizes = sizes()
             synchronized(lock) {
                 if (sample != null) {
+                    heapSampled = true
                     overall = overall.higher(sample)
                     if (stayedInPhase) phasePeaks[observedPhase.name] = (phasePeaks[observedPhase.name] ?: Peak()).higher(sample)
                 }
+                diskSampled = true
                 disk = disk.higher(sizes)
             }
             LockSupport.parkNanos(INTERVAL_NANOS)
