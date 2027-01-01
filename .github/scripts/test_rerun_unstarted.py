@@ -6,12 +6,15 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from rerun_unstarted import (AGGREGATE, AGGREGATE_READ, AGGREGATE_VERDICT, CI_PATH, UnreadableInput,
-                             definition_commit, exemptable_aggregate, main, rerun, still_current, tested_pull)
+from rerun_unstarted import (AGGREGATE, AGGREGATE_READ, AGGREGATE_VERDICT, CI_PATH, GitHub, GitHubError,
+                             UnreadableInput, definition_commit, exemptable_aggregate, main, rerun, still_current,
+                             tested_pull)
 
 CI = Path(__file__).resolve().parent.parent / "workflows" / "ci.yml"
 REPO = "owner/repo"
@@ -379,6 +382,17 @@ class RerunUnstartedMainTest(unittest.TestCase):
                 self.assertEqual((0, "rerun=false\n"), self.decide(github))
                 self.assertEqual([], github.reruns)
 
+    def test_a_ci_yml_that_is_not_the_default_branchs_takes_away_only_the_exemption(self):
+        apple, aggregate = unstarted(), unstarted(AGGREGATE)
+        cases = {"Required checks no runner took": [job("Build and test", "success"), apple, aggregate],
+                 "no Required checks": [job("Build and test", "success"), apple]}
+        for case, jobs in cases.items():
+            with self.subTest(case=case):
+                github = FakeGitHub([ci_run(), ci_run()], jobs, took_by_no_runner(apple, aggregate),
+                                    files={MERGE: TRUSTED + b"# changed\n"})
+                self.assertEqual((0, "rerun=true\n"), self.decide(github))
+                self.assertEqual([5], github.reruns)
+
     def test_a_pull_request_run_whose_merge_commit_is_unclear_keeps_required_checks(self):
         run = ci_run(referenced_workflows=[dict(each, ref="refs/heads/main", sha=HEAD)
                                            for each in ci_run()["referenced_workflows"]])
@@ -415,6 +429,16 @@ class RerunUnstartedMainTest(unittest.TestCase):
                 self.assertEqual((0, "rerun=false\n"), self.decide(github))
                 self.assertEqual([], github.reruns)
 
+    def test_a_pull_request_replaced_from_the_same_branch_and_head_is_not_rerun(self):
+        github = self.ci_failure(pulls=[[pull(12)], [pull(13)]])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+        apple = unstarted("iOS simulator build and test")
+        run = ci_run(name="Apple", path=".github/workflows/apple.yml")
+        github = FakeGitHub([run], [apple], took_by_no_runner(apple), pulls=[[pull(12)], [pull(13)]])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+
     def test_a_pull_request_run_of_another_workflow_whose_head_moved_on_is_not_rerun(self):
         apple = unstarted("iOS simulator build and test")
         run = ci_run(name="Apple", path=".github/workflows/apple.yml")
@@ -448,7 +472,7 @@ class RerunUnstartedMainTest(unittest.TestCase):
     def test_an_answer_gh_could_not_give_fails_without_a_decision(self):
         class Failing(FakeGitHub):
             def jobs(self, run_id: int) -> list:
-                raise subprocess.CalledProcessError(1, ["gh", "api"])
+                raise GitHubError("gh api failed")
 
         self.assertEqual((1, ""), self.decide(Failing([ci_run()], [])))
 
@@ -463,6 +487,146 @@ class RerunUnstartedMainTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit:
                 main(["--repo", REPO], lambda repo: FakeGitHub([ci_run()], []))
         self.assertEqual((2, ""), (exit.exception.code, output.getvalue()))
+
+
+class WorkflowCommandTest(unittest.TestCase):
+    """Job names come from the workflow a pull request may change, and the runner acts on `::` commands."""
+
+    NAMES = ["::error::x", "::add-mask::secret", "  ::warning::indented", "x\n::set-output name=a::b",
+             "x\r::stop-commands::token"]
+
+    def output(self, github: FakeGitHub) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as folder:
+            trusted = Path(folder) / "ci.yml"
+            trusted.write_bytes(TRUSTED)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = main(["--repo", REPO, "--run-id", "5", "--trusted-ci", str(trusted)], lambda repo: github)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def assert_no_commands(self, text: str) -> None:
+        for line in text.replace("\r", "\n").splitlines():
+            self.assertFalse(line.lstrip().startswith("::"), repr(line))
+
+    def test_job_names_never_print_as_workflow_commands(self):
+        for name in self.NAMES:
+            with self.subTest(name=name):
+                started, untaken = job(name, "failure"), unstarted(name)
+                github = FakeGitHub([ci_run()], [started, untaken, required()], took_by_no_runner(untaken))
+                status, stdout, stderr = self.output(github)
+                self.assertEqual((0, "rerun=false\n"), (status, stdout))
+                self.assert_no_commands(stderr)
+                self.assertIn("%3A%3A", stderr)
+
+    def test_an_error_prints_as_one_workflow_command(self):
+        class Failing(FakeGitHub):
+            def jobs(self, run_id: int) -> list:
+                raise GitHubError("gh api failed: HTTP 502\n::add-mask::secret\r\n::error::x")
+
+        status, stdout, stderr = self.output(Failing([ci_run()], []))
+        self.assertEqual((1, ""), (status, stdout))
+        lines = stderr.replace("\r", "\n").splitlines()
+        self.assertEqual(["::error::gh api failed: HTTP 502%0A::add-mask::secret%0D%0A::error::x"], lines)
+
+
+FAKE_GH = """#!{python}
+import json, os, sys
+arguments = " ".join(sys.argv[1:])
+with open(os.environ["FAKE_GH_LOG"], "a") as log:
+    log.write(arguments + "\\n")
+for pattern, status, stdout, stderr in json.load(open(os.environ["FAKE_GH_RULES"])):
+    if pattern in arguments:
+        sys.stdout.write(stdout)
+        sys.stderr.write(stderr)
+        sys.exit(status)
+sys.stderr.write("fake gh: no rule for " + arguments + "\\n")
+sys.exit(1)
+"""
+
+
+class GitHubAdapterTest(unittest.TestCase):
+    """Runs the adapter against a `gh` on PATH that answers from a list of rules."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        gh = self.folder / "gh"
+        gh.write_text(FAKE_GH.format(python=sys.executable))
+        gh.chmod(0o755)
+        self.log = self.folder / "log"
+        self.log.write_text("")
+        self.rules_file = self.folder / "rules.json"
+        self.trusted = self.folder / "ci.yml"
+        self.trusted.write_bytes(TRUSTED)
+        environment = mock.patch.dict(os.environ, {"PATH": f"{self.folder}{os.pathsep}{os.environ['PATH']}",
+                                                   "FAKE_GH_LOG": str(self.log),
+                                                   "FAKE_GH_RULES": str(self.rules_file)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def rules(self, *rules: tuple) -> None:
+        self.rules_file.write_text(json.dumps([list(rule) for rule in rules]))
+
+    def ci_failure_rules(self, *first: tuple) -> None:
+        apple = unstarted()
+        jobs = [job("Build and test", "success"), apple, required()]
+        lines = "".join(json.dumps(each) + "\n" for each in jobs)
+        self.rules(*first,
+                   (f"actions/runs/5/attempts/1/jobs", 0, lines, ""),
+                   ("actions/runs/5", 0, json.dumps(ci_run()), ""),
+                   (f"check-runs/{apple['id']}/annotations", 0, json.dumps(NOT_ACQUIRED) + "\n", ""),
+                   ("pulls?state=open", 0, json.dumps(pull()) + "\n", ""),
+                   (f"contents/{CI_PATH}?ref={MERGE}", 0, TRUSTED.decode(), ""),
+                   ("run rerun 5", 0, "", ""))
+
+    def main(self, *extra: str) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = main(["--repo", REPO, "--run-id", "5", "--trusted-ci", str(self.trusted), *extra])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def reruns(self) -> list[str]:
+        return [line for line in self.log.read_text().splitlines() if line.startswith("run rerun")]
+
+    def test_a_run_that_lost_a_job_to_no_runner_is_rerun_through_gh(self):
+        self.ci_failure_rules()
+        self.assertEqual((0, "rerun=true\n"), self.main()[:2])
+        self.assertEqual([f"run rerun 5 --repo {REPO} --failed"], self.reruns())
+
+    def test_every_read_that_gh_fails_raises(self):
+        self.rules(("api", 1, "", "gh: Resource not accessible by integration (HTTP 403)\n"))
+        github = GitHub(REPO)
+        reads = {"run": lambda: github.run(5), "jobs": lambda: github.jobs(5),
+                 "annotations": lambda: github.annotations(7), "open pulls": lambda: github.open_pulls("o", "b"),
+                 "file": lambda: github.file(CI_PATH, MERGE)}
+        for case, read in reads.items():
+            with self.subTest(case=case):
+                with self.assertRaises(GitHubError) as raised:
+                    read()
+                self.assertIn("HTTP 403", str(raised.exception))
+
+    def test_a_ci_yml_that_gh_cannot_read_fails_without_a_decision_or_a_rerun(self):
+        for case, stderr in {"forbidden": "gh: Resource not accessible by integration (HTTP 403)\n",
+                             "rate limited": "gh: API rate limit exceeded (HTTP 429)\n",
+                             "outage": "gh: Bad gateway (HTTP 502)\n",
+                             "missing": "gh: No commit found for the ref (HTTP 404)\n"}.items():
+            with self.subTest(case=case):
+                self.log.write_text("")
+                self.ci_failure_rules((f"contents/{CI_PATH}", 1, "", stderr))
+                status, stdout, errors = self.main()
+                self.assertEqual((1, ""), (status, stdout))
+                self.assertIn(f"::error::gh api -H Accept: application/vnd.github.raw repos/{REPO}/contents/{CI_PATH}",
+                              errors)
+                self.assertIn(stderr.strip().split("(")[-1], errors)
+                self.assertEqual([], self.reruns())
+
+    def test_a_rerun_that_gh_refuses_fails_with_a_message(self):
+        self.ci_failure_rules(("run rerun 5", 1, "", "gh: run 5 cannot be rerun (HTTP 403)\n"))
+        status, stdout, errors = self.main()
+        self.assertEqual((1, "rerun=true\n"), (status, stdout))
+        self.assertIn("::error::gh run rerun 5", errors)
+        self.assertIn("cannot be rerun", errors)
 
 
 class RequiredChecksWorkflowTest(unittest.TestCase):

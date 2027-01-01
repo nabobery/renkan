@@ -3,8 +3,10 @@
     rerun_unstarted.py --repo <owner/name> --run-id <id> --trusted-ci <default branch's ci.yml> [--dry-run]
 
 It reads the run and its first attempt's jobs through `gh api`, prints `rerun=true` or `rerun=false` and why,
-and with `rerun=true` asks `gh run rerun --failed`, unless --dry-run is given. It fails, printing no
-decision and rerunning nothing, when GitHub's answers cannot be read.
+and with `rerun=true` asks `gh run rerun --failed`, unless --dry-run is given. It exits 1 with an error,
+printing no decision and rerunning nothing, when gh fails or GitHub's answers cannot be read, and exits 1 with
+an error when gh refuses the rerun. Names and values from GitHub are printed with their colons, percent signs
+and line breaks encoded, so a job name cannot act as a workflow command.
 
 A job counts as one no runner took only when it is cancelled with no steps, runner 0 and no runner name, and
 its check run has a failure annotation that says "The job was not acquired by Runner of type hosted". A job
@@ -19,12 +21,15 @@ did. That holds only when all of these do:
   with the ref refs/pull/<number>/merge of the pull request whose head the run tested;
 - Required checks failed, its step that reads the needed jobs' results passed, its step that fails because a
   needed job did not pass is its one failed step, and every other step passed or was skipped.
-Otherwise Required checks counts as any other job. The run is rerun only when at least one counted job was
-unsuccessful and every unsuccessful counted job is one no runner took.
+Otherwise Required checks counts as any other job. So a ci.yml that is not the default branch's takes away
+only this exemption: a run whose Required checks job is itself one no runner took, or that has no Required
+checks job, is still judged job by job. The run is rerun only when at least one counted job was unsuccessful
+and every unsuccessful counted job is one no runner took.
 
 Just before it asks for the rerun, it reads the run again and reruns only while the run is completed, failed
-and on its first attempt. A pull request run is rerun only while it tested the head of the one open pull
-request from its branch, since a rerun keeps the old head and would cancel the newer head's run.
+and on its first attempt. A pull request run is rerun only while the one open pull request from its branch
+is the same pull request as at the start and still has the head the run tested, since a rerun keeps the old
+head and would cancel the newer head's run.
 """
 
 from __future__ import annotations
@@ -49,6 +54,20 @@ COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 
 class UnreadableInput(Exception):
     pass
+
+
+class GitHubError(Exception):
+    pass
+
+
+def neutral(value) -> str:
+    """A value from GitHub as text the runner cannot take for a workflow command."""
+    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A")
+
+
+def command_data(text: str) -> str:
+    """Text escaped as the runner expects a workflow command's message to be."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def is_int(value) -> bool:
@@ -177,8 +196,15 @@ class GitHub:
     def __init__(self, repo: str):
         self.repo = repo
 
+    def _gh(self, *arguments: str) -> bytes:
+        result = subprocess.run(["gh", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode != 0:
+            reason = result.stderr.decode(errors="replace").strip() or f"exit status {result.returncode}"
+            raise GitHubError(f"gh {' '.join(arguments)} failed: {reason}")
+        return result.stdout
+
     def _api(self, *arguments: str) -> bytes:
-        return subprocess.run(["gh", "api", *arguments], check=True, stdout=subprocess.PIPE).stdout
+        return self._gh("api", *arguments)
 
     def _lines(self, path: str, jq: str, what: str) -> list:
         return json_lines(self._api(path, "--paginate", "--jq", jq).decode().splitlines(), what)
@@ -201,14 +227,11 @@ class GitHub:
         return self._lines(f"repos/{self.repo}/pulls?state=open&head={head}&per_page=100", ".[]",
                            "The pull request list")
 
-    def file(self, path: str, sha: str) -> bytes | None:
-        try:
-            return self._api("-H", "Accept: application/vnd.github.raw", f"repos/{self.repo}/contents/{path}?ref={sha}")
-        except subprocess.CalledProcessError:
-            return None
+    def file(self, path: str, sha: str) -> bytes:
+        return self._api("-H", "Accept: application/vnd.github.raw", f"repos/{self.repo}/contents/{path}?ref={sha}")
 
     def rerun_failed(self, run_id: int) -> None:
-        subprocess.run(["gh", "run", "rerun", str(run_id), "--repo", self.repo, "--failed"], check=True)
+        self._gh("run", "rerun", str(run_id), "--repo", self.repo, "--failed")
 
 
 def say(message: str) -> None:
@@ -222,7 +245,7 @@ def describe(job: dict, annotations: dict[int, list]) -> str:
         state = "cancelled before it started, with no sign that no runner took it"
     else:
         state = "started"
-    return f"{job.get('name')}: {job.get('conclusion')}, {state}"
+    return f"{neutral(job.get('name'))}: {neutral(job.get('conclusion'))}, {state}"
 
 
 def read_run(github, run_id: int) -> dict:
@@ -239,15 +262,17 @@ def current_pull(github, run: dict, repo: str) -> int | None:
         return None
     number = tested_pull(run, github.open_pulls(*head), repo)
     if number is None:
-        say(f"No one open pull request from {head[0]}:{head[1]} still has the run's head {run.get('head_sha')}")
+        say(f"No one open pull request from {neutral(head[0])} {neutral(head[1])} still has the run's head "
+            f"{neutral(run.get('head_sha'))}")
     return number
 
 
-def trusted_exemption(github, run: dict, jobs: list[dict], trusted_ci: bytes, repo: str) -> dict | None:
+def trusted_exemption(github, run: dict, jobs: list[dict], trusted_ci: bytes, pull: int | None) -> dict | None:
+    """The Required checks job to leave out, or None to count it as any other job, which is all a ci.yml that
+    is not the default branch's changes."""
     aggregate = exemptable_aggregate(run, jobs)
     if aggregate is None:
         return None
-    pull = current_pull(github, run, repo) if run.get("event") == "pull_request" else None
     sha = definition_commit(run, pull)
     if sha is None:
         say(f"{AGGREGATE} counts: cannot tell which commit's {CI_PATH} the run used")
@@ -272,13 +297,25 @@ def decide(github, repo: str, run_id: int, trusted_ci: bytes) -> bool:
             say(describe(job, annotations))
     if not any(not_acquired(job, annotations) for job in jobs):
         return False
-    if not rerun(jobs, annotations, trusted_exemption(github, run, jobs, trusted_ci, repo)):
+    pull = None
+    if run.get("event") == "pull_request":
+        pull = current_pull(github, run, repo)
+        if pull is None:
+            return False
+    if not rerun(jobs, annotations, trusted_exemption(github, run, jobs, trusted_ci, pull)):
         return False
     current = read_run(github, run_id)
-    say(f"Run: {current.get('status')}, {current.get('conclusion')}, attempt {current.get('run_attempt')!r}")
-    if not still_current(current):
+    say(f"Run: {neutral(current.get('status'))}, {neutral(current.get('conclusion'))}, "
+        f"attempt {neutral(repr(current.get('run_attempt')))}")
+    if not still_current(current) or current.get("event") != run.get("event"):
         return False
-    return current.get("event") != "pull_request" or current_pull(github, current, repo) is not None
+    if pull is None:
+        return True
+    now = current_pull(github, current, repo)
+    if now != pull:
+        say(f"The run tested pull request {pull}, and the open pull request at its head is now {neutral(now)}")
+        return False
+    return True
 
 
 def main(arguments: list[str], github_factory=GitHub) -> int:
@@ -291,12 +328,12 @@ def main(arguments: list[str], github_factory=GitHub) -> int:
     github = github_factory(options.repo)
     try:
         decision = decide(github, options.repo, options.run_id, options.trusted_ci.read_bytes())
-    except (UnreadableInput, OSError, subprocess.CalledProcessError) as error:
-        print(f"::error::{error}", file=sys.stderr)
+        print(f"rerun={'true' if decision else 'false'}", flush=True)
+        if decision and not options.dry_run:
+            github.rerun_failed(options.run_id)
+    except (UnreadableInput, GitHubError, OSError) as error:
+        print(f"::error::{command_data(str(error))}", file=sys.stderr)
         return 1
-    print(f"rerun={'true' if decision else 'false'}")
-    if decision and not options.dry_run:
-        github.rerun_failed(options.run_id)
     return 0
 
 
