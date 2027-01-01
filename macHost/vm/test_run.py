@@ -481,11 +481,14 @@ class Observer(unittest.TestCase):
         with mock.patch("run.xpc_processes", return_value={(10, (999, 0, 0, 0)): 1}):
             self.assertEqual(run.new_vms(self.trial), [])
 
-    def early(self, events_at_kill, events_after, inventories):
+    KILLED = [{"event": "launched", "owner": 20}, {"event": "done", "owner": 20, "exit": -run.signal.SIGKILL}]
+
+    def early(self, events_at_kill, events_after, inventories, records=KILLED):
         self.trial.parent.pid = 99
         self.trial.parent.wait.return_value = 0
         self.trial.scratch = None
         self.trial.wait_for = mock.Mock(return_value={"launched": 0})
+        self.trial.records = list(records)
         self.trial.drain = mock.Mock()
         self.trial.cleanup = mock.Mock()
         events = iter([events_at_kill, events_at_kill, *([events_after] * 10)])
@@ -498,15 +501,18 @@ class Observer(unittest.TestCase):
         started = [{"event": "started"}]
         trial, kill = self.early(started, started, [{(30, 1): 1}, {}])
         kill.assert_called_once_with(99, run.signal.SIGUSR2)
+        self.assertTrue(trial["ownerKilled"])
         self.assertTrue(run.early_death_passed(trial))
 
     def test_early_death_requires_an_unnamed_candidate_through_termination(self):
         started = [{"event": "started"}]
         named = started + [{"event": "attributed", "vm": 30}]
-        passing = dict(refused=False, namedBeforeKill=False, namedThroughEnd=False, candidatesAtKill=1, confirmedMs=1.0)
+        passing = dict(refused=False, namedBeforeKill=False, namedThroughEnd=False, candidatesAtKill=1, confirmedMs=1.0,
+                       ownerKilled=True)
         self.assertTrue(run.early_death_passed(passing))
         for change in [dict(namedBeforeKill=True), dict(namedThroughEnd=True), dict(candidatesAtKill=0),
-                       dict(refused=True, confirmedMs=None)]:
+                       dict(refused=True, confirmedMs=None), dict(confirmedMs=None), dict(confirmedMs=5000.0),
+                       dict(confirmedMs=5001), dict(ownerKilled=False)]:
             self.assertFalse(run.early_death_passed({**passing, **change}), change)
         trial, _ = self.early(started, named, [{(30, 1): 1}, {}])
         self.assertTrue(trial["namedThroughEnd"])
@@ -514,6 +520,47 @@ class Observer(unittest.TestCase):
         trial, _ = self.early(started, started, [{}, {}])
         self.assertEqual(trial["candidatesAtKill"], 0)
         self.assertFalse(run.early_death_passed(trial))
+
+    def test_early_death_confirmed_only_by_an_inventory_that_ended_past_the_deadline_is_refused(self):
+        started = [{"event": "started"}]
+        clock = [0.0]
+
+        def inventory():
+            calls.append(None)
+            if len(calls) == 2:
+                clock[0] += 6
+                return {}
+            return {(30, 1): 1}
+
+        calls = []
+        with mock.patch("run.time.monotonic", side_effect=lambda: clock[0]):
+            with mock.patch("run.xpc_processes", side_effect=inventory):
+                self.trial.parent.pid = 99
+                self.trial.parent.wait.return_value = 0
+                self.trial.scratch = None
+                self.trial.wait_for = mock.Mock(return_value={"launched": 0})
+                self.trial.records = list(self.KILLED)
+                self.trial.drain = self.trial.cleanup = mock.Mock()
+                self.trial.events = lambda: started
+                with mock.patch("run.Run", return_value=self.trial), mock.patch("run.os.kill"), \
+                        mock.patch("run.time.sleep"):
+                    trial = run.early_death("early")
+        self.assertIsNone(trial["confirmedMs"])
+        self.assertFalse(run.early_death_passed(trial))
+
+    def test_early_death_needs_the_parents_terminal_record_of_its_owners_sigkill(self):
+        started = [{"event": "started"}]
+        launched = {"event": "launched", "owner": 20}
+        for records in [[launched], [launched, {"event": "done", "owner": 20, "exit": 0}],
+                        [launched, {"event": "done", "owner": 20, "exit": -run.signal.SIGTERM}],
+                        [launched, {"event": "done", "owner": 21, "exit": -run.signal.SIGKILL}],
+                        [launched, {"event": "done", "owner": 20}],
+                        [launched, {"event": "done", "owner": 20, "exit": -run.signal.SIGKILL}, {"event": "eof"}]]:
+            with self.subTest(records=records):
+                trial, _ = self.early(started, started, [{(30, 1): 1}, {}], records=records)
+                self.assertIsNotNone(trial["confirmedMs"])
+                self.assertFalse(trial["ownerKilled"])
+                self.assertFalse(run.early_death_passed(trial))
 
     def test_surviving_unrelated_vm_makes_the_result_inconclusive(self):
         self.trial.xpc = 30
@@ -735,7 +782,10 @@ class Results(unittest.TestCase):
         "gracefulEnd": dict(helloMs=230, endConfirmedMs=4, confirmed=True),
         "appKilled": dict(recoveredMs=22, scratchFileLeftBeforeRecovery=False, confirmed=True),
         "appAndOwnerKilled": dict(recoveredMs=18, scratchFileLeftBeforeRecovery=True, confirmed=True),
-        "ownerSurvivedRestart": dict(recoveredMs=30, ownerGone=True, vmGone=True, secondRecordKept=True),
+        "ownerSurvivedRestart": dict(recoveredMs=30, ownerRunningAtRestart=True, ownerGone=True, vmGone=True,
+                                     secondRecordKept=True),
+        "ownerOutlivedParent": dict(refused=True, recordKept=True, ownerRanOn=True, recoveredAfterResume=True,
+                                    recoveredMs=40),
     }
 
     def adapter_cases(self, **changes):
@@ -771,9 +821,14 @@ class Results(unittest.TestCase):
 
     def test_a_failed_adapter_trial_fails_its_check(self):
         cases = self.adapter_cases()
-        cases[3]["trials"] = [dict(cases[3]["trials"][0], secondRecordKept=False)] * 5
-        result = run.adapter_result(cases, self.ADAPTER_EXPECTED)
-        self.assertFalse(all(result["checks"].values()))
+        for index, change in [(3, dict(secondRecordKept=False)), (3, dict(ownerRunningAtRestart=False)),
+                              (4, dict(refused=False)), (4, dict(recordKept=False)), (4, dict(ownerRanOn=False)),
+                              (4, dict(recoveredAfterResume=False))]:
+            with self.subTest(change=change):
+                broken = [dict(case) for case in cases]
+                broken[index]["trials"] = [dict(cases[index]["trials"][0], **change)] * 5
+                result = run.adapter_result(broken, self.ADAPTER_EXPECTED)
+                self.assertFalse(all(result["checks"].values()))
 
     def test_adapter_gate_goes_stale_when_the_adapter_or_its_test_changes(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("run.os.chdir"), \
@@ -817,22 +872,69 @@ class Results(unittest.TestCase):
                            for call in gradle.call_args_list}
             self.assertEqual(len(invocations), 2)
 
+    ROOT = "/private/tmp/tcc/mnt/root.img"
+    DRIVE_ROOT = "/Volumes/Spare/renkan-tcc-probe/root.img"
+    IMAGE = dict(kind="diskImage", root=ROOT, properties={"Removable": True, "VirtualOrPhysical": "Virtual"})
+    DRIVE = dict(kind="drive", root=DRIVE_ROOT, properties={"Removable": True, "BusProtocol": "USB"})
+
     def tcc(self, control, outcome):
         events = [outcome] if outcome else []
         return dict(controlErrno=control, host=1, owner=2), events
 
+    def denied(self, path):
+        return {"event": "start-failed", "error": f"Error Domain=VZErrorDomain Code=2 UserInfo={{NSFilePath={path}, "
+                                                  "NSUnderlyingError=Error Domain=NSPOSIXErrorDomain Code=1 "
+                                                  "\"Operation not permitted\"}"}
+
+    def gate10(self, allow, deny):
+        with mock.patch("run.tcc_trial", return_value=allow):
+            first = run.gate_tcc("allow")
+        with mock.patch("run.tcc_trial", return_value=deny):
+            return run.gate_tcc("deny", first)
+
+    def test_tcc_denial_must_name_the_tested_root_image_alone(self):
+        self.assertEqual(run.classify_tcc(*self.tcc(1, self.denied(self.ROOT)), root=self.ROOT)["vm"], "vzDenied")
+        for error in [self.denied("/private/tmp/runs/run-1/scratch.img"), self.denied(self.DRIVE_ROOT),
+                      {"event": "start-failed", "error": "NSPOSIXErrorDomain Code=1 Operation not permitted"},
+                      {"event": "start-failed", "error": f"{self.ROOT} and /private/tmp/runs/run-1/scratch.img: "
+                                                         "Operation not permitted"}]:
+            with self.subTest(error=error):
+                self.assertEqual(run.classify_tcc(*self.tcc(1, error), root=self.ROOT)["vm"], "inconclusive")
+
+    def test_tcc_decisions_on_different_volumes_settle_nothing(self):
+        booted = {"event": "attributed", "vm": 3}
+        # An allowed disk-image trial beside a denied drive trial whose only EPERM names the scratch disk.
+        result = self.gate10((*self.tcc(0, booted), self.IMAGE),
+                             (*self.tcc(1, {"event": "start-failed",
+                                            "error": "/private/tmp/runs/run-1/scratch.img: Operation not permitted"}),
+                              self.DRIVE))
+        self.assertIsNone(result["vzUsesAppGrant"])
+        self.assertFalse(all(result["checks"].values()))
+        self.assertEqual(result["status"], "INCONCLUSIVE")
+        for allow, deny in [(self.IMAGE, self.DRIVE), (self.IMAGE, dict(self.IMAGE, root=self.DRIVE_ROOT)),
+                            (self.IMAGE, dict(self.IMAGE, properties={"Removable": False}))]:
+            with self.subTest(allow=allow, deny=deny):
+                result = self.gate10((*self.tcc(0, booted), allow), (*self.tcc(1, self.denied(deny["root"])), deny))
+                self.assertIsNone(result["vzUsesAppGrant"])
+                self.assertFalse(all(result["checks"].values()))
+        result = self.gate10((*self.tcc(0, booted), self.DRIVE), (*self.tcc(1, self.denied(self.DRIVE_ROOT)), self.DRIVE))
+        self.assertTrue(all(result["checks"].values()))
+        self.assertTrue(result["vzUsesAppGrant"])
+        result = self.gate10((*self.tcc(0, booted), self.IMAGE), (*self.tcc(1, booted), self.IMAGE))
+        self.assertTrue(all(result["checks"].values()))
+        self.assertIs(result["vzUsesAppGrant"], False)
+
     def test_tcc_outcomes_need_evidence_specific_to_a_denial(self):
         booted = {"event": "attributed", "vm": 3}
-        denied = {"event": "start-failed", "error": "Error Domain=VZErrorDomain Code=2 UserInfo={NSUnderlyingError="
-                                                    "Error Domain=NSPOSIXErrorDomain Code=1 \"Operation not permitted\"}"}
+        denied = self.denied(self.ROOT)
         unrelated = {"event": "start-failed", "error": "Error Domain=VZErrorDomain Code=1 \"Internal error\""}
         attachment = {"event": "invalid", "error": "Error Domain=NSCocoaErrorDomain Code=257"}
-        self.assertEqual(run.classify_tcc(*self.tcc(0, booted)), dict(control="allowed", vm="booted"))
-        self.assertEqual(run.classify_tcc(*self.tcc(1, denied)), dict(control="denied", vm="vzDenied"))
-        self.assertEqual(run.classify_tcc(*self.tcc(1, unrelated))["vm"], "inconclusive")
-        self.assertEqual(run.classify_tcc(*self.tcc(1, attachment))["vm"], "ownerAttachmentFailed")
-        self.assertEqual(run.classify_tcc(*self.tcc(1, None))["vm"], "inconclusive")
-        self.assertEqual(run.classify_tcc(*self.tcc(2, booted))["control"], "inconclusive")
+        self.assertEqual(run.classify_tcc(*self.tcc(0, booted), root=self.ROOT), dict(control="allowed", vm="booted"))
+        self.assertEqual(run.classify_tcc(*self.tcc(1, denied), root=self.ROOT), dict(control="denied", vm="vzDenied"))
+        self.assertEqual(run.classify_tcc(*self.tcc(1, unrelated), root=self.ROOT)["vm"], "inconclusive")
+        self.assertEqual(run.classify_tcc(*self.tcc(1, attachment), root=self.ROOT)["vm"], "ownerAttachmentFailed")
+        self.assertEqual(run.classify_tcc(*self.tcc(1, None), root=self.ROOT)["vm"], "inconclusive")
+        self.assertEqual(run.classify_tcc(*self.tcc(2, booted), root=self.ROOT)["control"], "inconclusive")
         self.assertTrue(run.tcc_conclusive("allow", dict(control="allowed", vm="booted")))
         self.assertTrue(run.tcc_conclusive("deny", dict(control="denied", vm="vzDenied")))
         self.assertTrue(run.tcc_conclusive("deny", dict(control="denied", vm="booted")))
@@ -845,16 +947,16 @@ class Results(unittest.TestCase):
 
     def test_tcc_keeps_both_decisions(self):
         booted = {"event": "attributed", "vm": 3}
-        denied = {"event": "start-failed", "error": "NSPOSIXErrorDomain Code=1 Operation not permitted"}
+        denied = self.denied(self.ROOT)
         with tempfile.TemporaryDirectory() as directory, mock.patch("run.os.chdir"), \
                 mock.patch("run.MEASUREMENT", Path(directory) / "measurement.json"), mock.patch("builtins.print"), \
                 mock.patch("run.host", return_value="mac"), mock.patch("run.build_owner", return_value={"cdhash": "o"}), \
                 mock.patch("run.stage_assets", return_value={}), mock.patch("run.tcc_trial") as trial:
-            trial.return_value = (*self.tcc(0, booted), {"Removable": True})
+            trial.return_value = (*self.tcc(0, booted), self.IMAGE)
             with mock.patch("run.sys.argv", ["run.py", "--live", "tcc", "--tcc-decision", "allow"]), \
                     self.assertRaises(SystemExit):
                 run.main()
-            trial.return_value = (*self.tcc(1, denied), {"Removable": True})
+            trial.return_value = (*self.tcc(1, denied), self.IMAGE)
             with mock.patch("run.sys.argv", ["run.py", "--live", "tcc", "--tcc-decision", "deny"]):
                 run.main()
             recorded = json.loads(run.MEASUREMENT.read_text())["gate10tcc"]

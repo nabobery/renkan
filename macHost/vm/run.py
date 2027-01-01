@@ -762,6 +762,29 @@ def new_vms(run):
     return sorted(pid for pid, started in xpc_processes() if (pid, started) not in known)
 
 
+EARLY_DEATH_DEADLINE = 5
+
+
+def cleared_within(run, start, limit=EARLY_DEATH_DEADLINE):
+    """Milliseconds from start to the end of an inventory that found no unnamed VM, or None unless one ended before
+    the limit. An inventory that ends past the limit settles nothing, whatever it found."""
+    while time.monotonic() - start < limit:
+        vms = new_vms(run)
+        elapsed = time.monotonic() - start
+        if elapsed >= limit:
+            return None
+        if not vms:
+            return elapsed * 1000
+        time.sleep(0.0005)
+    return None
+
+
+def owner_killed(run):
+    """Whether the parent's last record is its done record for this run's owner, reporting that SIGKILL ended it."""
+    last = run.records[-1] if run.records else {}
+    return last.get("event") == "done" and last.get("owner") == run.owner and last.get("exit") == -signal.SIGKILL
+
+
 def early_death(label, decoy_after=False, **settings):
     """Has the parent kill its owner once the VM has started and before the guest connects, then applies the
     unnamed-VM rule. Only the parent signals the owner: it has not reaped it, so the PID cannot name another
@@ -782,23 +805,16 @@ def early_death(label, decoy_after=False, **settings):
         if decoy_after:
             decoy = blocked_run(f"{label}-decoy")
         run.parent.wait(timeout=10)
-        cleared_ms = None
-        while time.monotonic() - start < 5:
-            if not new_vms(run):
-                cleared_ms = (time.monotonic() - start) * 1000
-                break
-            time.sleep(0.0005)
+        cleared_ms = cleared_within(run, start)
         result = dict(namedBeforeKill=named_before_kill, candidatesAtKill=len(candidates_at_kill),
                       confirmedMs=cleared_ms, refused=cleared_ms is None)
         if decoy is not None:
             result["decoyUntouched"] = untouched(decoy)
             end_blocked(decoy)
             decoy = None
-            start = time.monotonic()
-            while time.monotonic() - start < 5 and new_vms(run):
-                time.sleep(0.0005)
-            result["clearedAfterDecoyEnded"] = not new_vms(run)
+            result["clearedAfterDecoyEnded"] = cleared_within(run, time.monotonic()) is not None
         run.drain()
+        result["ownerKilled"] = owner_killed(run)
         result["namedThroughEnd"] = any(r["event"] == "attributed" for r in run.events())
         result["scratchLeft"] = run.scratch.exists() if run.scratch else None
         return result
@@ -809,9 +825,12 @@ def early_death(label, decoy_after=False, **settings):
 
 
 def early_death_passed(trial):
-    """The rule was tested only if the owner named no VM through its end and a new VM was there when it died."""
+    """The rule was tested only if the owner named no VM through its end, a new VM was there when it died and the
+    parent recorded that SIGKILL ended it. It passed only if an inventory confirmed the exit within the deadline."""
+    confirmed = trial["confirmedMs"]
     return (not trial["namedBeforeKill"] and not trial["namedThroughEnd"] and trial["candidatesAtKill"] >= 1
-            and not trial["refused"])
+            and trial["ownerKilled"] is True and not trial["refused"]
+            and type(confirmed) in (int, float) and 0 <= confirmed < EARLY_DEATH_DEADLINE * 1000)
 
 
 def gate_attribution(repeats=5):
@@ -900,7 +919,7 @@ def gate_attribution(repeats=5):
             early_death_passed(t) for name, trials in early.items() if "decoy" not in name for t in trials),
         "A decoy started during the unnamed window made the rule refuse, then clear": all(
             t["refused"] and t["decoyUntouched"] and t["clearedAfterDecoyEnded"] and not t["namedBeforeKill"]
-            and not t["namedThroughEnd"] and t["candidatesAtKill"] >= 1
+            and not t["namedThroughEnd"] and t["candidatesAtKill"] >= 1 and t["ownerKilled"] is True
             for name, trials in early.items() if "decoy" in name for t in trials),
     }
     responsibility = dict(
@@ -1137,7 +1156,7 @@ def drive_folder(mount):
 
 def tcc_trial():
     """Starts the test helper app with its control file and the owner's root image on the probe's volume, and returns
-    the helper's report, the owner's events and what diskutil says about the volume.
+    the helper's report, the owner's events and the volume: its kind, the root image's path and what diskutil says.
 
     It may make macOS ask whether the test app can use files on a removable volume. Only the Mac's owner answers
     that prompt; the grant is reset for the test app's identifier afterwards."""
@@ -1148,9 +1167,10 @@ def tcc_trial():
     (BUILD / "runs").mkdir(exist_ok=True)
     app = build_host(work)
     if TCC_DRIVE:
-        mount, volume = drive_folder(TCC_DRIVE)
+        mount, properties = drive_folder(TCC_DRIVE)
     else:
-        _, mount, volume = tcc_volume(work)
+        _, mount, properties = tcc_volume(work)
+    volume = dict(kind="drive" if TCC_DRIVE else "diskImage", root=str(mount / "root.img"), properties=properties)
     try:
         scratch = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD / "runs"))
         events, report, stop = work / "events", work / "report", work / "stop"
@@ -1187,13 +1207,22 @@ def tcc_trial():
 TCC_OUTCOMES = ("attributed", "attribution-failed", "start-failed", "invalid")
 # What VZ reports when the service itself was refused the disk: EPERM, the errno TCC gives for a denied file.
 VZ_PERMISSION_DENIED = re.compile(r"NSPOSIXErrorDomain Code=1\b|Operation not permitted")
+# Anything left that may name another file once the root image's path is taken out of an error.
+OTHER_FILE = re.compile(r"/|\.img\b")
 
 
-def classify_tcc(report, events):
+def denies_root(error, root):
+    """Whether VZ's error is EPERM for the tested root image and names no other file, such as the scratch disk."""
+    rest = error.replace("file://" + root, "").replace(root, "")
+    return bool(VZ_PERMISSION_DENIED.search(error)) and root in error and not OTHER_FILE.search(rest)
+
+
+def classify_tcc(report, events, root):
     """What the test app's own control read and the owner's VM show, with only evidence specific to a denial counted.
 
     The owner opens the disk images itself while it builds their attachments (event "invalid"). A failure there is
-    the owner's, not the VZ service's, so it says nothing about the grant the service uses."""
+    the owner's, not the VZ service's, so it says nothing about the grant the service uses. A VZ denial counts only
+    when it names the trial's root image, at [root], and no other file."""
     control = {0: "allowed", errno.EPERM: "denied"}.get(report.get("controlErrno"), "inconclusive")
     outcome = next((r for r in events if r["event"] in TCC_OUTCOMES), None)
     if outcome is None or outcome["event"] == "attribution-failed":
@@ -1203,7 +1232,7 @@ def classify_tcc(report, events):
     elif outcome["event"] == "invalid":
         vm = "ownerAttachmentFailed"
     else:
-        vm = "vzDenied" if VZ_PERMISSION_DENIED.search(outcome.get("error", "")) else "inconclusive"
+        vm = "vzDenied" if denies_root(outcome.get("error", ""), root) else "inconclusive"
     return dict(control=control, vm=vm)
 
 
@@ -1215,25 +1244,37 @@ def tcc_conclusive(decision, classified):
     return classified["control"] == "denied" and classified["vm"] in ("booted", "vzDenied")
 
 
+def tcc_comparable(allow, deny):
+    """Whether both decisions ran on the same kind of volume, with the same diskutil properties and root image path."""
+    return all(allow.get("volume", {}).get(key) is not None and allow["volume"][key] == deny.get("volume", {}).get(key)
+               for key in ("kind", "root", "properties"))
+
+
 def gate_tcc(decision, previous=None):
     """Which TCC grant of the app the VZ service uses. Each run records the Mac's owner's answer to the prompt,
-    Allow or Don't Allow, beside the answer of any earlier run of this build."""
+    Allow or Don't Allow, beside the answer of any earlier run of this build. The two answers settle it only when
+    they ran under comparable volume conditions; otherwise the result is INCONCLUSIVE."""
     report, events, volume = tcc_trial()
-    classified = classify_tcc(report, events)
+    classified = classify_tcc(report, events, volume["root"])
     decisions = dict((previous or {}).get("decisions", {}))
     outcome = next((r for r in events if r["event"] in TCC_OUTCOMES), None)
     decisions[decision] = dict(classified, conclusive=tcc_conclusive(decision, classified),
                                controlErrno=report.get("controlErrno"), vmOutcome=outcome and outcome["event"],
                                vmError=outcome.get("error") if outcome else None, responsible=report.get("responsible"),
-                               volume=volume, drive=bool(TCC_DRIVE))
+                               volume=volume)
     allow, deny = decisions.get("allow"), decisions.get("deny")
+    comparable = bool(allow and deny and tcc_comparable(allow, deny))
     checks = {
         "Allow: the test app read its control file and its owner's VM booted": bool(allow and allow["conclusive"]),
-        "Don't Allow: the test app was denied, and the VM either booted or VZ reported the denial":
+        "Don't Allow: the test app was denied, and the VM either booted or VZ reported the root image's denial":
             bool(deny and deny["conclusive"]),
+        "Both answers ran on the same kind of volume with the root image at the same path": comparable,
     }
     uses = deny["vm"] == "vzDenied" if all(checks.values()) else None
-    return dict(checks=checks, decisions=decisions, vzUsesAppGrant=uses)
+    result = dict(checks=checks, decisions=decisions, vzUsesAppGrant=uses)
+    if allow and deny and not comparable:
+        result.update(status="INCONCLUSIVE", reason="the two answers ran under different volume conditions")
+    return result
 
 
 LIVE = BUILD / "live"
@@ -1241,7 +1282,10 @@ LIVE_CASES = {
     "gracefulEnd": dict(helloMs=int, endConfirmedMs=int, confirmed=bool),
     "appKilled": dict(recoveredMs=int, scratchFileLeftBeforeRecovery=bool, confirmed=bool),
     "appAndOwnerKilled": dict(recoveredMs=int, scratchFileLeftBeforeRecovery=bool, confirmed=bool),
-    "ownerSurvivedRestart": dict(recoveredMs=int, ownerGone=bool, vmGone=bool, secondRecordKept=bool),
+    "ownerSurvivedRestart": dict(recoveredMs=int, ownerRunningAtRestart=bool, ownerGone=bool, vmGone=bool,
+                                 secondRecordKept=bool),
+    "ownerOutlivedParent": dict(refused=bool, recordKept=bool, ownerRanOn=bool, recoveredAfterResume=bool,
+                                recoveredMs=int),
 }
 ADAPTER_TRIALS = 5
 
@@ -1283,10 +1327,14 @@ def adapter_result(cases, expected):
         "A fresh start accounted for the guest of a killed app": all(t["confirmed"] for t in found["appKilled"]),
         "A fresh start removed the scratch a killed owner left": all(
             t["confirmed"] and t["scratchFileLeftBeforeRecovery"] for t in found["appAndOwnerKilled"]),
-        "A restart ended a surviving earlier owner and confirmed its VM": all(
-            t["ownerGone"] and t["vmGone"] for t in found["ownerSurvivedRestart"]),
-        "The first run's end left the second run's record in place": all(
+        "A restart while the earlier owner still ran waited for it to end on its own and confirmed its VM": all(
+            t["ownerRunningAtRestart"] and t["ownerGone"] and t["vmGone"] for t in found["ownerSurvivedRestart"]),
+        "The restarted run's end left the next run's record in place": all(
             t["secondRecordKept"] for t in found["ownerSurvivedRestart"]),
+        "While an earlier owner outlived its parent, recovery refused and kept its record": all(
+            t["refused"] and t["recordKept"] and t["ownerRanOn"] for t in found["ownerOutlivedParent"]),
+        "Once that owner resumed, it ended on its own and the next start recovered": all(
+            t["recoveredAfterResume"] for t in found["ownerOutlivedParent"]),
     }
     return dict(checks=checks, cases=found, macOS=expected["macOS"], invocation=expected["invocation"])
 
