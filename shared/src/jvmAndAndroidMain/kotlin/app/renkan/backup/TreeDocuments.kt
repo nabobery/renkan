@@ -36,6 +36,8 @@ internal interface TreeDocuments {
 
     /** Moves [id] from the top of the tree into [folder] and returns its id there. Throws when the provider refuses. */
     fun move(id: String, folder: String): String
+
+    /** Deletes [id]. A provider may delete a directory's contents with it, so a directory is deleted only once it lists as empty. */
     fun delete(id: String)
 }
 
