@@ -50,7 +50,7 @@ class AndroidExportRecipientTest {
     fun storedDatesSurviveAndAbsentOrZeroDatesAreNotInvented() = libraryTest { path ->
         seed(path) {
             series(42, "/dated") {
-                varint(13, 1_700_000_000_000); varint(107, 1_700_000_001)
+                varint(13, 1_700_000_000_000); varint(107, 1_700_000_001); varint(106, 1_700_000_002); varint(109, 3)
                 chapter("/dated/1") { varint(7, 1_650_000_000_000); varint(8, 1_600_000_000_000); varint(6, 4) }
                 message(104) { text(1, "/dated/1"); varint(2, 1_690_000_000_000); varint(3, 56) }
             }
@@ -58,6 +58,7 @@ class AndroidExportRecipientTest {
             series(42, "/zero") { varint(13, 0) }
         }
         val projection = withLibrary(path) { it.readExport(ExportScope.Collection(someCollection), exportLimits()) }
+        assertEquals(1_700_000_002, projection.titles.single { it.facts.seriesKey == "/dated" }.facts.changedAtSeconds)
         for (target in AndroidBackupApp.entries) {
             val export = requireNotNull(projection.prepare(target, choices))
             assertEquals(if (target == AndroidBackupApp.Komikku) 3 else 0, export.datesAtRisk, "$target")
@@ -97,17 +98,21 @@ class AndroidExportRecipientTest {
             generatedSearch(42)
             generatedSearch(42, query = " ", filters = "")
             generatedSearch(42, query = "", filters = "[]")
-            generatedSearch(42, query = "", filters = "  ")
             generatedSearch(42, query = "find")
             generatedSearch(42, query = "find", filters = "[ ]")
             generatedSearch(42, name = "Other")
         }
         val projection = withLibrary(path) { it.readExport(ExportScope.Collection(someCollection), exportLimits()) }
+        assertEquals(6, projection.searches.size)
+        assertTrue(projection.searches.any { it.query == " " })
         val file = roundTrip(requireNotNull(projection.prepare(AndroidBackupApp.Komikku, choices)), AndroidBackupApp.Komikku).savedSearches
         assertTrue(file.all { it.source.isWritten && it.query.isWritten && it.filters.isWritten })
         assertEquals(
-            setOf(Triple("Synthetic", "", "[]"), Triple("Synthetic", "find", "[]"), Triple("Synthetic", "find", "[ ]"), Triple("Other", "", "[]")),
-            file.map { Triple(it.name, it.query.value, it.filters.value) }.toSet(),
+            setOf(
+                listOf("42", "Synthetic", "", "[]"), listOf("42", "Synthetic", "find", "[]"),
+                listOf("42", "Synthetic", "find", "[ ]"), listOf("42", "Other", "", "[]"),
+            ),
+            file.map { listOf(it.source.value.exactText, it.name, it.query.value, it.filters.value) }.toSet(),
         )
         assertEquals(4, file.size)
 

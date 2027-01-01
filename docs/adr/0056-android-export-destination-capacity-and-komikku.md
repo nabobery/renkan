@@ -31,13 +31,13 @@ The export needs its own writer on that adapter, because `TreeFolder` writes Ren
 
 For a one-off export, don't keep the folder grant after the save. Keep the grant only for the duration of the save, so there is nothing to reconcile against `local_file_binding` or a schedule's folder afterwards.
 
-Before this is turned on, the device tests need to cover more than they do now. `TreeScheduleDeviceTest` and `ScheduledCopyIntegrationDeviceTest` use only `com.android.externalstorage.documents`, and `TreeAccessDeviceTest` a test provider. The cases ADR 0023 lists still need evidence from those providers, the Downloads provider and at least one cloud provider: two documents created with the same name, two creates at once, a grant revoked during the write, and a write interrupted when the process ends.
+Before this is turned on, the device tests need to cover more than they do now. `TreeScheduleDeviceTest` uses only `com.android.externalstorage.documents`. `ScheduledCopyIntegrationDeviceTest` uses that provider and the test's own provider, and `TreeAccessDeviceTest` only the test's own provider. The cases ADR 0023 lists still need evidence from those providers, the Downloads provider and at least one cloud provider: two documents created with the same name, two creates at once, a grant revoked during the write, and a write interrupted when the process ends.
 
 ### Capacity
 
 Set no Android default. The desktop limits of 20,000 chapters and 128 MiB of heap come from [measurements with a 1 GiB heap](../capacity/android-export.md) and don't carry over to a phone. `ExportCapacityTest` runs only on the desktop JVM.
 
-Measure an Android export on the devices of [the physical-device list](../capacity/restore-and-merge.md#still-needed-from-a-physical-device), including one with less than 192 MiB of heap. Measure reading, preparing, verifying and saving into a tree, with a scheduled copy running at the same time, the same as the desktop measurements. Record native memory and PSS as well as heap. Reserve the export's heap from the same budget that previews, restores and scheduled copies use, as on the desktop.
+Measure an Android export on the devices of [the physical-device list](../capacity/restore-and-merge.md#still-needed-from-a-physical-device), including one with less than 192 MiB of heap. Measure reading, preparing, verifying and saving into a tree. The desktop measurements ran a scheduled copy during the review and waited for it to finish before saving. On Android, also measure a save with a scheduled copy running at the same time, which the desktop measurements didn't cover. Record native memory and PSS as well as heap. Reserve the export's heap from the same budget that previews, restores and scheduled copies use, as on the desktop.
 
 The importing apps' own limits stay open. Komikku and TachiyomiSY read the whole inflated document. Their limits need measurements of inflated bytes and record counts on a phone before Renkan can warn that a file is too large for them.
 
@@ -50,7 +50,7 @@ The recipient checks in ADR 0023 ran Komikku 1.14.2 on Android 16. The platform 
 * **Leave field 13 out.** Komikku writes zero and clears every title's add date, instead of only the ones a stale file would replace.
 * **Write a higher sync version (field 109).** ADR 0023 rejects this. It would make incoming metadata, flags and notes take precedence.
 
-`AndroidExportRecipientTest` checks both targets. A stored date stays in field 13, and an absent date stays absent, which Komikku reads as zero. A stored zero stays zero. Fields 106 and 109 are never written. Chapter fetch and upload dates, history times and durations survive the round trip.
+`AndroidExportRecipientTest` checks both targets. A stored date stays in field 13, and an absent date stays absent, which Komikku reads as zero. A stored zero stays zero. Fields 106 and 109 are never written, although the library keeps the title's change time from field 106. A fresh restore discards field 109, so the library has no sync version to write. Chapter fetch and upload dates, history times and durations survive the round trip.
 
 ## Open questions
 
