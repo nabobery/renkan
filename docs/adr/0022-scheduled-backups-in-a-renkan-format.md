@@ -82,6 +82,17 @@ The minimum retention count is 2 so a fallback remains if the newest copy breaks
 3. Only after successful read-back at the final destination, record success and ownership locally. Keep the last success and time apart from the latest attempt and its result.
 4. Keep the newest verified copies of this schedule in run order, up to the chosen count. Before each deletion, verify that the full count of newer intact copies will remain, always at least two. Delete an older copy only when its destination, file identity, run and digest still match the local record and it hasn't been marked to keep. Leave manual copies, other schedules, replacements and uncertain files alone. If safe deletion can't be established, keep the extra files and say why.
 
+   On an Android document provider, Renkan keeps the extra copies and warns. It never deletes a backup file there, because it can't prove that a document is still the copy it verified:
+
+   - `ExternalStorageProvider` derives a document's id from its path. If the app stops after a delete succeeds but before the record of it is saved, a byte-identical file later placed at that path gets the same id and the same digest, so a restart would delete it.
+   - `DocumentsProvider` checks that a document belongs to the tree before it opens it, and `FileSystemProvider.isChildDocument` reports a missing file as `IllegalArgumentException`, not `FileNotFoundException`. A delete that already happened then can't be told apart from a refusal, so cleanup would never finish.
+   - SAF has no conditional delete, and no delete that refuses a directory that isn't empty: `FileSystemProvider.deleteDocument` deletes a directory's contents with it.
+   - No identity a document has survives a crash in a way Renkan can check.
+
+   So `AndroidTreeDocuments.deleteIfUnchanged` always refuses. At setup the schedule says that it keeps every copy and that the person removes older ones by hand, keeping the chosen number of newest copies, never fewer than two. It warns when the folder is close to its file limit and says how to make room. Once the folder is full, it keeps warning and gives the date of the last verified copy. A run that verified its copy and left older ones reads as saved, not as a failure.
+
+   This can change for a provider that offers a conditional delete or a stable document identity. It can also change for a delete made only within one uninterrupted operation and never replayed after a restart, once device evidence shows that is safe. The desktop keeps deleting older copies through `removeOwned`.
+
 On restart, reconcile unfinished attempts before another run. Verify the exact published copy again before accepting a success lost after verification. Report the interruption even when the copy was recovered. Leave earlier copies alone if verification fails. If pruning stopped, keep the success, report incomplete cleanup and recompute the candidates before resuming. Never replay a list of deletions.
 
 Report short output, insufficient space, lost access, failed verification and interruption in fixed words. Offer another folder or renewed access when needed. If even status can't be saved, show the failure while open and report any unresolved attempt on restart. Never include provider errors, paths or library contents.
