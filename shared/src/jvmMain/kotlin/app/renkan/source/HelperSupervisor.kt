@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -24,7 +25,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * How long a helper may take. [connect] runs from the moment its process has started to its hello: the
  * launch itself blocks in the system, which bounds it, and no coroutine can stop it. [call] runs from
  * asking to the end of an answer, image bodies included, [trial] from asking for a trial to the end of its
- * answer, [gracefulEnd] from asking it to end to its exit, [exitConfirm] from ending it without asking
+ * answer, [gracefulEnd] from asking it to end to the end of all it sent and its exit, [exitConfirm] from ending it without asking
  * to the system saying it is gone, and [verdict] from then to its adapter's [HelperVerdict], which on
  * Windows comes once the launcher checked the job and removed the helper's profile.
  */
@@ -114,6 +115,14 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
         /** Completes once the answer on stream 0 ended and all its code was written, or fails with why the epoch ended first. */
         val answeredWhole = CompletableDeferred<Unit>()
 
+        /**
+         * How the reader of what the helper sent stopped when the supervisor asked the helper to end, before it ended
+         * the connection. Null when the epoch ended without asking, so nothing shows every frame was judged.
+         */
+        @Volatile
+        var drained: HelperDrain? = null
+            private set
+
         /** The first break of the protocol the connection heard, also one heard while the epoch was ending. */
         @Volatile
         var broken: HelperProtocolException? = null
@@ -184,8 +193,11 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
         private fun tearDown(graceful: Boolean, cause: IOException) {
             watching.cancel()
             if (graceful) {
+                val deadline = TimeSource.Monotonic.markNow() + limits.gracefulEnd
                 connection.closeGracefully()
-                runCatching { process.awaitExit(limits.gracefulEnd) }
+                // Every frame the helper sent is judged before the connection ends, which stops the reader judging any.
+                drained = connection.awaitDrained(limits.gracefulEnd)
+                runCatching { process.awaitExit((-deadline.elapsedNow()).coerceAtLeast(Duration.ZERO)) }
             }
             connection.shutdown(cause)
             closeEnds()
@@ -229,6 +241,9 @@ internal class DesktopGuest(private val epoch: HelperSupervisor.HelperEpoch) : S
 
     /** The first break of the protocol its connection heard, also while the epoch was ending, or null. */
     val brokenBy: HelperProtocolException? get() = epoch.broken
+
+    /** How the reader of what the helper sent stopped once [end] asked it to end, or null when nothing asked. */
+    val drained: HelperDrain? get() = epoch.drained
 
     /** The watchdog of call [number], while its answer has not ended. */
     fun watcher(number: Int): Job? = epoch.watcher(number)

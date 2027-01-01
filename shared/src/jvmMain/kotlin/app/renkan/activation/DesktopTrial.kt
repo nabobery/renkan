@@ -3,6 +3,7 @@ package app.renkan.activation
 import app.renkan.source.DesktopGuest
 import app.renkan.source.FramedInput
 import app.renkan.source.HelperDeadlineException
+import app.renkan.source.HelperDrain
 import app.renkan.source.HelperSupervisor
 import app.renkan.source.SourceFailure
 import app.renkan.source.readAtMost
@@ -38,8 +39,9 @@ internal class DesktopTrial(private val files: PackageFiles, private val supervi
         /**
          * Tries [jar] in [guest]'s epoch, which this ends. A report that the version started counts only when
          * all of this held: the report came whole and nothing followed it; its answer ended; all of the code was
-         * written to the helper; the epoch was still running then and its connection heard no break of the
-         * protocol before it ended; and the adapter's trusted side then said `pass` with status 0. Anything
+         * written to the helper; the epoch was still running then; once asked to end, the helper's stream ended
+         * between frames within [app.renkan.source.HelperLimits.gracefulEnd], before the connection ended, and no
+         * frame it sent broke the protocol; and the adapter's trusted side then said `pass` with status 0. Anything
          * less fails the trial, so the version that is active stays so.
          */
         suspend fun tryIn(guest: DesktopGuest, jar: VerifiedJar): TrialReport {
@@ -50,6 +52,11 @@ internal class DesktopTrial(private val files: PackageFiles, private val supervi
             }
             if (claimed.outcome !is TrialOutcome.Started) return claimed
             if (guest.brokenBy != null) return TrialReport(TrialOutcome.Died)
+            when (guest.drained) {
+                HelperDrain.Whole -> Unit
+                HelperDrain.Late -> return TrialReport(TrialOutcome.TimedOut)
+                HelperDrain.Cut, null -> return TrialReport(TrialOutcome.Died)
+            }
             val verdict = guest.awaitVerdict()
             if (!verdict.passed) return TrialReport(TrialOutcome.Failed("The helper's confinement was not confirmed: $verdict."))
             return claimed

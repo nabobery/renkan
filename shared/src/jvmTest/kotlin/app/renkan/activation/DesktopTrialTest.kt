@@ -3,15 +3,23 @@ package app.renkan.activation
 import app.renkan.activation.DesktopExtensionBench.Listing
 import app.renkan.library.storage.libraryTest
 import app.renkan.source.ChildProcessLauncher
+import app.renkan.source.HelperFrameType
 import app.renkan.source.HelperLauncher
 import app.renkan.source.HelperLimits
 import app.renkan.source.HelperProcess
 import app.renkan.source.HelperSupervisor
 import app.renkan.source.HelperVerdict
 import app.renkan.source.ScriptedHelper
+import app.renkan.source.HelperWire
 import app.renkan.source.TestCode
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.Path
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -21,6 +29,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -56,9 +65,52 @@ internal class DesktopTrialTest {
         }
     }
 
+    /**
+     * Starts helpers with [launcher] whose every read, once Renkan asked the helper to end, hands over what it read
+     * only when the supervisor closed the stream or [hold] passed, as a reader the system schedules late would. With
+     * no [hold], only the close hands it over.
+     */
+    private class HeldReader(private val launcher: HelperLauncher, private val hold: Duration?) : HelperLauncher {
+        /** Whether a hold ran out while the stream was still open, so the reader went on while the connection ran. */
+        @Volatile
+        var ranOut = false
+            private set
+
+        override fun start(): HelperProcess {
+            val process = launcher.start()
+            val asked = CountDownLatch(1)
+            val closed = CountDownLatch(1)
+            fun held(count: Int) = count.also {
+                if (asked.count != 0L) return@also
+                if (hold == null) closed.await() else if (!closed.await(hold.inWholeMilliseconds, TimeUnit.MILLISECONDS)) ranOut = true
+            }
+            val input = object : FilterInputStream(process.input) {
+                override fun read(): Int = super.read().also { held(1) }
+
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int = held(super.read(bytes, offset, length))
+
+                override fun close() {
+                    closed.countDown()
+                    super.close()
+                }
+            }
+            val output = object : FilterOutputStream(process.output) {
+                override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                    // The writer writes each header on its own, so this is the Close before the helper can read it.
+                    if (length == HelperWire.HEADER_BYTES && bytes[offset + 1].toInt() == HelperFrameType.Close.code) asked.countDown()
+                    out.write(bytes, offset, length)
+                }
+            }
+            return object : HelperProcess by process {
+                override val input: InputStream = input
+                override val output: OutputStream = output
+            }
+        }
+    }
+
     private fun trial(mode: String, verdict: HelperVerdict = PASSED, code: VerifiedJar = TestCode.jar()): TrialReport = trial(Judged(scripted(mode), verdict), code)
 
-    private fun trial(launcher: HelperLauncher, code: VerifiedJar = TestCode.jar()): TrialReport = runBlocking {
+    private fun trial(launcher: HelperLauncher, code: VerifiedJar = TestCode.jar(), limits: HelperLimits = this.limits): TrialReport = runBlocking {
         withTimeout(60.seconds) {
             val guest = HelperSupervisor(launcher, limits).start()
             DesktopTrial.tryIn(guest, code).also { assertTrue(guest.awaitExit()) }
@@ -98,6 +150,31 @@ internal class DesktopTrialTest {
     @Test
     fun aBreakOfTheProtocolAfterTheReportFails() {
         assertEquals(TrialOutcome.Died, trial("trial-break").outcome)
+    }
+
+    @Test
+    fun aMalformedFrameAfterTheAnswerEndedFailsEvenWhenItsReaderIsLate() {
+        val held = HeldReader(Judged(scripted("trial-after-malformed"), PASSED), 300.milliseconds)
+        assertEquals(TrialOutcome.Died, trial(held).outcome)
+        assertTrue(held.ranOut)
+    }
+
+    @Test
+    fun aFrameCutShortAfterTheAnswerEndedFails() {
+        assertEquals(TrialOutcome.Died, trial("trial-after-truncated").outcome)
+    }
+
+    @Test
+    fun aHelperWhoseOutputIsNotReadToItsEndWithinItsGracefulEndFails() {
+        val report = trial(HeldReader(Judged(scripted("echo"), PASSED), hold = null), limits = limits.copy(gracefulEnd = 1.seconds))
+        assertEquals(TrialOutcome.TimedOut, report.outcome)
+    }
+
+    @Test
+    fun aLateReaderThatReachesTheEndOfTheOutputInTimeStillPasses() {
+        val held = HeldReader(Judged(scripted("echo"), PASSED), 300.milliseconds)
+        assertEquals(TrialReport(TrialOutcome.Started(listOf(ScriptedHelper.TRIAL_SOURCE))), trial(held))
+        assertTrue(held.ranOut)
     }
 
     @Test

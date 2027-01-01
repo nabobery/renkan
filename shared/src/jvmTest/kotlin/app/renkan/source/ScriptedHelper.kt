@@ -45,7 +45,8 @@ import kotlin.system.exitProcess
  * cuts the report and ends the answer, `trial-no-end` sends the report and never ends the answer, `trial-break`
  * sends the report, then a fetch, which no trial may make, then ends the answer, `trial-disconnect` sends the
  * report and exits, and `trial-extra` sends a byte after the report and ends the answer. `trial-early` answers a
- * trial whole as soon as it comes and never reads its code.
+ * trial whole as soon as it comes and never reads its code. `trial-after-malformed` and `trial-after-truncated`
+ * answer the trial whole, then, once asked to end, send a frame of another version or a frame cut short and exit.
  */
 internal object ScriptedHelper {
     /** The source every trial of an `echo` helper finds. */
@@ -181,6 +182,20 @@ internal object ScriptedHelper {
                 takeTrialCode()
                 send(HelperFrame(HelperFrameType.Answer, 0, report + byteArrayOf(7)))
                 send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-after-malformed", "trial-after-truncated" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+                while (reader.next()?.type.let { it != null && it != HelperFrameType.Close }) Unit
+                if (mode == "trial-after-malformed") {
+                    raw(HelperFrameType.Answer.code, 0, 0, version = 2)
+                } else {
+                    raw(HelperFrameType.Answer.code, 0, 100)
+                    output.write(ByteArray(10))
+                    output.flush()
+                }
+                exitProcess(0)
             }
             "trial-early" -> {
                 takeTrial()

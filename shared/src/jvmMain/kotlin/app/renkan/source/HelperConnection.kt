@@ -6,13 +6,29 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.concurrent.thread
+import kotlin.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 
 /** Where a helper's fetches go, which is a [SourceRelay] outside tests. */
 internal interface HelperFetches {
     fun fetch(number: Int, request: ByteArray, line: SourceLine)
     fun abort(number: Int)
+}
+
+/** How the reader of what a helper sent stopped. */
+internal enum class HelperDrain {
+    /** The helper's stream ended between frames, and nothing had ended the connection before. */
+    Whole,
+
+    /** The reader stopped otherwise: within a frame, at a break of the protocol, or once something else ended the connection. */
+    Cut,
+
+    /** The reader had not stopped when the wait for it ended. */
+    Late,
 }
 
 /** What a connection holds at a moment, so tests can see every allowance return. */
@@ -84,6 +100,9 @@ internal class HelperConnection(
     private var queuedFetchBytes = 0
 
     private val hello = CompletableDeferred<Unit>()
+
+    /** Completes once the reader stopped, with whether it found the helper's stream ended whole. */
+    private val readerStopped = CompletableFuture<Boolean>()
 
     private var started = false
 
@@ -175,6 +194,16 @@ internal class HelperConnection(
     /** Ends the connection for [cause]. It does not close the streams, which a blocked thread may hold. */
     fun shutdown(cause: IOException) = fail(cause)
 
+    /**
+     * Waits at most [timeout] for the reader to stop, and says how it did. Only [HelperDrain.Whole] shows that
+     * Renkan judged every frame the helper sent: call it before [shutdown], which stops the reader judging any more.
+     */
+    fun awaitDrained(timeout: Duration): HelperDrain = try {
+        if (readerStopped.get(timeout.inWholeMilliseconds.coerceAtLeast(0), TimeUnit.MILLISECONDS)) HelperDrain.Whole else HelperDrain.Cut
+    } catch (_: TimeoutException) {
+        HelperDrain.Late
+    }
+
     /** Called holding [lock]. Whether call [id] was made, the open being call 0. */
     private fun used(id: Int): Boolean = if (id == 0) opened else id <= usedUpTo || id in usedAbove
 
@@ -230,8 +259,16 @@ internal class HelperConnection(
 
     private fun readAll() {
         val reader = HelperFrameReader(fromHelper, HelperSide.Parent)
+        var whole = false
         try {
-            while (synchronized(lock) { failure == null }) receive(reader.next() ?: throw EOFException("The helper ended."))
+            while (synchronized(lock) { failure == null }) {
+                val frame = reader.next()
+                if (frame == null) {
+                    whole = synchronized(lock) { failure == null }
+                    throw EOFException("The helper ended.")
+                }
+                receive(frame)
+            }
         } catch (failure: IOException) {
             fail(failure)
         } catch (failure: VirtualMachineError) {
@@ -239,6 +276,8 @@ internal class HelperConnection(
         } catch (failure: Throwable) {
             // What a frame calls, such as a fetch, failing in a way nobody expected. Nobody would read the helper otherwise.
             fail(IOException("The helper's frame could not be handled.", failure))
+        } finally {
+            readerStopped.complete(whole)
         }
     }
 
