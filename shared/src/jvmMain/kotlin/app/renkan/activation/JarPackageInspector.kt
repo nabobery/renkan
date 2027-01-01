@@ -37,6 +37,7 @@ internal fun requireJar(condition: Boolean, reason: JarRefusal) {
 
 internal class VerifiedJarEntry(val name: String, private val content: ByteArray) {
     val isClass: Boolean get() = name.endsWith(".class")
+    val size: Int get() = content.size
     fun bytes(): ByteArray = content.copyOf()
 }
 

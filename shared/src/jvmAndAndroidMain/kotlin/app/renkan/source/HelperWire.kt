@@ -21,8 +21,11 @@ internal enum class HelperFrameType(val code: Int, val to: HelperSide, val ids: 
     /** The helper is ready. Its first frame. */
     Hello(1, HelperSide.Parent, 0..0, 0, 0),
 
-    /** Starts the source: its ID and settings, which are no secret. Answered on stream 0. */
-    Open(2, HelperSide.Helper, 0..0, 0, HelperWire.MAX_REQUEST),
+    /**
+     * Starts the source: its ID, its settings, which are no secret, and the manifest of its code, which
+     * [Code] frames carry next. Answered on stream 0.
+     */
+    Open(2, HelperSide.Helper, 0..0, 1, HelperWire.MAX_REQUEST),
 
     /** A [SourceCall] and its argument. */
     Call(3, HelperSide.Helper, 1..Int.MAX_VALUE, 1, HelperWire.MAX_REQUEST),
@@ -56,6 +59,9 @@ internal enum class HelperFrameType(val code: Int, val to: HelperSide, val ids: 
 
     /** The helper should end now. */
     Close(13, HelperSide.Helper, 0..0, 0, 0),
+
+    /** Part of the verified code the open declared, which follows the open before anything else. */
+    Code(14, HelperSide.Helper, 0..0, 1, HelperWire.MAX_DATA),
     ;
 
     companion object {
@@ -63,6 +69,9 @@ internal enum class HelperFrameType(val code: Int, val to: HelperSide, val ids: 
         fun of(code: Int): HelperFrameType? = byCode[code]
     }
 }
+
+/** What an open asks a helper to start. */
+internal class HelperOpen(val sourceId: SourceId, val settings: Map<String, String>, val code: HelperCodeManifest)
 
 internal class HelperFrame(val type: HelperFrameType, val id: Int, val payload: ByteArray = EMPTY) {
     private companion object {
@@ -100,10 +109,14 @@ internal object HelperWire {
         return kind to payload.copyOfRange(1, payload.size)
     }
 
-    /** The open for [settings], or null when its reader would refuse them or they make more than [MAX_REQUEST] bytes, which is known before any are written. */
-    fun open(sourceId: SourceId, settings: Map<String, String>): ByteArray? {
+    /**
+     * The open for [settings] and [code], or null when its reader would refuse them or they make more than
+     * [MAX_REQUEST] bytes, which is known before any are written.
+     */
+    fun open(sourceId: SourceId, settings: Map<String, String>, code: HelperCodeManifest): ByteArray? {
         if (settings.size > MAX_SETTINGS) return null
-        var size = Long.SIZE_BYTES + Int.SIZE_BYTES
+        var size = Long.SIZE_BYTES + Int.SIZE_BYTES + (HelperCodeManifest.size(code.entryClasses) ?: return null)
+        if (size > MAX_REQUEST) return null
         for ((key, value) in settings) {
             if (key.length > SourceWire.MAX_KEY || value.length > SourceWire.MAX_DESCRIPTION) return null
             size += 2 * Int.SIZE_BYTES + (utf8Size(key) ?: return null) + (utf8Size(value) ?: return null)
@@ -115,6 +128,7 @@ internal object HelperWire {
                 text(key)
                 text(value)
             }
+            code.write(this)
         }
     }
 
@@ -136,8 +150,13 @@ internal object HelperWire {
         return size
     }
 
-    fun open(payload: ByteArray): Pair<SourceId, Map<String, String>>? = SourceWire.whole(payload) { input ->
-        input.run { SourceId(readLong()) to each(MAX_SETTINGS) { text(SourceWire.MAX_KEY) to text(SourceWire.MAX_DESCRIPTION) }.toMap() }
+    fun open(payload: ByteArray): HelperOpen? = SourceWire.whole(payload) { input ->
+        input.run {
+            val sourceId = SourceId(readLong())
+            val settings = each(MAX_SETTINGS) { text(SourceWire.MAX_KEY) to text(SourceWire.MAX_DESCRIPTION) }
+            val code = HelperCodeManifest.read(this) ?: throw IOException("The code's manifest is not one a helper accepts.")
+            HelperOpen(sourceId, settings.toMap(), code)
+        }
     }
 
     fun credit(bytes: Int): ByteArray = SourceWire.bytes { writeInt(bytes) }

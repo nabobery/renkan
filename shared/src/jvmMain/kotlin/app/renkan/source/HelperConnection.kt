@@ -53,6 +53,9 @@ internal class HelperConnection(
     private val fetchStreams = HashMap<Int, FetchStream>()
     private var opened = false
 
+    /** The code's frames, which the writer sends right after the open and before anything queued behind it. */
+    private var code: Iterator<ByteArray>? = null
+
     /**
      * Every call ID up to this one counts as used. Those above it that were are in [usedAbove], which
      * stays small as IDs are used in about the order they are taken. An ID taken but never used would
@@ -96,14 +99,20 @@ internal class HelperConnection(
             HelperUsage(calls.size, fetchStreams.size, calls.values.sumOf { it.buffered }, calls.values.sumOf { it.chunkCount }, queuedRequestBytes, queuedFetchBytes, fetchStreams.values.sumOf { it.credit })
         }
 
-    /** Starts the source. Its answer comes on the line returned, and its fetches go to [fetches] from now on. */
-    fun open(sourceId: SourceId, settings: Map<String, String>, fetches: HelperFetches): SourceLine = synchronized(lock) {
+    /**
+     * Starts the source with [code], which is sent once, right after the open and in [HelperFrameType.Code]
+     * frames of its own: it counts against no queue's allowance, since nothing queued behind the open can
+     * be of use before the code. Its answer comes on the line returned, and its fetches go to [fetches] from
+     * now on.
+     */
+    fun open(sourceId: SourceId, settings: Map<String, String>, code: HelperCodeStream, fetches: HelperFetches): SourceLine = synchronized(lock) {
         check(!opened) { "The source was opened already." }
-        val payload = HelperWire.open(sourceId, settings) ?: throw SourceFailure(SourceProblem.TooLarge, "Its settings are too large.")
+        val payload = HelperWire.open(sourceId, settings, code.manifest) ?: throw SourceFailure(SourceProblem.TooLarge, "Its settings or entry classes are too large.")
         usable()
         roomFor(payload)
         this.fetches = fetches
         opened = true
+        this.code = code.frames()
         CallStream(0).also {
             calls[0] = it
             queue(HelperFrame(HelperFrameType.Open, 0, payload))
@@ -275,6 +284,7 @@ internal class HelperConnection(
                     lock.notifyAll()
                 }
                 writer.write(frame)
+                if (frame.type == HelperFrameType.Open) sendCode(writer)
                 if (last) writer.flush()
                 if (frame.type == HelperFrameType.Close) {
                     writer.flush()
@@ -287,6 +297,21 @@ internal class HelperConnection(
         } catch (_: InterruptedException) {
             fail(InterruptedIOException("The writer was interrupted."))
         }
+    }
+
+    /** Called on the writer thread, outside [lock]. Makes each Code frame only as the one before it is written. */
+    private fun sendCode(writer: HelperFrameWriter) {
+        val frames = synchronized(lock) { code.also { code = null } } ?: return
+        while (synchronized(lock) { failure == null }) {
+            val next = try {
+                if (!frames.hasNext()) break
+                frames.next()
+            } catch (failure: RuntimeException) {
+                throw IOException("The extension's code could not be sent.", failure)
+            }
+            writer.write(HelperFrame(HelperFrameType.Code, 0, next))
+        }
+        writer.flush()
     }
 
     /** Waits on [lock], which the caller holds. */

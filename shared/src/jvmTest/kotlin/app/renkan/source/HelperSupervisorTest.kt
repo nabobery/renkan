@@ -85,7 +85,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
      */
     private suspend fun HelperSupervisor.started(open: Boolean = true): DesktopGuest = start().also { guest ->
         guests += guest
-        if (open) guest.open(SourceId(1), emptyMap(), SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) }))
+        if (open) guest.open(SourceId(1), emptyMap(), TestCode.jar(), SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) }))
     }
 
     private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking {
@@ -102,7 +102,7 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     }
 
     private suspend fun DesktopGuest.relay(callTimeout: Duration = 20.seconds): SourceRelay = SourceRelay(this, broker(maxBody = 8_000_000), callTimeout, imageDeadline = { delay(it) }).also { relay ->
-        relay.awaitOpen(open(SourceId(1), mapOf("lang" to "en"), relay), 20.seconds)
+        relay.awaitOpen(open(SourceId(1), mapOf("lang" to "en"), TestCode.jar(), relay), 20.seconds)
     }
 
     private fun body(size: Int) = ByteArray(size) { (it * 31 + size).toByte() }
@@ -372,6 +372,46 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
             held.countDown()
             blockers.joinAll()
         }
+    }
+
+    @Test
+    fun theVerifiedCodeReachesTheHelperWholeInFramesAlone() = test {
+        val guest = HelperSupervisor(Scripted("code"), limits).started(open = false)
+        val resource = body(3 * HelperWire.MAX_DATA + 11)
+        val jar = TestCode.jar("AndroidManifest.xml" to byteArrayOf(1), "r/連.bin" to resource)
+        val relay = SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) })
+        relay.awaitOpen(guest.open(SourceId(1), emptyMap(), jar, relay), 20.seconds)
+        // The helper answers with what it received, which only the Code frames carried.
+        assertContentEquals(TestCode.summary(jar), guest.echo(1, byteArrayOf()))
+        assertFalse(guest.died)
+    }
+
+    @Test
+    fun codeAHelperWouldRefuseIsNeverSentAndTheEpochRunsOn() = test {
+        val guest = HelperSupervisor(Scripted("code"), limits).started(open = false)
+        val relay = SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) })
+        val tooMany = TestCode.jar(*Array(HelperCode.MAX_ENTRIES) { "r/$it" to ByteArray(0) })
+        assertEquals(SourceProblem.TooLarge, assertFailsWith<SourceFailure> { guest.open(SourceId(1), emptyMap(), tooMany, relay) }.problem)
+        val half = ByteArray(HelperCode.MAX_CONTENT / 2)
+        val tooLarge = TestCode.jar("r/a" to half, "r/b" to half)
+        assertEquals(SourceProblem.TooLarge, assertFailsWith<SourceFailure> { guest.open(SourceId(1), emptyMap(), tooLarge, relay) }.problem)
+        assertEquals(0, guest.usage.queuedRequestBytes)
+
+        relay.awaitOpen(guest.open(SourceId(1), emptyMap(), TestCode.jar(), relay), 20.seconds)
+        assertContentEquals(TestCode.summary(TestCode.jar()), guest.echo(1, byteArrayOf()))
+    }
+
+    @Test
+    fun aHelperThatStopsReadingItsCodeIsEndedByTheOpensWatchdog() = test {
+        val supervisor = HelperSupervisor(Scripted("silent"), limits.copy(call = 300.milliseconds))
+        val guest = supervisor.started(open = false)
+        val part = ByteArray(1024 * 1024)
+        val jar = TestCode.jar(*Array(8) { "r/$it" to part })
+        guest.open(SourceId(1), emptyMap(), jar, SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) }))
+        // The pipe fills long before the code is sent, and only the open's watchdog ends the helper.
+        assertEndedAndGone(guest)
+        assertIs<HelperProtocolException>(guest.endedBecause)
+        assertNull(supervisor.unconfirmedHelper)
     }
 
     @Test
