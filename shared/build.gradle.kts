@@ -150,6 +150,23 @@ tasks.withType<Test>().configureEach {
     maxParallelForks = testForks.get()
 }
 
+// One shard of jvmTest: -Prenkan.jvmTestOnly=<file> runs only the classes the file lists, and
+// -Prenkan.jvmTestExcept=<file> every other class. The file names one class per line, relative to the root.
+val jvmTestShard = listOf("renkan.jvmTestOnly", "renkan.jvmTestExcept")
+    .mapNotNull { property -> providers.gradleProperty(property).orNull?.let { property to it } }
+if (jvmTestShard.isNotEmpty()) {
+    require(jvmTestShard.size == 1) { "Pass renkan.jvmTestOnly or renkan.jvmTestExcept, not both" }
+    val (property, path) = jvmTestShard.single()
+    val classes = providers.fileContents(rootProject.layout.projectDirectory.file(path)).asText.get().lines()
+        .map(String::trim).filter { it.isNotEmpty() && !it.startsWith("#") }
+    require(classes.isNotEmpty()) { "$path names no test classes" }
+    tasks.named<Test>("jvmTest") {
+        filter {
+            classes.forEach { if (property == "renkan.jvmTestOnly") includeTestsMatching(it) else excludeTestsMatching(it) }
+        }
+    }
+}
+
 // A local copy of a published catalog index and its independently extracted source IDs, replayed
 // by PinnedCatalogTest on the JVM and the Android host. The files are inputs, so changing them reruns the tests.
 listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
