@@ -44,7 +44,7 @@ No other build ran on the machine during the kept runs. An earlier emulator matr
 
 The gates are experiment thresholds, not observed limits or promises. The 2 s timings and the 20,000 chapter size are provisional development targets, not device limits. A boundary holds when it has at least five fresh passing runs and no failures, and when every passing run holds every gate:
 
-- the write, competing save, post-commit publication wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s
+- the write, competing save, reading-place save, post-commit publication wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s. The competing save is a category save that stands in for a reader's. The reading-place save is the reader's own, and only runs from after it was added record it
 - a reopen and a rescan with nothing connected take at most 5 s
 - the Java peak, less the unused allocations, leaves 20% of the class free
 - free space on the database's volume is at least 1.25 times the database's growth plus 32 MiB
@@ -428,7 +428,12 @@ These limits were measured through the harness, which hands the backup over dire
 
 The native reserve is applied as an admission check. `NativeRoom` asks how much memory the system can still give before it reports low memory. On Android, `androidNativeRoom` reads that from `ActivityManager.MemoryInfo` as `availMem` less `threshold`, and as nothing while `lowMemory` holds. An unknown or failed reading refuses. The capacity harness's `nativeHeadroom` gate still reads `undefined`. Nothing on a device has checked the Android reading.
 
-**Pending: the write target.** The 2 s target is unchanged. Whether phones keep it, or move to about 5 s, is undecided. The cap follows the 2 s target. At about 5 s, 20,000 chapters would still fail: the slowest merge wrote in 5,620 ms and the longest competing save waited 5,807 ms. Raising the cap needs that decision, or a shorter write.
+**Decided: the write target.** The encoded limits stay as they are until the phone is measured again: 2 s and 1,000 chapters. The measured figures so far: the slowest 20,000 chapter merge wrote in 5,620 ms and the longest competing save, the category save that stands in for a reader's, waited 5,807 ms. The plan:
+
+1. After statement reuse ([#234](https://github.com/nabobery/renkan/pull/234)), measure the phone again at 1,000, 5,000, 10,000 and 20,000 chapters, in all four shapes, five runs each. Each run times a real reading-place save made during the write, `readingPlaceSave`, beside the category save proxy, `competingSave`, as the [harness guide](../../tools/capacity/README.md) describes.
+2. If 20,000 chapters passes 2 s, raise the cap to 20,000.
+3. Otherwise, a fresh restore into an empty library gets about 5 s and a cap of 20,000, because no reading-place save can wait behind it: the library has no chapter until the restore commits. A merge keeps 2 s, with the largest measured cap that passes.
+4. The write stays one transaction. It isn't split to shorten it.
 
 The limits rest on one phone with a 256 MiB class, as the [list below](#still-needed-from-a-physical-device) explains.
 
@@ -491,7 +496,8 @@ remainder took 48–60%, preparing 23–31% and stepping 12–15%. The repeat ac
 chapters says preparation is the largest cost the change
 could remove. [Statement reuse](#statement-reuse) now removes it, keeping row checks, receipts and
 the single atomic write. It has been measured on the desktop only, and the phone needs its own
-batches again. The 2 s target is still undecided. Android restore and merge remain unavailable.
+batches again. The 2 s target and the 1,000 chapter cap stand until then, as [the decision above](#android-limits-encoded-but-off)
+records. Android restore and merge remain unavailable.
 
 In every 20,000 chapter diagnostic run on the phone, the highest pager cache sample was
 2,111,975 bytes during both the write and the first listing. At 1,000 chapters the highest

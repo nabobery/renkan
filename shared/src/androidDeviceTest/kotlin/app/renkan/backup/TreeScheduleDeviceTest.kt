@@ -108,14 +108,14 @@ class TreeScheduleDeviceTest {
                 assertEquals(CopyResult.NotDue, schedule.onForeground(source))
                 now += day
                 source.write { it.markRead(chapter.chapterId, chapter.manifestRevisionId, 0) }
-                assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(source))
+                assertEquals(CopyResult.Saved, schedule.onForeground(source))
                 val lastSuccess = now
                 grants.releaseWrite(reference)
                 now += day
                 assertEquals(CopyResult.LostAccess, schedule.onForeground(source))
                 assertEquals(lastSuccess, assertNotNull(schedule.status()).lastSuccess)
                 assertEquals(first, schedule.discover(reference).scheduled.getValue(id).last())
-                Log.i("TreeScheduleTest", "One catch-up, cleanup incomplete, lost write access, first copy intact")
+                Log.i("TreeScheduleTest", "One catch-up, every copy kept, lost write access, first copy intact")
                 source.backupSnapshot(limits.snapshot)
             }
 

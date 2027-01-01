@@ -234,7 +234,7 @@ internal class TreeScheduledBackups(
 
     /** Only encrypted schedules may name a secret, and they must name a valid one. */
     private fun owner(settings: Properties): DailyStatus? = try {
-        settings.statusOfSchedule()?.takeIf { status -> status.encrypted == (status.secretId?.let(::Sha256) != null) }
+        settings.treeStatus()?.takeIf { status -> status.encrypted == (status.secretId?.let(::Sha256) != null) }
     } catch (_: RuntimeException) {
         null
     }
@@ -322,7 +322,11 @@ internal class TreeScheduledBackups(
             state.copy(
                 schedule = describe(read),
                 manualCleanup = read.room.cleanup(),
-                problem = state.problem.takeUnless { it == ScheduleProblem.SettingsUnreadable },
+                // A refusal while a copy was checked holds only until that check ends.
+                problem = state.problem.takeUnless {
+                    it == ScheduleProblem.SettingsUnreadable || (it == ScheduleProblem.CopyUnfinished && !schedule.writing)
+                },
+                forgetUnfinished = state.forgetUnfinished.takeIf { read.schedule.unfinished },
             ).noticed(state)
         }
     }
@@ -502,7 +506,8 @@ internal class TreeScheduledBackups(
 
     /**
      * Stops the timer, checks an attempt left unfinished, then saves that the schedule is off before its secret is removed.
-     * The schedule stays on while an unfinished copy can't be checked, as [ScheduledBackups.turnOff] says.
+     * While an unfinished copy can't be checked, the schedule stays on and [ScheduleState.forgetUnfinished] asks whether
+     * to forget it, as [ScheduledBackups.turnOff] says.
      */
     override fun turnOff() = background {
         changes.withLock {
@@ -510,26 +515,67 @@ internal class TreeScheduledBackups(
             if (!shown.scheduled) return@background
             stopTimer()
             choosing++
-            mutableState.update { it.copy(working = true, problem = null) }
+            mutableState.update { it.copy(working = true, problem = null, forgetUnfinished = null) }
             // A copy that started, or holds the lock to start, finishes or declines before the schedule is checked.
             access.operations.withLock {}
             val problem = try {
+                // A folder or key read as missing can be a temporary failure, so only the person lets the copy go.
+                checkUnfinished()?.let { copy ->
+                    // Asked before the timer starts again, so that a reading which finds the copy checked drops it.
+                    mutableState.update { it.copy(forgetUnfinished = copy) }
+                    keepOn()
+                    return@background mutableState.update { it.copy(working = false) }
+                }
                 stop()
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 ScheduleProblem.SettingsFailed
             }
             if (problem == null) return@background showOff()
-            val tree = readSettings().getOrNull()?.getProperty("tree")
-            if (tree != null) {
-                start(tree)
-            } else {
-                // Whether the schedule is off isn't known: it stays shown, its timer reads the records before a copy, and
-                // they are read again, and a turn-off saved again, when a window is shown or foreground runs.
-                settingsUnknown = true
-                startTimer()
-            }
+            keepOn()
             refuse(problem)
+        }
+    }
+
+    override fun forgetUnfinished(copy: UnfinishedCopy) = background {
+        changes.withLock {
+            val shown = mutableState.value
+            if (!shown.scheduled || shown.forgetUnfinished != copy) return@background
+            // A copy being made or checked now can finish or replace the attempt, so the answer waits for it to end. The
+            // refusal is shown only while that check still runs, since a reading after it clears the refusal.
+            if (schedule.writing) {
+                return@background mutableState.update { if (schedule.writing) it.copy(problem = ScheduleProblem.CopyUnfinished) else it }
+            }
+            stopTimer()
+            choosing++
+            mutableState.update { it.copy(working = true, problem = null) }
+            val problem = try {
+                stop(abandoning = copy)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                ScheduleProblem.SettingsFailed
+            }
+            if (problem == null) return@background showOff()
+            mutableState.update { it.copy(forgetUnfinished = null) }
+            keepOn()
+            refuse(problem)
+        }
+    }
+
+    override fun keepChecking() = background {
+        changes.withLock { mutableState.update { it.copy(forgetUnfinished = null) } }
+    }
+
+    /** Shows the schedule again, with its timer, after it stayed on. */
+    private suspend fun keepOn() {
+        val tree = readSettings().getOrNull()?.getProperty("tree")
+        if (tree != null) {
+            start(tree)
+        } else {
+            // Whether the schedule is off isn't known: it stays shown, its timer reads the records before a copy, and
+            // they are read again, and a turn-off saved again, when a window is shown or foreground runs.
+            settingsUnknown = true
+            startTimer()
         }
     }
 
@@ -538,7 +584,7 @@ internal class TreeScheduledBackups(
         mutableState.update {
             it.copy(
                 folder = null, scheduled = false, schedule = null, working = false, problem = null, notice = null,
-                manualCleanup = ManualCleanup.Normal,
+                manualCleanup = ManualCleanup.Normal, forgetUnfinished = null,
             )
         }
     }
@@ -552,24 +598,43 @@ internal class TreeScheduledBackups(
         }
     }
 
-    private suspend fun stop(): ScheduleProblem? {
+    /**
+     * Checks a copy the records leave unfinished and returns the question turning off asks while one still is. Throws
+     * when the records can't be read or name no well-formed schedule.
+     */
+    private suspend fun checkUnfinished(): UnfinishedCopy? {
+        val settings = withContext(Dispatchers.IO) { access.journal.read() } ?: return null
+        checkNotNull(owner(settings))
+        if (settings.unfinishedAttempt() == null) return null
+        report(epoch, schedule.onForeground(library.openDatabase()))
+        val after = withContext(Dispatchers.IO) { access.journal.read() } ?: return null
+        val status = checkNotNull(owner(after))
+        val attempt = after.unfinishedAttempt() ?: return null
+        return UnfinishedCopy(encrypted = status.encrypted, attempt = attempt)
+    }
+
+    /**
+     * Saves that the schedule is off, then removes its secret. With [abandoning], the unfinished copy it names is
+     * forgotten, and only while the records still name it. Its file stays in the folder.
+     */
+    private suspend fun stop(abandoning: UnfinishedCopy? = null): ScheduleProblem? {
         val settings = withContext(Dispatchers.IO) { access.journal.read() }
         val current = settings?.let { owner(it) ?: return ScheduleProblem.SettingsFailed }
-        if (current?.unfinished == true) {
-            val result = schedule.onForeground(library.openDatabase())
-            report(epoch, result)
-            // A folder or key read as missing can be a temporary failure, so it never lets the copy go.
-            if (schedule.status()?.unfinished == true) return ScheduleProblem.CopyUnfinished
-        }
+        if (abandoning != null && settings?.unfinishedAttempt() != abandoning.attempt) return ScheduleProblem.UnfinishedCopyChanged
         val name = current?.secretId?.let(::keyName)
         if (name != null && !withContext(Dispatchers.IO) { removals.record(name) }) return ScheduleProblem.SettingsFailed
+        val disable: suspend () -> Unit = if (abandoning == null) ({ schedule.disable() }) else ({ schedule.abandon(abandoning.attempt) })
         try {
-            schedule.disable()
+            disable()
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
+            if (failure is UnfinishedCopyChanged) {
+                if (name != null) withContext(Dispatchers.IO) { removals.drop(name) }
+                return ScheduleProblem.UnfinishedCopyChanged
+            }
             // A failed save can be readable before it lasts, so only a save that returns lets the secret go.
             val saved = try {
-                schedule.disable()
+                disable()
                 true
             } catch (again: Exception) {
                 if (again is CancellationException) throw again

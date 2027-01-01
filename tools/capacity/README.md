@@ -180,17 +180,22 @@ cold run is recorded as that same `refusedByPreviewLimits` refusal with no timin
 
 | Scenario | What it does | What it costs |
 | --- | --- | --- |
-| `restore` | Imports a generated backup into an empty library, with a save and a listing asked for during the write | The import's one transaction, what those competing requests wait, the first listing after the commit, a bookmark's relist, a rescan, a reopen, and both checks |
-| `merge` | Imports a tenth of the same library, then compares and merges the rest | The merge transaction, first listing, comparison usage, both shares, the merge reservation peak, local chapter setup, mixed and local-only rescans, control setup, reopen, integrity and foreign-key checks |
+| `restore` | Imports a generated backup into an empty library, with a category save, a reading-place save and a listing asked for during the write | The import's one transaction, what those competing requests wait, the first listing after the commit, a bookmark's relist, a rescan, a reopen, and both checks |
+| `merge` | Imports a tenth of the same library, then compares and merges the rest, with a reading-place save asked for during the write | The merge transaction, what the reading-place save waits, first listing, comparison usage, both shares, the merge reservation peak, local chapter setup, mixed and local-only rescans, control setup, reopen, integrity and foreign-key checks |
 | `rollback` | Fails the write once the file cannot grow, then applies the same backup where it can | That nothing was left behind, and that the retry works |
 | `cold` | Opens a library that an earlier `restore` made, in a process of its own | A cold start |
 | `noCapacity` | Refuses the file before writing anything | That the refusal comes before the write |
 | `overCap` | Passes the chapter cap by one | That the capacity refuses before the write |
 
-The two requests asked for during an import's write are issued from inside the write, on the writing
+The requests asked for during an import's write are issued from inside the write, on the writing
 thread, so that each is measured from where it was asked and not from where dispatch happened to start it.
+`competingSave` is a proxy: it makes a category and waits until the listing shows it. `readingPlaceSave`
+times the save a reader makes, `LibraryDatabase.saveReadingPosition`, from the ask until its own write
+returns. A merge saves a place in the first of its local chapters and checks that it was stored. A fresh
+restore writes into an empty library, so the same save waits its turn and then finds no chapter, and the run
+checks that it found none.
 The `postCommitPublication` wait ends at the first newer listing seen after commit, regardless of which request published it. It runs from the request during the write, so includes the remaining write time. Older results name this same observation `competingListing`, which the summary also accepts. A run
-checks that both requests began inside the write, and fails when either began after it.
+checks that every request began inside the write, and fails when one began after it.
 
 Every run states the two shares of its budget: `previewShareBytes`, which the decoded file and a fresh
 restore reserve from, and `mergeShareBytes`, which the comparisons of a merge reserve from. A run that
@@ -235,7 +240,7 @@ what the harness measured, not what the app promises.
 
 | Gate | Bound |
 | --- | --- |
-| Transaction, competing save, post-commit publication, first listing | 2000 ms |
+| Transaction, competing save (a proxy), reading-place save, post-commit publication, first listing | 2000 ms |
 | Bookmark relist | 1000 ms |
 | Cold start, disconnected rescan | 5000 ms |
 | Passing runs | at least 5 distinct runs passed, and every run that was performed passed |

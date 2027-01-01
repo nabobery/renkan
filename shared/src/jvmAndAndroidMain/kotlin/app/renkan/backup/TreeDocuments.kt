@@ -19,7 +19,6 @@ internal interface TreeDocuments {
     fun create(name: String): String
     fun output(id: String): OutputStream
     fun input(id: String): InputStream
-    fun deleteIfUnchanged(id: String, digest: String): Boolean
 }
 
 /** Thrown by [TreeDocuments] when the provider says the folder itself no longer exists, not that it is out of reach for now. */
@@ -115,11 +114,6 @@ internal class TreeFolder(
         false
     } catch (_: FileNotFoundException) {
         false
-    }
-
-    fun remove(copy: TreeCopy): Boolean {
-        calls.checkpoint()
-        return documents.deleteIfUnchanged(copy.id, copy.digest)
     }
 
     fun scan(): TreeScan {

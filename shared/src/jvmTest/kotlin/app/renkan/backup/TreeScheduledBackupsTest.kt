@@ -10,6 +10,7 @@ import app.renkan.library.storage.SnapshotLimits
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.singleChapterEdition
 import app.renkan.reader.ResourceBudget
+import app.renkan.testing.Gate
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -25,6 +26,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -89,10 +92,11 @@ class TreeScheduledBackupsTest {
                 synchronized(this@Documents) { bytes[id] = toByteArray() }
             }
         }
-        override fun input(id: String): InputStream = synchronized(this) { bytes[id] }?.inputStream() ?: throw FileNotFoundException()
-
-        // As on Android's document providers, nothing can be deleted only while it still matches.
-        override fun deleteIfUnchanged(id: String, digest: String) = false
+        @Volatile var onRead: () -> Unit = {}
+        override fun input(id: String): InputStream {
+            onRead()
+            return synchronized(this) { bytes[id] }?.inputStream() ?: throw FileNotFoundException()
+        }
     }
 
     /** A dedicated in-memory store that never holds a real credential. */
@@ -400,7 +404,7 @@ class TreeScheduledBackupsTest {
             }
             val full = settled(backups) { it.manualCleanup == ManualCleanup.Blocked }
             assertEquals(true, full.schedule!!.beyondTarget)
-            assertEquals(CopyOutcome.CleanupIncomplete, full.schedule!!.latest)
+            assertEquals(CopyOutcome.Saved, full.schedule!!.latest)
             assertEquals(now, full.schedule!!.lastSuccess!!.epochMillis)
             val lastSaved = now
 
@@ -424,7 +428,7 @@ class TreeScheduledBackupsTest {
             visible.value = true
             val resumed = settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }
             assertNull(resumed.schedule!!.limit)
-            assertEquals(CopyOutcome.CleanupIncomplete, resumed.schedule!!.latest)
+            assertEquals(CopyOutcome.Saved, resumed.schedule!!.latest)
             assertEquals(true, resumed.schedule!!.beyondTarget)
             assertEquals(capacity.maxFiles + 1, documents.created)
             val scan = checkNotNull(opened.library.backupTrees).journal.read()!!
@@ -810,9 +814,13 @@ class TreeScheduledBackupsTest {
                 records
             }
             backups.turnOff()
-            val blocked = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+            val blocked = settled(backups) { it.forgetUnfinished != null && !it.working }
+            assertNull(blocked.problem)
             assertEquals(CopyOutcome.LostAccess, blocked.schedule?.latest)
             assertTrue(blocked.schedule!!.unfinished)
+            assertTrue(blocked.needsFolderAccess)
+            backups.keepChecking()
+            settled(backups) { it.forgetUnfinished == null }
             backups.chooseFolder()
             trees.answer(1, "content://other/backups")
             settled(backups) { !it.working && it.problem == ScheduleProblem.RestoreAccessFailed }
@@ -913,9 +921,11 @@ class TreeScheduledBackupsTest {
      * Turns the saved copy of run 1 back into an attempt that was never checked, keeping the last success. [also] runs
      * under the same lock, so no copy or check sees one change without the other.
      */
-    private suspend fun Opened.leaveRunOneUnfinished(path: String, also: () -> Unit = {}) {
-        val journal = TreeJournal(Path.of("$path.backup-tree"))
-        checkNotNull(library.backupTrees).operations.withLock {
+    private suspend fun Opened.leaveRunOneUnfinished(path: String, also: () -> Unit = {}) =
+        leaveRunOneUnfinished(TreeJournal(Path.of("$path.backup-tree")), checkNotNull(library.backupTrees).operations, also)
+
+    private suspend fun leaveRunOneUnfinished(journal: TreeJournal, operations: Mutex = Mutex(), also: () -> Unit = {}) {
+        operations.withLock {
             val records = checkNotNull(journal.read())
             for ((field, saved) in mapOf("attempt" to "id", "time" to "time", "expected" to "digest", "document" to "owned")) {
                 records[field] = checkNotNull(records.remove("$saved.1"))
@@ -926,7 +936,7 @@ class TreeScheduledBackupsTest {
     }
 
     @Test
-    fun aFolderReadAsGoneKeepsItsUnfinishedCopyAndTheScheduleUntilTheCopyIsChecked() = libraryTest { path ->
+    fun aFolderReadAsGoneKeepsItsUnfinishedCopyAndTheScheduleUntilTheCopyIsCheckedOrForgotten() = libraryTest { path ->
         val opened = open(path)
         val backups = opened.backups
         try {
@@ -945,7 +955,7 @@ class TreeScheduledBackupsTest {
             visible.value = false
             opened.leaveRunOneUnfinished(path)
             backups.turnOff()
-            val refused = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+            val refused = settled(backups) { it.forgetUnfinished != null && !it.working }
             assertTrue(refused.scheduled)
             assertEquals(CopyOutcome.FolderGone, refused.schedule?.latest)
             assertTrue(refused.schedule!!.unfinished)
@@ -990,7 +1000,7 @@ class TreeScheduledBackupsTest {
             visible.value = false
             opened.leaveRunOneUnfinished(path)
             backups.turnOff()
-            val refused = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+            val refused = settled(backups) { it.forgetUnfinished != null && !it.working }
             assertTrue(refused.scheduled)
             assertEquals(CopyOutcome.KeyLost, refused.schedule?.latest)
             assertTrue(refused.schedule!!.unfinished)
@@ -1003,6 +1013,228 @@ class TreeScheduledBackupsTest {
             assertNull(off.problem)
             assertTrue(keys.saved.isEmpty())
             assertEquals(setOf("1"), documents.bytes.keys)
+        } finally {
+            opened.close()
+        }
+    }
+
+    /** Makes the unfinished copy of run 1 fail its check in one of the ways [turnOff][TreeScheduledBackups.turnOff] can meet. */
+    private enum class Failing(val outcome: CopyOutcome) {
+        Access(CopyOutcome.LostAccess),
+        Folder(CopyOutcome.FolderGone),
+        Key(CopyOutcome.KeyLost),
+        Store(CopyOutcome.KeyUnavailable),
+        Listing(CopyOutcome.Failed),
+    }
+
+    private fun Failing.fail(on: Boolean) {
+        when (this) {
+            Failing.Access -> if (on) {
+                grants.reads.clear()
+                grants.writes.clear()
+            }
+            Failing.Folder -> documents.gone = on
+            Failing.Key -> if (on) keys.saved.clear()
+            Failing.Store -> keys.failLoad = on
+            Failing.Listing -> documents.unlistable = on
+        }
+    }
+
+    @Test
+    fun turningOffAsksBeforeItForgetsAnUnfinishedCopyWhateverItsCheckMeets() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        val journal = TreeJournal(Path.of("$path.backup-tree"))
+        try {
+            for (failing in Failing.entries) {
+                opened.setUp(encrypted = true)
+                visible.value = true
+                settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+                visible.value = false
+                val document = synchronized(documents) { documents.bytes.keys.last() }
+                opened.leaveRunOneUnfinished(path) { failing.fail(on = true) }
+                backups.turnOff()
+                val asked = settled(backups) { it.forgetUnfinished != null && !it.working }
+                assertEquals(failing.outcome, asked.schedule?.latest, "$failing")
+                assertTrue(asked.scheduled)
+                assertNull(asked.problem)
+                val copy = asked.forgetUnfinished!!
+                assertTrue(copy.encrypted)
+
+                backups.forgetUnfinished(copy)
+                val off = settled(backups) { !it.scheduled && !it.working }
+                assertNull(off.problem)
+                assertNull(off.forgetUnfinished)
+                assertNull(journal.read())
+                assertTrue(keys.saved.isEmpty())
+                assertTrue(grants.writes.isEmpty())
+                assertTrue(document in synchronized(documents) { documents.bytes.keys })
+                failing.fail(on = false)
+            }
+            assertEquals(Failing.entries.size, documents.created)
+        } finally {
+            opened.close()
+        }
+    }
+
+    /** The schedule's records at [path], as the library keeps them, with each save they return from in [saved]. */
+    private class WatchedJournal(path: Path) : TreeJournal(path) {
+        val saved = MutableStateFlow<Properties?>(null)
+
+        override fun save(settings: Properties) {
+            super.save(settings)
+            saved.value = settings.clone() as Properties
+        }
+    }
+
+    @Test
+    fun aVerifiedCopyLeftWithItsCleanupReadsAsSavedOnceTheKeyCantBeRead() = libraryTest { path ->
+        val journal = WatchedJournal(Path.of("$path.backup-tree"))
+        val operations = Mutex()
+        val opened = open(path, journal = journal, operations = operations)
+        val backups = opened.backups
+        try {
+            opened.setUp(encrypted = true)
+            visible.value = true
+            val saved = settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            visible.value = false
+            // Records as an earlier version left them when the app stopped after a verified copy, before its cleanup.
+            operations.withLock { journal.save(checkNotNull(journal.read()).apply { setProperty("pruning", Uuid.random().toString()) }) }
+            keys.failLoad = true
+            now += day / 2
+            visible.value = true
+            val cleared = withTimeoutOrNull(10_000) { journal.saved.first { it != null && !it.containsKey("pruning") } }
+                ?: throw AssertionError("Still ${journal.read()}")
+            assertEquals(CopyResult.Saved.name, cleared.getProperty("result"))
+            // A change of the target reads the records and lists the folder again after the check.
+            backups.keep(3)
+            val checked = settled(backups) { it.schedule?.kept == 3 && !it.working }
+            assertEquals(CopyOutcome.Saved, checked.schedule?.latest)
+            assertEquals(saved.schedule?.lastSuccess, checked.schedule?.lastSuccess)
+            assertEquals(false, checked.schedule?.unfinished)
+            assertNull(checked.notice)
+            assertNull(checked.problem)
+
+            backups.turnOff()
+            val off = settled(backups) { !it.scheduled && !it.working }
+            assertNull(off.forgetUnfinished)
+            assertNull(off.problem)
+            assertNull(journal.read())
+            assertEquals(setOf("1"), synchronized(documents) { documents.bytes.keys })
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
+    fun anAnswerForAnEarlierAttemptOrScheduleForgetsNothing() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        val journal = TreeJournal(Path.of("$path.backup-tree"))
+        val operations = checkNotNull(opened.library.backupTrees).operations
+        try {
+            opened.setUp(encrypted = true)
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            visible.value = false
+            val secret = keys.saved.toMap()
+            opened.leaveRunOneUnfinished(path) { documents.gone = true }
+            backups.turnOff()
+            val first = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
+
+            // A newer attempt replaces the one the question named before the answer arrives.
+            val newer = operations.withLock {
+                checkNotNull(journal.read()).apply { setProperty("attempt", Uuid.random().toString()) }.also(journal::save)
+            }
+            backups.forgetUnfinished(first)
+            val refused = settled(backups) { it.problem == ScheduleProblem.UnfinishedCopyChanged && !it.working }
+            assertTrue(refused.scheduled)
+            assertNull(refused.forgetUnfinished)
+            assertEquals(newer.getProperty("attempt"), journal.read()?.getProperty("attempt"))
+            assertEquals(secret, keys.saved)
+
+            backups.turnOff()
+            val second = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
+            // Another schedule replaces this one, with an unfinished attempt of the same id.
+            operations.withLock {
+                journal.save(checkNotNull(journal.read()).apply { setProperty("schedule", Uuid.random().toString()) })
+            }
+            backups.forgetUnfinished(second)
+            settled(backups) { it.problem == ScheduleProblem.UnfinishedCopyChanged && !it.working }
+            assertEquals(newer.getProperty("attempt"), journal.read()?.getProperty("attempt"))
+            assertTrue(journal.read()?.getProperty("schedule") != newer.getProperty("schedule"))
+            assertEquals(secret, keys.saved)
+            assertEquals(setOf("1"), synchronized(documents) { documents.bytes.keys })
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
+    fun anAnswerWhileACopyIsCheckedIsRefusedAndTheCheckDecides() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        try {
+            opened.setUp()
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            visible.value = false
+            opened.leaveRunOneUnfinished(path) { documents.gone = true }
+            backups.turnOff()
+            val copy = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
+
+            val reading = CompletableDeferred<Unit>()
+            val release = Gate("the check's read")
+            documents.onRead = {
+                reading.complete(Unit)
+                release.pass(10.seconds)
+            }
+            documents.gone = false
+            visible.value = true
+            try {
+                withTimeout(10_000) { reading.await() }
+                backups.forgetUnfinished(copy)
+                val refused = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+                assertTrue(refused.scheduled)
+                assertEquals(copy, refused.forgetUnfinished)
+            } finally {
+                documents.onRead = {}
+                release.release()
+            }
+            release.open()
+            val checked = settled(backups) { it.schedule?.unfinished == false }
+            assertNull(checked.forgetUnfinished)
+            assertNull(checked.problem)
+            assertTrue(checked.scheduled)
+            assertEquals(CopyOutcome.Interrupted, checked.schedule?.latest)
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
+    fun forgettingAnUnfinishedCopyRemovesTheSecretOnlyOnceTheScheduleIsSavedAsOff() = libraryTest { path ->
+        val journal = BreakingJournal(Path.of("$path.backup-tree")).apply { commits = false }
+        val operations = Mutex()
+        val opened = open(path, journal = journal, operations = operations)
+        val backups = opened.backups
+        try {
+            opened.setUp(encrypted = true)
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            visible.value = false
+            leaveRunOneUnfinished(journal, operations) { documents.gone = true }
+            backups.turnOff()
+            val copy = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
+            val recordsAtRemoval = CopyOnWriteArrayList<Properties?>()
+            keys.onDelete = { recordsAtRemoval += journal.read() ?: Properties() }
+            // The first save of the off records fails without lasting. Only the save after it lets the secret go.
+            journal.failures = 1
+            backups.forgetUnfinished(copy)
+            settled(backups) { !it.scheduled && !it.working }
+            assertEquals(0, journal.failures)
+            assertEquals(listOf(Properties()), recordsAtRemoval.toList())
+            assertTrue(keys.saved.isEmpty())
         } finally {
             opened.close()
         }
