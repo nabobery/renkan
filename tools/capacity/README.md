@@ -74,6 +74,13 @@ Run `aapt dump xmltree "$apk" AndroidManifest.xml` from your SDK build tools. Ch
 Check that the package list is empty and the serial matches the designated device.
 Stop if any check fails. Start a fresh batch and run one restore.
 
+Measure only while the phone is otherwise quiet. Before each attempt, check that its screen is off,
+with `dumpsys power` reporting an `mWakefulness` other than `Awake`, and that its CPU was at most
+about 15% busy over 3 s, from two readings of the first line of `/proc/stat`. On the phone measured,
+runs with the screen on took up to 14 times as long. Before each batch, record the battery level
+and charging state from `dumpsys battery`, the thermal status from `dumpsys thermalservice` and the
+free space on `/data`. Stop at thermal status 3 or above.
+
 ```sh
 batch=lab-a-01
 out=shared/build/capacity/$batch

@@ -1,6 +1,6 @@
 # Restore and merge capacity
 
-This records what restoring and merging a backup cost on generated libraries, and proposes the most each platform and heap class should admit. The desktop app restores and merges within the [limits below](#desktop-limits-in-use). Android offers neither yet: [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) keeps merging unavailable there until a phone limit is set. One phone has been measured, below.
+This records what restoring and merging a backup cost on generated libraries, and proposes the most each platform and heap class should admit. The desktop app restores and merges within the [limits below](#desktop-limits-in-use). Android offers neither yet: its [limits](#android-limits-encoded-but-off) are encoded but unused, and [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) keeps merging unavailable there. One phone has been measured, below.
 
 The harness is in `shared/src/capacityTest`, and the scripts that run it are in [`tools/capacity`](../../tools/capacity/README.md). Each run drives the real `LibraryController` and `RestoreController` through a generated Mihon backup, in a fresh process with fresh data. The raw results stay under `shared/build/capacity/`. No backup, library or path is committed.
 
@@ -261,7 +261,7 @@ One phone, measured with the [normal-heap test build](../../tools/capacity/READM
 | Runs | 5 fresh runs of `restore` and `merge` in all four shapes at 1,000 and 20,000 chapters, 80 in all, every one passing and every log matched to its result |
 | Conditions | Charging over USB, 33–34 °C, thermal status 0 throughout, at least 142 GB free on the data volume |
 
-The two December 24 batches used a phone with ample free space and no thermal throttling. This first batch covers restore and merge at 1,000 and 20,000 chapters. Every figure is the worst of the five runs.
+The phone was measured again [after statement reuse](#after-statement-reuse), and those batches set the Android caps. The two December 24 batches used a phone with ample free space and no thermal throttling. This first batch covers restore and merge at 1,000 and 20,000 chapters. Every figure is the worst of the five runs.
 
 | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -332,6 +332,100 @@ The third batch attempted to merge a 20,000 chapter backup into a library of 2,0
 
 A separate inspection of the retained 2.2 MB database found one import with 20 editions and 2,000 chapters, plus all 100 local chapters with their bindings. The database passed both the integrity and foreign-key checks. Removing the filler left 1.2 GB more free than at the start. The desktop's 72 MiB check would have refused the write up front.
 
+#### After statement reuse
+
+The same phone was measured again on 2027-01-01 from 18:51 to 21:48 UTC, after [statement reuse](#statement-reuse) and with the real reading-place save timed during each write. Every batch used the normal-heap build and charged over USB. Each run was a fresh process with its own instrumentation log, and every log was matched to its result line. Six batches ran:
+
+| Batch | When (UTC) | Revision | Runs | Conditions | Kept for the caps |
+| --- | --- | --- | --- | --- | --- |
+| A | 18:51–19:31 | a9ec7b3 | 160, all passing | Screen on for 150 runs. Thermal status 0–1, battery 22–35% and 34–38 °C | No: interference |
+| B | 19:38–20:37 | a9ec7b3 | 160, all passing | Screen on for 75 runs. Thermal status 0–1, battery 39–65% and 34–36 °C. The phone's own CPU was 5–55% busy before a run | No: interference |
+| C | 20:43–20:54 | a9ec7b3 | 56 attempted, 55 lines | Screen off, CPU at most 15% busy, thermal status 0 | No: one run was killed |
+| D | 21:04–21:36 | e488509 | 160, all passing | Screen off, CPU at most 14% busy, thermal status 0, battery 78–80% and 31–34 °C | Yes |
+| F | 21:36–21:42 | e488509 | 20, all passing | As D | Yes |
+| E, diagnostic | 21:42–21:48 | e488509 | 32, all passing | As D, with the SQLite profile | Shares only |
+
+A, B, C and D ran restore and merge in all four shapes at 1,000, 5,000, 10,000 and 20,000 chapters, five runs each. F ran merges at 15,000 chapters, five runs in each shape, to narrow the merge boundary between 10,000 and 20,000. E is the profile batch described [under statement reuse](#statement-reuse). The revisions differ only in the test package's manifest, which e488509 keeps out of the system's backups. Free space on the data volume stayed at least 139 GB.
+
+**Interference.** A and B ran while the phone's screen was often on and its own CPU busy. In A, the phone's free space fell by 1.2 GB while the batch ran. Of the runs with the screen on, 88 of 225 wrote more than 1.5 times as slowly as the slowest run of the same entry in D, and up to 14 times as slowly: a 20,000 chapter restore took up to 12,841 ms, and a merge of 1,000 chapters up to 1,400 ms. Only 2 of 95 screen-off runs were that slow. D and F therefore waited before each run, for up to 5 minutes, until the screen was off and the phone's CPU had been at most 15% busy for 3 s. Six runs in D had to wait. The A and B figures are kept below as what a busy phone can do to any size. They are not used for the caps.
+
+**The killed run.** In C, the system started a full backup of the newly installed test package during a 20,000 chapter merge, and the backup stopped the process. The attempt left no result line, so the whole batch is void. The test package now sets `allowBackup="false"`, and D, E and F were built with that change.
+
+Batch D holds the caps. Every figure is the worst of the five runs in its group. "Reading-place save" is `readingPlaceSave`, the reader's own save asked for during the write. In a fresh restore, it waits for the write and then finds no chapter. "Category save" is the `competingSave` proxy. The post-commit publication wait was within 2 ms of the category save in every restore.
+
+##### 1,000 chapters
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Reading-place save (ms) | Category save (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| restore | largesttitle | 1,000 | 5/5 | imported | 145 | 146 | 213 | 78 | 89 | 62 | 102 | - | 11 | 14 | 87 | 1.4 |
+| restore | skew | 1,000 | 5/5 | imported | 171 | 171 | 239 | 70 | 71 | 82 | 120 | - | 11 | 14 | 90 | 1.6 |
+| restore | uniform | 1,000 | 5/5 | imported | 175 | 176 | 248 | 73 | 85 | 79 | 103 | - | 11 | 14 | 90 | 1.6 |
+| restore | widetext | 1,000 | 5/5 | imported | 153 | 157 | 221 | 68 | 80 | 63 | 104 | - | 10 | 14 | 93 | 1.6 |
+| merge | largesttitle | 1,000 | 5/5 | merged | 172 | 183 | - | 129 | - | 108 | - | 1097 / 1150 | 12 | 15 | 90 | 1.7 |
+| merge | skew | 1,000 | 5/5 | merged | 218 | 229 | - | 141 | - | 125 | - | 1189 / 1125 | 12 | 15 | 92 | 1.8 |
+| merge | uniform | 1,000 | 5/5 | merged | 211 | 221 | - | 131 | - | 104 | - | 1218 / 1139 | 12 | 15 | 89 | 1.8 |
+| merge | widetext | 1,000 | 5/5 | merged | 215 | 223 | - | 142 | - | 116 | - | 1228 / 1192 | 12 | 15 | 92 | 1.9 |
+
+##### 5,000 chapters
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Reading-place save (ms) | Category save (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| restore | largesttitle | 5,000 | 5/5 | imported | 538 | 540 | 777 | 239 | 197 | 191 | 326 | - | 12 | 17 | 96 | 3.8 |
+| restore | skew | 5,000 | 5/5 | imported | 606 | 607 | 862 | 256 | 204 | 175 | 348 | - | 12 | 18 | 94 | 4.0 |
+| restore | uniform | 5,000 | 5/5 | imported | 620 | 621 | 880 | 260 | 195 | 179 | 343 | - | 12 | 18 | 94 | 4.0 |
+| restore | widetext | 5,000 | 5/5 | imported | 555 | 557 | 783 | 227 | 181 | 150 | 306 | - | 12 | 17 | 91 | 4.3 |
+| merge | largesttitle | 5,000 | 5/5 | merged | 574 | 587 | - | 267 | - | 230 | - | 1424 / 1100 | 13 | 17 | 90 | 4.3 |
+| merge | skew | 5,000 | 5/5 | merged | 652 | 661 | - | 285 | - | 225 | - | 1533 / 992 | 13 | 18 | 93 | 4.6 |
+| merge | uniform | 5,000 | 5/5 | merged | 650 | 660 | - | 278 | - | 231 | - | 1403 / 1119 | 13 | 18 | 93 | 4.6 |
+| merge | widetext | 5,000 | 5/5 | merged | 678 | 691 | - | 284 | - | 232 | - | 1368 / 1028 | 13 | 17 | 96 | 5.0 |
+
+##### 10,000 chapters
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Reading-place save (ms) | Category save (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| restore | largesttitle | 10,000 | 5/5 | imported | 966 | 967 | 1347 | 381 | 262 | 229 | 489 | - | 15 | 18 | 108 | 6.6 |
+| restore | skew | 10,000 | 5/5 | imported | 1078 | 1088 | 1542 | 464 | 338 | 347 | 580 | - | 14 | 18 | 95 | 7.1 |
+| restore | uniform | 10,000 | 5/5 | imported | 1146 | 1158 | 1637 | 490 | 343 | 300 | 604 | - | 14 | 18 | 106 | 7.1 |
+| restore | widetext | 10,000 | 5/5 | imported | 976 | 977 | 1374 | 409 | 302 | 264 | 525 | - | 14 | 17 | 97 | 7.6 |
+| merge | largesttitle | 10,000 | 5/5 | merged | 1105 | 1115 | - | 411 | - | 334 | - | 1749 / 1053 | 15 | 18 | 104 | 7.6 |
+| merge | skew | 10,000 | 5/5 | merged | 1280 | 1290 | - | 471 | - | 362 | - | 1728 / 1046 | 15 | 18 | 105 | 8.2 |
+| merge | uniform | 10,000 | 5/5 | merged | 1224 | 1234 | - | 457 | - | 367 | - | 1851 / 1067 | 15 | 18 | 103 | 8.3 |
+| merge | widetext | 10,000 | 5/5 | merged | 1249 | 1258 | - | 491 | - | 370 | - | 1811 / 1013 | 15 | 19 | 105 | 8.7 |
+
+##### 20,000 chapters
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Reading-place save (ms) | Category save (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| restore | largesttitle | 20,000 | 5/5 | imported | 1646 | 1648 | 2292 | 648 | 332 | 362 | 740 | - | 21 | 18 | 102 | 12 |
+| restore | skew | 20,000 | 5/5 | imported | 2318 | 2329 | 3171 | 852 | 481 | 539 | 923 | - | 20 | 18 | 111 | 13 |
+| restore | uniform | 20,000 | 5/5 | imported | 2227 | 2228 | 3095 | 869 | 493 | 517 | 942 | - | 17 | 18 | 98 | 13 |
+| restore | widetext | 20,000 | 5/5 | imported | 2199 | 2205 | 2927 | 730 | 440 | 521 | 890 | - | 17 | 17 | 103 | 14 |
+| merge | largesttitle | 20,000 | 5/5 | merged | 2186 | 2196 | - | 707 | - | 509 | - | 2091 / 1012 | 23 | 20 | 112 | 14 |
+| merge | skew | 20,000 | 5/5 | merged | 2382 | 2394 | - | 784 | - | 577 | - | 2345 / 1033 | 23 | 20 | 121 | 15 |
+| merge | uniform | 20,000 | 5/5 | merged | 2433 | 2443 | - | 781 | - | 617 | - | 2349 / 1026 | 23 | 20 | 125 | 15 |
+| merge | widetext | 20,000 | 5/5 | merged | 2378 | 2391 | - | 785 | - | 590 | - | 2392 / 1044 | 24 | 20 | 115 | 16 |
+
+Batch F narrows the merge boundary:
+
+##### 15,000 chapters
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Reading-place save (ms) | Category save (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| merge | largesttitle | 15,000 | 5/5 | merged | 1648 | 1658 | - | 576 | - | 432 | - | 1848 / 1052 | 18 | 19 | 114 | 11 |
+| merge | skew | 15,000 | 5/5 | merged | 1727 | 1737 | - | 616 | - | 463 | - | 2005 / 982 | 19 | 19 | 106 | 12 |
+| merge | uniform | 15,000 | 5/5 | merged | 1764 | 1773 | - | 629 | - | 484 | - | 1952 / 1023 | 17 | 19 | 111 | 12 |
+| merge | widetext | 15,000 | 5/5 | merged | 1789 | 1800 | - | 623 | - | 486 | - | 2006 / 977 | 18 | 19 | 118 | 13 |
+
+The merge share held at most 28.0 MiB in every merge, the same as before.
+
+What the caps rest on:
+
+- **Fresh restores.** At 20,000 chapters, quiet restores wrote in 1,586–2,318 ms. A category save asked for during the write waited 2,224–3,171 ms, and the first listing took at most 869 ms. The write misses 2 s in three shapes and the category save in all four, so 20,000 chapters does not pass 2 s for every group. Every figure stays under the fresh restore's 5 s target. At 10,000 chapters every restore gate holds, with writes of 786–1,146 ms and category saves of at most 1,637 ms.
+- **Merges.** At 15,000 chapters, quiet merges wrote in 1,602–1,789 ms, and the reading-place save returned in 1,612–1,800 ms. Every gate holds. At 20,000 chapters, every shape missed 2 s, with writes of 2,082–2,433 ms and reading-place saves of 2,090–2,443 ms. A merge's reading-place save returned 6–21 ms after its write.
+- **Statement reuse.** Against the December batches, a 20,000 chapter write fell from 3,701–5,006 ms to 1,586–2,318 ms for a restore, and from 4,245–5,620 ms to 2,082–2,433 ms for a merge.
+- **Memory.** The highest readings were 23.9 MiB of Java heap, 20.0 MiB of native memory and 125 MiB of PSS, all in 20,000 chapter merges. December's highest were 23.8, 20.6 and 122 MiB.
+- **Margin.** A 15,000 chapter merge keeps 10% of its 2 s. On a busy phone, as in A and B, merges of 5,000 chapters already took up to 4,678 ms. The cap holds in quiet conditions only, as every measured cap here does.
+
 ### What the results say
 
 On the emulator:
@@ -353,7 +447,14 @@ On the desktop:
 - At 512 MiB the smaller preview now refuses the uniform, skewed and two-byte 200,000 chapter merges, which a restore at that class admits. The largest-title library is fewer records, still merges, and fails only the write gate (5.8–6.2 s).
 - Reopen in a cold run, which leaves out the JVM's own start, takes 150–200 ms even for 1,000 chapters, and at most 997 ms at 200,000.
 
-On the phone:
+On the phone, after statement reuse, in the quiet batches:
+
+- Every 1,000, 5,000 and 10,000 chapter restore and merge passed every defined gate, in all four shapes, and so did every 15,000 chapter merge. A 15,000 chapter merge wrote in at most 1,789 ms, and a reader's save asked for during it returned in at most 1,800 ms.
+- At 20,000 chapters, every restore and merge completed, and every one missed a 2 s gate: restores wrote in 1,586–2,318 ms and their category saves waited up to 3,171 ms, and merges wrote in 2,082–2,433 ms. Everything else held its gate.
+- Preparing the chapter inserts took at most 0.02% of a 20,000 chapter write in the profiled runs, down from 31–38%.
+- On a busy phone, with the screen on, runs of every size were up to 14 times slower. Those batches are reported but set no cap.
+
+On the phone, before statement reuse:
 
 - Across all five batches at 20,000 chapters, the highest readings were 23.84 MiB of Java heap (256 MiB class), 20.56 MiB of native memory and 122.20 MiB of PSS. The sustained batch recorded both heap maxima and reached 122.08 MiB of PSS. The SQLite diagnostic batch recorded the highest PSS.
 - In the original matrix, every 1,000 chapter run passed every defined gate. Native headroom has no budget yet, so it stays undefined.
@@ -392,18 +493,19 @@ The 1,024 and 2,048 MiB classes are unchanged. A 20,000 chapter library is about
 
 ## Proposed conservative profile
 
-This profile proposes limits. The desktop app applies its 20,000 chapter cap, and Android sets none yet. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
+This profile proposes limits. The desktop app applies its 20,000 chapter cap. Android encodes the phone's caps, which no build applies yet. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
 
 | Platform and class | Restore | Merge |
 | --- | --- | --- |
+| Android phone, 256 MiB | Up to 20,000 chapters, into an empty library, with a target of about 5 s | Up to 15,000 chapters |
 | Android emulator, 192 MiB | Up to 20,000 chapters | Up to 1,000 chapters for uniform libraries and 20,000 for the other three shapes |
 | Android emulator, 128 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 | Desktop, 512 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 | Desktop, 1,024 and 2,048 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 
-Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
+Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file, and the phone's 5 s restore target was not measured past 20,000. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
 
-The emulator rows are emulator results. In the phone's original matrix, restores and merges passed every defined gate at 1,000 chapters. At 20,000 chapters they missed only the 2 s write and wait targets in both the original matrix and the sustained batch. Native headroom remains undefined. No Android limit is set until the 2 s target is either kept, with a shorter write, or relaxed for phones.
+The emulator rows are emulator results. The phone row rests on the quiet batches [after statement reuse](#after-statement-reuse): every restore and merge passed every defined gate up to 10,000 chapters, every merge of 15,000 chapters passed them too, and every run at 20,000 chapters missed a 2 s gate. A restore into an empty library takes a target of about 5 s instead, which every 20,000 chapter restore met. Native headroom remains undefined.
 
 ### Desktop limits in use
 
@@ -421,19 +523,21 @@ These limits were measured through the harness, which hands the backup over dire
 
 | Limit | Value | Measurement it rests on |
 | --- | --- | --- |
-| Chapters in a backup | 1,000 | In the phone's first batch on 2026-12-24, every restore and merge of 1,000 chapters, five runs in each of four shapes, passed every defined gate. The slowest write took 390 ms and the longest save wait 412 ms. Every 20,000 chapter run missed the 2 s write target, with writes of 3,701–5,620 ms across the original and sustained batches. |
-| Free space on the library's volume, before preparing and again before writing | 72 MiB | The desktop's rule: 1.25 times twice the largest database and journal at 20,000 chapters, plus 32 MiB. The phone's largest at 20,000 chapters was 16 MiB, the same as the desktop's, so the figure is the same. The full-disk merge on 2026-12-30 failed with 9,400,320 bytes free against 44,376,642 needed. This check would have refused it before writing. |
-| Native memory the system can still give, at every admission | 32 MiB | The reserve proposed from the phone's figures. A started process held 12–14 MiB. The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, and a preview the limits refused at 200,000 chapters at 30 MiB. The highest SQLite page cache sample on the library connection was 2,111,975 bytes. |
+| Chapters in a backup, read for a restore or a merge | 20,000 | `ANDROID_RESTORE_CHAPTER_CAP`. A fresh restore writes into an empty library, so no reader's save can wait behind it, and its target is about 5 s. In batch D on 2027-01-01, every 20,000 chapter restore, five runs in each of four shapes, wrote in at most 2,318 ms, and a category save asked for during it waited at most 3,171 ms. A larger file is refused as too large while it is read. |
+| Chapters in a backup merged into a library with content | 15,000 | `ANDROID_MERGE_CHAPTER_CAP`, with the 2 s target. In batch F, every 15,000 chapter merge, five runs in each of four shapes, wrote in at most 1,789 ms, and the reader's save asked for during it returned in at most 1,800 ms. Every 20,000 chapter merge in batch D missed 2 s, with writes of 2,082–2,433 ms. A larger file is refused as too large when it is compared, before anything is written. |
+| Free space on the library's volume, before preparing and again before writing | 72 MiB | The desktop's rule: 1.25 times twice the largest database and journal at 20,000 chapters, plus 32 MiB. The phone's largest at 20,000 chapters was 16 MiB, before and after statement reuse, the same as the desktop's, so the figure is the same. The full-disk merge on 2026-12-30 failed with 9,400,320 bytes free against 44,376,642 needed. This check would have refused it before writing. |
+| Native memory the system can still give, at every admission | 32 MiB | The reserve proposed from the phone's figures. A started process held 12–14 MiB. The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, 20.2 MiB after statement reuse, and a preview the limits refused at 200,000 chapters at 30 MiB. The highest SQLite page cache sample on the library connection was 2,111,975 bytes. |
 | Heap | 112/192 of the class | Unchanged. The restore keeps three quarters of the preview's lease and an eighth of the rest of its share, and a merge share is a quarter of the budget, as the phone was measured with. |
 
 The native reserve is applied as an admission check. `NativeRoom` asks how much memory the system can still give before it reports low memory. On Android, `androidNativeRoom` reads that from `ActivityManager.MemoryInfo` as `availMem` less `threshold`, and as nothing while `lowMemory` holds. An unknown or failed reading refuses. The capacity harness's `nativeHeadroom` gate still reads `undefined`. Nothing on a device has checked the Android reading.
 
-**Decided: the write target.** The encoded limits stay as they are until the phone is measured again: 2 s and 1,000 chapters. The measured figures so far: the slowest 20,000 chapter merge wrote in 5,620 ms and the longest competing save, the category save that stands in for a reader's, waited 5,807 ms. The plan:
+**Decided: the write target.** The plan was to measure the phone again after statement reuse ([#234](https://github.com/nabobery/renkan/pull/234)), at 1,000, 5,000, 10,000 and 20,000 chapters, in all four shapes, five runs each, with a real reading-place save, `readingPlaceSave`, timed beside the category save proxy, `competingSave`. If 20,000 chapters passed 2 s, the cap would be 20,000. Otherwise a fresh restore into an empty library would get about 5 s and a cap of 20,000, because no reading-place save can wait behind it, and a merge would keep 2 s with the largest measured cap that passes. The write stays one transaction. It isn't split to shorten it.
 
-1. After statement reuse ([#234](https://github.com/nabobery/renkan/pull/234)), measure the phone again at 1,000, 5,000, 10,000 and 20,000 chapters, in all four shapes, five runs each. Each run times a real reading-place save made during the write, `readingPlaceSave`, beside the category save proxy, `competingSave`, as the [harness guide](../../tools/capacity/README.md) describes.
-2. If 20,000 chapters passes 2 s, raise the cap to 20,000.
-3. Otherwise, a fresh restore into an empty library gets about 5 s and a cap of 20,000, because no reading-place save can wait behind it: the library has no chapter until the restore commits. A merge keeps 2 s, with the largest measured cap that passes.
-4. The write stays one transaction. It isn't split to shorten it.
+The [batches after statement reuse](#after-statement-reuse) settled it. 20,000 chapters does not pass 2 s: every run missed a 2 s gate. So:
+
+1. A fresh restore gets about 5 s and a cap of 20,000 chapters. Its slowest measured figure was a category save that waited 3,171 ms.
+2. A merge keeps 2 s. It passed at 15,000 chapters, the one size measured between 10,000 and 20,000, with 10% of its 2 s to spare. The cap is 15,000.
+3. Both caps rest on quiet runs. On the same phone with its screen on, runs of every size took up to 14 times as long.
 
 The limits rest on one phone with a 256 MiB class, as the [list below](#still-needed-from-a-physical-device) explains.
 
@@ -495,9 +599,8 @@ closing, Kotlin work and the probe, took 35–43%, more than on the desktop. At 
 remainder took 48–60%, preparing 23–31% and stepping 12–15%. The repeat across shapes at 20,000
 chapters says preparation is the largest cost the change
 could remove. [Statement reuse](#statement-reuse) now removes it, keeping row checks, receipts and
-the single atomic write. It has been measured on the desktop only, and the phone needs its own
-batches again. The 2 s target and the 1,000 chapter cap stand until then, as [the decision above](#android-limits-encoded-but-off)
-records. Android restore and merge remain unavailable.
+the single atomic write. The phone's own profile after the change is [under statement
+reuse](#on-the-phone-after-statement-reuse). Android restore and merge remain unavailable.
 
 In every 20,000 chapter diagnostic run on the phone, the highest pager cache sample was
 2,111,975 bytes during both the write and the first listing. At 1,000 chapters the highest
@@ -599,12 +702,52 @@ Preparing the two chapter inserts took 21–34% of the write at 1,000 chapters a
 20,000 before, and at most 0.3% after. Ordinary 20,000 chapter writes took 587–821 ms before and
 290–547 ms after. After the change, stepping the two inserts took 42–92% of each profiled 20,000
 chapter write, except the two merges whose COMMIT took 64% and 75%. These runs show what
-preparation cost on the desktop. They say nothing about a phone, which still needs its own
-batches.
+preparation cost on the desktop. They say nothing about a phone.
+
+#### On the phone, after statement reuse
+
+Batch E ran on the [phone](#after-statement-reuse) on 2027-01-01, 21:42–21:48 UTC, at e488509
+with the SQLite profile: restore and merge in all four shapes at 1,000 and 20,000 chapters, two
+runs each, 32 runs, all passing their correctness checks. Each write prepared each chapter insert
+once and stepped them 4,000 times at 1,000 chapters and 80,000 times at 20,000. Times are in ms,
+and each range covers the two runs. The share is the chapter inserts' preparation time over the
+write.
+
+| Scenario | Shape | Chapters | Write | Chapter prepares | Chapter steps | Other prepares and steps | COMMIT step | Remainder | Chapter prepare share |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| restore | largesttitle | 1,000 | 129 | 0.2 | 27–28 | 2 | 10–13 | 87–89 | 0.12%–0.15% |
+| restore | skew | 1,000 | 154 | 0.2 | 30 | 6–8 | 10–11 | 105–106 | 0.11%–0.15% |
+| restore | uniform | 1,000 | 150 | 0.2 | 29–30 | 6 | 6–10 | 104–108 | 0.11%–0.13% |
+| restore | widetext | 1,000 | 159–161 | 0.2 | 31–37 | 6 | 10–12 | 108–110 | 0.10%–0.12% |
+| restore | largesttitle | 20,000 | 1,680–1,696 | 0.3–0.4 | 768–778 | 3 | 22–23 | 887–892 | 0.02% |
+| restore | skew | 20,000 | 1,917–1,971 | 0.3 | 845–885 | 42–43 | 24–29 | 1,000–1,019 | 0.01%–0.02% |
+| restore | uniform | 20,000 | 1,988–1,989 | 0.2 | 903–905 | 49–50 | 24 | 1,009–1,013 | 0.01% |
+| restore | widetext | 20,000 | 1,995–2,074 | 0.2 | 917–949 | 52–55 | 25 | 1,001–1,045 | 0.01% |
+| merge | largesttitle | 1,000 | 175–187 | 0.2 | 33 | 2–4 | 11–13 | 128–137 | 0.09%–0.13% |
+| merge | skew | 1,000 | 199–205 | 0.2 | 33–34 | 4–5 | 11–12 | 149–155 | 0.11% |
+| merge | uniform | 1,000 | 204–213 | 0.2 | 34–35 | 4–15 | 11 | 152–153 | 0.09%–0.11% |
+| merge | widetext | 1,000 | 203–204 | 0.2 | 34–35 | 4 | 11–12 | 153–154 | 0.11% |
+| merge | largesttitle | 20,000 | 2,224–2,304 | 0.3–0.4 | 896–929 | 3–6 | 26 | 1,298–1,344 | 0.01%–0.02% |
+| merge | skew | 20,000 | 2,387–2,408 | 0.3 | 993–1,002 | 25–27 | 21–24 | 1,343–1,359 | 0.01% |
+| merge | uniform | 20,000 | 2,472–2,476 | 0.3 | 1,044–1,053 | 26–27 | 26–32 | 1,370–1,371 | 0.01% |
+| merge | widetext | 20,000 | 2,453–2,484 | 0.3–0.4 | 1,027–1,056 | 28–29 | 21–22 | 1,376–1,378 | 0.01% |
+
+Preparing the chapter inserts took 31–38% of a 20,000 chapter write on the phone before the
+change, and at most 0.02% after; at 1,000 chapters it fell from 23–31% to at most 0.15%. Every
+statement of the write together took at most 1.84% to prepare. At 20,000 chapters, stepping the
+two inserts now takes 40–46% of the write, the other statements at most 3% and COMMIT 1–2%. The
+remainder, which is binding, reading rows, closing statements, Kotlin work and the probe, takes
+50–58%, and 67–76% at 1,000 chapters. It is now the largest part of the write, and the probe
+no longer slows the write much: these writes took 1,680–2,484 ms, against 1,586–2,433 ms in the
+ordinary batch D that ran just before.
+
+The probe samples the library connection every 512 prepared statements, so each write now has
+only its first sample and the one before COMMIT. The highest write sample was still 2,111,975 bytes
+at 20,000 chapters and 1.49–1.81 MB at 1,000.
 
 ## Still needed from a physical device
 
-[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS, SQLite's page cache on the library's own connections, a run under sustained load and a merge on a full data volume. A [native reserve](#a-native-reserve) is encoded for Android but not validated on a device.
+[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS, SQLite's page cache on the library's own connections, a run under sustained load, a merge on a full data volume, and the same matrix again after statement reuse, with a reader's save timed during each write. A [native reserve](#a-native-reserve) is encoded for Android but not validated on a device.
 
 Record the device model, Android version, regular memory class, build revision, test conditions, outcomes and failed attempts alongside each set of results. Still needed:
 
@@ -615,7 +758,9 @@ Record the device model, Android version, regular memory class, build revision, 
 - The system picker and file grants on the restore path. The harness hands the backup over directly, and the apps don't restore on Android yet.
 - A second preview after the app restarts. The harness has no scenario for it.
 - A run under thermal throttling. Sustained runs didn't make this phone throttle, and nothing was done to heat it.
-- Sizes between 20,000 and 200,000 chapters, if the cap is to rise.
+- What a phone in use does to a restore or merge. The caps rest on quiet runs with the screen off. With the screen on, runs of every size took up to 14 times as long, for reasons the harness can't attribute, since it reads nothing of the phone's other apps.
+- Merges between 15,000 and 20,000 chapters, if the merge cap is to rise.
+- Sizes between 20,000 and 200,000 chapters, if a cap is to rise past 20,000.
 
 ## Reproducing
 
