@@ -29,6 +29,23 @@ class ImportProcessDeathTest {
     }
 
     @Test
+    fun aChildWhoseInputEndsBeforeTheKillLandsLeavesItsUncommittedPagesInTheFile() = libraryTest { path ->
+        withLibrary(path) {}
+        val emptySize = Path(path).fileSize()
+
+        val exit = endInputWhenReady(ImportRestoreChild::class.java, ImportRestoreChild.BEFORE_COMMIT, path)
+        assertTrue(Path(path).fileSize() > emptySize, "Uncommitted pages should have stayed in the library file")
+        assertTrue(Path("$path-journal").exists())
+        assertEquals(INPUT_ENDED, exit)
+
+        withLibrary(path) { db ->
+            assertEquals(true to emptyList(), db.read { it.imports.isFresh() to it.imports.receipts() })
+            assertEquals(emptyList(), libraryRows(path))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
     fun processKilledAfterTheCommitKeepsTheImportAndItsReceipt() = libraryTest { path ->
         withLibrary(path) {}
         killChildWhenReady(ImportRestoreChild::class.java, ImportRestoreChild.AFTER_COMMIT, path)

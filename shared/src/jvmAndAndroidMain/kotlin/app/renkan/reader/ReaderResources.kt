@@ -11,9 +11,12 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -53,7 +56,8 @@ data class ReaderLimits(
 /**
  * What every reading session in the process shares: the budgets of [limits], a private directory
  * for pages kept in files, and the threads that decode. Create one per process. Files an earlier
- * process left in [pageStaging] are deleted before the first page is kept.
+ * process left in [pageStaging] are deleted before the first page is kept. While a visible band of
+ * any session waits for pixel room, no other session keeps bands outside its view.
  */
 class ReaderResources(val limits: ReaderLimits, internal val pageStaging: ArchiveStaging) {
     private val leftovers = Mutex()
@@ -63,6 +67,51 @@ class ReaderResources(val limits: ReaderLimits, internal val pageStaging: Archiv
     val decoders = ResourceBudget(limits.decoders.toLong())
     val inputBytes = ResourceBudget(limits.inputBytes)
     val tileBytes = ResourceBudget(limits.tileBytes)
+
+    /** The sessions that hold bands, which give up those outside their views for a visible band waiting for room. */
+    private val holding = CopyOnWriteArraySet<ReaderSession>()
+
+    /** Counts changes to the bands any session's view needs, which a visible band waiting for room watches. */
+    private val viewChanges = MutableStateFlow(0L)
+
+    /**
+     * Runs first in [holdsBands], with the lock of the session it is given held, before that session
+     * counts as holding bands. Does nothing unless a test sets it.
+     */
+    @Volatile
+    internal var beforeHolding: (ReaderSession) -> Unit = {}
+
+    /**
+     * Runs after each pass of [makeRoomForVisible] over the sessions holding bands. Does nothing
+     * unless a test sets it.
+     */
+    @Volatile
+    internal var swept: () -> Unit = {}
+
+    internal fun holdsBands(session: ReaderSession) {
+        beforeHolding(session)
+        holding += session
+    }
+
+    internal fun closed(session: ReaderSession) {
+        holding -= session
+    }
+
+    /** The bands a session's view needs changed, so bands may now lie outside its view. */
+    internal fun viewChanged() {
+        viewChanges.update { it + 1 }
+    }
+
+    /**
+     * Until cancelled, while a visible band of [waiting] waits for room: now and whenever the bands any view needs
+     * change, every other session drops the bands it holds outside its view.
+     */
+    internal suspend fun makeRoomForVisible(waiting: ReaderSession) {
+        viewChanges.collect {
+            for (session in holding) if (session !== waiting) session.dropBandsOutsideView()
+            swept()
+        }
+    }
 
     /** Decoding runs here, one page decoder per thread at most. */
     internal val decoding: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(limits.decoders)

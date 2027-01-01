@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -140,7 +141,9 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  *
  * A visible band waits for room only when the bands the view needs and the band's decoding fit
  * the pixel budget together, so it waits for work in progress and never for bands that stay on
- * show. A page that cannot fit that way says it is too large instead. Whenever the bands the view
+ * show in this session. While it waits, every other session sharing [ReaderResources] drops the
+ * bands it holds outside its view, again whenever the bands any view needs change, and keeps none
+ * it decodes ahead, so only bands other views show can keep it waiting. A page that cannot fit that way says it is too large instead. Whenever the bands the view
  * needs change while a band waits, including when a band decoded ahead comes into view, the wait
  * is checked again in the same way.
  *
@@ -293,7 +296,7 @@ class ReaderSession internal constructor(
     /** Identifies what [state] shows, as [ReaderView.Showing.frame]. */
     private var frame = 0L
 
-    /** Visible bands waiting for room. While any wait, bands decoded ahead of the view are not kept. */
+    /** Visible bands of this session waiting for room. While any wait in any session, bands decoded ahead of the view are not kept. */
     private var visibleWaiting = 0
 
     /** The bands every page needs for what is visible now, set by [refresh], which visible bands waiting for room watch. */
@@ -662,6 +665,12 @@ class ReaderSession internal constructor(
     /** Whether the latest settled place failed to save and waits to be sent again. */
     internal val placeNotSaved: Boolean get() = synchronized(lock) { failedSave != null }
 
+    /** Whether a look-up took the pages off the view to replace them and has not yet put the new ones in their place. */
+    internal val replacingPagesOnShow: Boolean get() = synchronized(lock) { replacingPages }
+
+    /** Whether closing stopped taking places to save, so only those already sent remain. */
+    internal val stoppedTakingSaves: Boolean get() = saves.isClosedForSend
+
     /** The chapter and the revision of it on show, once it is open. */
     internal val shownRevision: Pair<ChapterId, ManifestRevisionId>?
         get() = synchronized(lock) { chapter?.let { it.chapterId to it.revision.id } }
@@ -697,6 +706,7 @@ class ReaderSession internal constructor(
                 false
             } else {
                 closed = true
+                resources.closed(this)
                 takePagesOffTheView()
                 true
             }
@@ -1076,7 +1086,11 @@ class ReaderSession internal constructor(
                 val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index), placement.shape) }
                 page.want(placement)
             }
-            visibleBands.publish(pages.flatMapTo(HashSet()) { (index, page) -> page.visibleKeys().map { VisibleBand(index, it) } })
+            val needed = pages.flatMapTo(HashSet()) { (index, page) -> page.visibleKeys().map { VisibleBand(index, it) } }
+            if (needed != visibleBands.value.needs) {
+                visibleBands.publish(needed)
+                resources.viewChanged()
+            }
             val visible = arrangement.visible
             val shown = visible.map { index -> visiblePage(index, arrangement.near.getValue(index), chapter) }
             val last = chapter.revision.pages.lastIndex
@@ -1273,17 +1287,13 @@ class ReaderSession internal constructor(
     }
 
     /**
-     * Takes hidden bands off every page, then says whether [total] bytes may wait for room beside
-     * the bands the view needs, which they may until the session closes.
+     * Says whether [total] bytes may wait for room beside the bands the view needs, which they may
+     * until the session closes.
      *
      * @throws BudgetExceededException when they do not fit beside those bands.
      */
     private fun fitsBesideTheView(total: Long): Boolean {
-        val (hidden, needed) = synchronized(lock) {
-            pages.values.flatMap { it.detachHidden() } to visibleBandBytes() + total
-        }
-        if (hidden.isNotEmpty()) showThenDispose(hidden)
-        if (synchronized(lock) { closed }) return false
+        val needed = synchronized(lock) { if (closed) return false else visibleBandBytes() + total }
         val capacity = resources.tileBytes.capacity
         if (needed > capacity) throw BudgetExceededException(needed, capacity)
         return true
@@ -1291,7 +1301,8 @@ class ReaderSession internal constructor(
 
     /**
      * Reserves [total] pixel bytes, waiting for room only while [fits] says they fit beside the
-     * bands the view needs. While it waits, every change to the bands the view needs asks [fits]
+     * bands the view needs. Without room now, the bands held outside the view are dropped first.
+     * While it waits, every change to the bands the view needs drops them again and asks [fits]
      * again, and a no ends the wait with null.
      */
     private suspend fun reserveBesideTheView(total: Long, fits: () -> Boolean): ResourceBudget.Reservation? {
@@ -1299,15 +1310,20 @@ class ReaderSession internal constructor(
         // Kept outside the waiting, whose result cancellation would otherwise discard.
         var granted: ResourceBudget.Reservation? = null
         var unwanted = false
+        if (!fits()) return null
+        resources.tileBytes.tryReserve(total)?.let { return it }
+        // From here, a hidden band stored before is dropped next, and one decoded later is not kept.
         synchronized(lock) { visibleWaiting++ }
         try {
-            if (!fits()) return null
+            dropBandsOutsideView()
             resources.tileBytes.tryReserve(total)?.let { return it }
             coroutineScope {
-                val waiting = launch { granted = resources.tileBytes.reserve(total) }
+                // Queued first, so bands another session decodes ahead from now on are not kept.
+                val waiting = launch(start = CoroutineStart.UNDISPATCHED) { granted = resources.tileBytes.reserve(total) }
                 val watching = launch {
                     while (true) {
                         seen = visibleBands.first { it !== seen }
+                        dropBandsOutsideView()
                         if (!fits()) {
                             unwanted = true
                             waiting.cancel()
@@ -1315,8 +1331,11 @@ class ReaderSession internal constructor(
                         }
                     }
                 }
+                // After the watch for changes of view, which comes first once the band waits.
+                val evicting = if (waiting.isCompleted) null else launch { resources.makeRoomForVisible(this@ReaderSession) }
                 waiting.join()
                 watching.cancel()
+                evicting?.cancel()
             }
         } catch (failure: Throwable) {
             granted?.release()
@@ -1642,11 +1661,11 @@ class ReaderSession internal constructor(
          * Decodes one band once room for it is reserved: the band, what [decoder] works with while
          * making it, and any state the decoder needs for the whole image.
          *
-         * For a visible band, hidden bands are dropped first. It waits for room only when it fits
-         * beside the bands the view needs, which stay on show, and otherwise fails the page with
-         * [BudgetExceededException]. A band near the view is skipped when there is no room now. A
-         * band decoded after the view moved on is kept only if it is still wanted, and a hidden one
-         * only while no visible band waits for room; otherwise it is disposed.
+         * For a visible band without room now, hidden bands are dropped first. It waits for room
+         * only when it fits beside the bands the view needs, which stay on show, and otherwise fails
+         * the page with [BudgetExceededException]. A band near the view is skipped when there is no
+         * room now. A band decoded after the view moved on is kept only if it is still wanted, and a
+         * hidden one only while no visible band waits for room; otherwise it is disposed.
          */
         private suspend fun decodeBand(decoder: PageDecoder, page: VerifiedPage, band: Wanted) {
             val bands = synchronized(lock) { bands?.takeIf { it.sample == band.key.sample } } ?: return
@@ -1674,6 +1693,8 @@ class ReaderSession internal constructor(
                     val shownBand = ShownBand(band.key, bands, result, reservation.keep(bytes))
                     val stored = synchronized(lock) {
                         completion!!.onDecoded(index, attempt, rows)
+                        // Before the check for waiting bands, so a band of another session that starts to wait either finds this session or is found by the check.
+                        if (!closed) resources.holdsBands(this@ReaderSession)
                         val current = wanted.value.needs.firstOrNull { it.key == band.key }
                         val roomToKeep = current?.visible == true || (visibleWaiting == 0 && !resources.tileBytes.isContended)
                         val keep = !closed && this.bands?.sample == bands.sample && current != null && roomToKeep
@@ -1689,32 +1710,36 @@ class ReaderSession internal constructor(
          * Reserves [total] bytes for the visible band [key], whose decoding works with [working] of
          * them, once the bands the view needs and that decoding fit the pixel budget together.
          *
-         * While it waits, every change to the bands the view needs drops hidden bands again and
-         * checks again whether it fits. A band that no longer fits fails the page with
-         * [BudgetExceededException], and one no longer wanted on show returns null without waiting
-         * further, since the page then decodes what it wants instead.
+         * Without room now, hidden bands are dropped first, and while it waits, every change to the
+         * bands the view needs drops them again and checks again whether it fits. A band that no
+         * longer fits fails the page with [BudgetExceededException], and one no longer wanted on
+         * show returns null without waiting further, since the page then decodes what it wants
+         * instead.
          */
         private suspend fun admitVisible(key: BandKey, total: Long, working: Long): ResourceBudget.Reservation? =
             reserveBesideTheView(total) { wantedWithRoomBesideTheView(key, working) }
 
         /**
-         * Takes hidden bands off every page and shows the result before releasing them, then says
-         * whether the visible band [key] is still wanted on show.
+         * Says whether the visible band [key] is still wanted on show.
          *
          * @throws BudgetExceededException when it is wanted, but the bands the view needs and
          *   [working] bytes for decoding it do not fit the pixel budget together.
          */
         private fun wantedWithRoomBesideTheView(key: BandKey, working: Long): Boolean {
-            val (hidden, needed) = synchronized(lock) {
-                val hidden = this@ReaderSession.pages.values.flatMap { it.detachHidden() }
+            val needed = synchronized(lock) {
                 val wantedNow = !closed && this@ReaderSession.pages[index] === this && key in visibleKeys()
-                hidden to if (wantedNow) visibleBandBytes() + working else null
+                if (wantedNow) visibleBandBytes() + working else null
             }
-            if (hidden.isNotEmpty()) showThenDispose(hidden)
             val capacity = resources.tileBytes.capacity
             if (needed != null && needed > capacity) throw BudgetExceededException(needed, capacity)
             return needed != null
         }
+    }
+
+    /** Drops the bands held outside the view, for a visible band of this session or another that waits for room. Takes only this session's lock. */
+    internal fun dropBandsOutsideView() {
+        val hidden = synchronized(lock) { if (closed) emptyList() else pages.values.flatMap { it.detachHidden() } }
+        if (hidden.isNotEmpty()) showThenDispose(hidden)
     }
 
     /** Shows the view without [detached] bands, which no page holds any more, before releasing them, so the view never shows released pixels. */

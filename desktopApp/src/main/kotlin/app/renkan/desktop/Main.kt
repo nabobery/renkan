@@ -38,6 +38,7 @@ import app.renkan.ui.ChapterDropTarget
 import app.renkan.ui.DesktopWindows
 import app.renkan.ui.LibraryWindows
 import app.renkan.ui.RenkanApp
+import app.renkan.ui.readerWindowOpen
 import java.awt.Desktop
 import java.awt.EventQueue
 import java.awt.GraphicsEnvironment
@@ -159,6 +160,7 @@ private fun openLibrary(data: Path) {
                     exports = exports,
                     downloads = downloads.controller.collectAsState().value,
                     libraryQuestions = false,
+                    readerWindowOpen = windows.readerWindowOpen(),
                 )
             }
         }

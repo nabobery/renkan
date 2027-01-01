@@ -42,6 +42,7 @@ import app.renkan.source.SourcePage
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceSessions
 import app.renkan.source.explanation
+import app.renkan.reader.showingUnlessFailed
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -72,6 +73,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /** Chapters of a source open from the library through the real gateway, database, reader and desktop decoders. */
 class SourceReadingTest {
@@ -164,16 +166,13 @@ class SourceReadingTest {
         }
     }
 
-    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(20_000) {
-        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing =
+        showingUnlessFailed(20.seconds) { it.pages.all { page -> page.tiles.isNotEmpty() } }
 
     /** The first screen shown, before its pages are drawn, which is where a chapter's opening layout shows. */
-    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = withTimeout(20_000) { view.first { it is ReaderView.Showing } as ReaderView.Showing }
+    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = showingUnlessFailed(20.seconds)
 
-    private suspend fun ChapterReader.failed(): ReaderView.Showing = withTimeout(20_000) {
-        view.first { it is ReaderView.Showing && it.problem != null } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.failed(): ReaderView.Showing = showingUnlessFailed(20.seconds) { it.problem != null }
 
     private val ChapterReader.offersReadMark: Boolean get() = (view.value as? ReaderView.Showing)?.offersReadMark == true
 
@@ -915,6 +914,33 @@ class SourceReadingTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun aLayoutChosenForATitleOutsideTheLibraryShowsInItsReaderWindowUntilSavedAndAfter() = sourceTest {
+        val app = app(multipleReaders = true)
+        val source = app.addSource(secrets)
+        app.addedChapters(source)
+        val added = app.state { it.editions.isNotEmpty() }.editions.single().id
+        val outside = app.gateway.keepForReading(app.gateway.chapters(source, ListedTitle("/other", "Other")), "/1")
+        val handle = assertNotNull(app.library.openReader(outside))
+        val edition = assertNotNull(handle.unlisted.value).id
+        val layout = ReadingLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        val held = CompletableDeferred<Unit>()
+        try {
+            app.holdChangesRemoving(added, held)
+            app.library.setReadingLayout(edition, layout)
+            assertEquals(layout, handle.unlisted.value?.readingLayout, "The reader window's title did not show the layout at once.")
+            app.library.showStored(null)
+            assertEquals(layout, handle.unlisted.value?.readingLayout, "A listing read before the layout was saved showed the stored one in the reader window.")
+        } finally {
+            held.complete(Unit)
+        }
+        // Nothing signals that the queued change was saved, so poll the library until it was.
+        withTimeout(5_000) { while (app.library.openDatabase().read { it.readingLayout(edition) } != layout) delay(5) }
+        app.library.showStored(null)
+        assertEquals(layout, handle.unlisted.value?.readingLayout, "A listing read once the layout was saved did not show it in the reader window.")
+        app.library.close()
     }
 
     @Test

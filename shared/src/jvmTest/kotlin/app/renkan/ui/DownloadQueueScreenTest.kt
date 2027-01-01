@@ -368,7 +368,8 @@ class DownloadQueueScreenTest {
         queue.state.first { it.stopped == reason && it.running == null }
         runComposeUiTest {
             setContent { DownloadQueueScreen(downloads, onBack = {}) }
-            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            // A queue stopped for its device tries again once it is asked to check the device, as its start may ask after the stop.
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.let { it.rows.size == 1 && it.stopped == reason } }
             onNodeWithText(message).assertExists()
         }
     }
