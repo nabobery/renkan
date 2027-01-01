@@ -10,7 +10,7 @@ ADR 0022 plans manual copies beside scheduled ones and leaves them alone when pr
 
 ## Decision
 
-**Back up now** writes and checks a copy to the schedule's folder with the same writer, heap reservation, free-space check and read-back as a scheduled run. It waits for a copy that has started, and a scheduled run waits for it. It runs while the schedule is paused or waiting after a failed copy, but only while the saved settings still name the schedule's records, checked before and again after reading the library. A copy that fails is reported only while the settings still name them.
+**Back up now** writes and checks a copy to the schedule's folder with the same writer, heap reservation, free-space check and read-back as a scheduled run. It waits for a copy that has started, and a scheduled run waits for it. It runs while the schedule is paused or waiting after a failed copy, but only while the saved settings still name the schedule's records, checked before and again after reading the library. A copy that fails is reported only while the settings still name them. When the saved settings can't be read, **Back up now** makes nothing and shows the settings failure in this window without changing the schedule's records; a confirmed change by another window still stays silent.
 
 A copy made this way is owned by no schedule, so pruning never deletes it. It counts as the last saved copy when it is newer, and it doesn't change the next due time or the wait after a failed run.
 
