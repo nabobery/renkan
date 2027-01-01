@@ -35,6 +35,9 @@ internal data class HelperLimits(
     val exitConfirm: Duration = 5.seconds,
 )
 
+/** A helper took longer than one of [HelperLimits] allows, which the supervisor ended it for. */
+internal class HelperDeadlineException(message: String) : HelperProtocolException(message)
+
 /**
  * Runs one desktop helper at a time. Each start is an epoch with its own process and connection,
  * which are never used again once it ends. A timeout, a broken protocol or [HelperEpoch.invalidate]
@@ -78,7 +81,7 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
         epoch.connection.start()
         val cause = try {
             withTimeoutOrNull(limits.connect) { epoch.connection.awaitHello() }?.let { return DesktopGuest(epoch) }
-            HelperProtocolException("The helper did not say hello within ${limits.connect}.")
+            HelperDeadlineException("The helper did not say hello within ${limits.connect}.")
         } catch (failure: IOException) {
             failure
         } catch (failure: CancellationException) {
@@ -139,7 +142,7 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
             val watcher = scope.launch(watching) {
                 delay(limit)
                 if (!connection.answering(number)) return@launch
-                invalidate(HelperProtocolException(if (trial) "The trial had no whole answer within $limit." else "Call $number had no whole answer within $limit."))
+                invalidate(HelperDeadlineException(if (trial) "The trial had no whole answer within $limit." else "Call $number had no whole answer within $limit."))
             }
             watchers[number] = watcher
             watcher.invokeOnCompletion { watchers.remove(number, watcher) }

@@ -128,6 +128,51 @@ kotlin {
     }
 }
 
+/**
+ * The desktop helper's one JAR: the classes its host needs of this module and the libraries extensions are
+ * built against, and nothing that reaches storage, the UI or native code. ADR 0056 lists what it holds.
+ */
+abstract class HelperJar : Jar() {
+    @get:Inject
+    abstract val archives: ArchiveOperations
+
+    @get:Classpath
+    abstract val libraries: ConfigurableFileCollection
+}
+
+val windowsHelperJar = tasks.register<HelperJar>("windowsHelperJar") {
+    description = "Builds the desktop helper's classes, which the Windows launcher copies into each helper's runtime."
+    archiveFileName.set("helper.jar")
+    destinationDirectory.set(rootProject.layout.buildDirectory.dir("windowsHost"))
+    from(kotlin.jvm().compilations.getByName("main").output.classesDirs) {
+        include(
+            "app/renkan/source/**", "app/renkan/activation/**", "app/renkan/catalog/**", "app/renkan/library/storage/SiteOrigin*",
+            "eu/**", "uy/**", "androidx/preference/**", "META-INF/*.kotlin_module",
+        )
+    }
+    libraries.from(
+        configurations.named("jvmRuntimeClasspath").flatMap { it.incoming.artifacts.resolvedArtifacts }.map { artifacts ->
+            val modules = setOf("kotlin-stdlib", "kotlinx-coroutines-core-jvm", "okhttp-jvm", "okio-jvm", "kotlinx-serialization-core-jvm", "kotlinx-serialization-json-jvm")
+            val found = artifacts.filter { (it.id.componentIdentifier as? ModuleComponentIdentifier)?.module in modules }
+            check(found.mapNotNull { (it.id.componentIdentifier as? ModuleComponentIdentifier)?.module }.toSet() == modules) { "The helper's libraries changed: ${found.map { it.file.name }}" }
+            found.map { it.file }
+        },
+    )
+    from(libraries.elements.map { jars -> jars.map { archives.zipTree(it.asFile) } }) {
+        exclude("module-info.class", "META-INF/versions/**", "META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA")
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+/** Names the helper's JAR for a test that starts the helper host from it. */
+class HelperJarArgument(@get:InputFile @get:PathSensitive(PathSensitivity.NONE) val jar: Provider<RegularFile>) : CommandLineArgumentProvider {
+    override fun asArguments() = listOf("-Drenkan.helperJar=${jar.get().asFile.absolutePath}")
+}
+
+tasks.named<Test>("jvmTest") {
+    jvmArgumentProviders.add(HelperJarArgument(windowsHelperJar.flatMap { it.archiveFile }))
+}
+
 // A local copy of a published catalog index and its independently extracted source IDs, replayed
 // by PinnedCatalogTest on the JVM and the Android host. The files are inputs, so changing them reruns the tests.
 listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->

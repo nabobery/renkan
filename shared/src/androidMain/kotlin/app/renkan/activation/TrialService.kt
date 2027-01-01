@@ -10,12 +10,9 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
-import app.renkan.catalog.SourceId
 import app.renkan.source.SourceHost
 import app.renkan.source.SourceProtocol
-import eu.kanade.tachiyomi.source.CatalogueSource
 import java.io.IOException
-import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.seconds
@@ -84,8 +81,7 @@ class TrialService : Service() {
         return TrialReport(outcome, registration?.modules.orEmpty(), registration?.lookups.orEmpty())
     }
 
-    private fun start(code: OpenedCode, library: ClassLoader): List<ProvidedSource> =
-        ExtensionCode.start(code, library).map { ProvidedSource(SourceId(it.id), it.name, (it as? CatalogueSource)?.lang.orEmpty()) }
+    private fun start(code: OpenedCode, library: ClassLoader): List<ProvidedSource> = ExtensionEntries.provided(ExtensionCode.start(code, library))
 
     /** Sources look modules up in the background as well, so this waits a moment for the first and for others after it. */
     private fun RuntimeRegistration.awaitLookups() {
@@ -94,23 +90,12 @@ class TrialService : Service() {
         if (lookups.isNotEmpty()) Thread.sleep(SETTLE_MILLIS)
     }
 
-    private fun Throwable.toOutcome(): TrialOutcome {
-        val causes = generateSequence(this) { it.cause ?: it.suppressed.firstOrNull() }.take(MAX_CAUSES).toList()
-        // The innermost names what is missing, and those around it only the classes that needed it. Android 8 attaches it as suppressed.
-        val missing = causes.lastOrNull { it is ClassNotFoundException || it is NoClassDefFoundError || it is IncompatibleClassChangeError }
-        if (missing != null) return TrialOutcome.Incompatible(missing.message.orEmpty().let { NAMED_CLASS.find(it)?.groupValues?.get(1) ?: it })
-        val reported = causes.firstOrNull { it !is InvocationTargetException && it !is ExceptionInInitializerError } ?: this
-        return TrialOutcome.Failed("${reported.javaClass.name}: ${reported.message}")
-    }
+    private fun Throwable.toOutcome(): TrialOutcome = ExtensionEntries.outcomeOf(this)
 
     private companion object {
         /** Of the process, because Android can give another service the process whose code has not ended. */
         val used = AtomicBoolean()
 
-        const val MAX_CAUSES = 20
-
-        /** How Android's loader quotes the class it did not find, before it lists where it looked. */
-        val NAMED_CLASS = Regex("""^Didn't find class "([^"]+)"""")
         const val FIRST_LOOKUP_MILLIS = 2_000
         const val SETTLE_MILLIS = 500L
         const val POLL_MILLIS = 20L

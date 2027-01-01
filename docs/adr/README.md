@@ -53,5 +53,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0047](./0047-desktop-file-drops.md) | One file or folder dropped on the desktop library window, added by the same action and checks as a picked one |
 | [0048](./0048-closing-while-the-library-opens.md) | Closing the library while its database is still opening, cancelling the running action first and waiting for it only after the open ended |
 | [0049](./0049-desktop-windows-and-drops-while-work-runs.md) | The library window showing for an action whose last reader window closed, no window coming back once quitting begins, and drops from network shares checked off the window thread within 15 seconds on two threads |
+| [0056](./0056-desktop-helper-runtime-and-class-loader.md) | One extension library for Android and the desktop, the desktop helper's one JAR, its in-memory class loader, memory limits and output kept to frames, with Android shims left to a second phase |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

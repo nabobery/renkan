@@ -2,7 +2,6 @@ package app.renkan.activation
 
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.HttpCatalogTransport
-import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryFetcher
@@ -37,8 +36,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-/** The code of a checked package: its [file] and the classes to start it with. */
-data class PackageCode(val file: Path, val entryClasses: List<String>)
+/**
+ * The code of a checked package: its [file] and the classes to start it with, and the [approval] it runs
+ * under, which a desktop start checks again against the file.
+ */
+data class PackageCode(val file: Path, val entryClasses: List<String>, val approval: PackageApproval? = null)
 
 /** The [code] of an active version, checked just now, and whether it [usesRuntime]. */
 class ActiveCode(val code: PackageCode, val usesRuntime: Boolean)
@@ -87,8 +89,8 @@ class ExtensionController internal constructor(
 ) : Extensions, ActivePackages {
 
     /**
-     * [files] must hold Android packages in private storage. [allowLoopbackHttp] accepts plain HTTP
-     * to this device, only for builds that replay fixtures.
+     * [files] must hold packages of this device's one format in private storage, which [inspector]
+     * reads. [allowLoopbackHttp] accepts plain HTTP to this device, only for builds that replay fixtures.
      */
     constructor(
         database: suspend () -> LibraryDatabase,
@@ -171,7 +173,6 @@ class ExtensionController internal constructor(
     private class Before(val tasks: List<Task>, val trials: List<Task>, val asked: Set<Asked>)
 
     init {
-        require(files.format == PackageFormat.Apk)
         scope.launch(work) {
             if (!recover()) return@launch
             repositories.map { state -> state.repositories.map { Triple(it.id, it.enabled, it.snapshot) } }.distinctUntilChanged().collect { publish() }
@@ -240,7 +241,7 @@ class ExtensionController internal constructor(
         val repairsBefore = synchronized(lock) { repairs[digest] }
         if (!isUsable()) return null
         val file = files.find(digest)
-        val inspected = file?.let { inspectApk(it) }
+        val inspected = file?.let { inspectCode(it) }
         if (file == null || inspected == null) {
             synchronized(lock) {
                 if (repairs[digest] == repairsBefore) {
@@ -250,7 +251,8 @@ class ExtensionController internal constructor(
             }
             return null
         }
-        return ActiveCode(PackageCode(file, inspected.entryClasses), inspected.usesRuntime).takeIf { isUsable() }
+        val active = synchronized(lock) { records[packageName]?.active }
+        return ActiveCode(PackageCode(file, inspected.entryClasses, active), inspected.usesRuntime).takeIf { isUsable() }
     }
 
     /** Stops every task and waits until none uses the database. Nothing starts afterwards. */
@@ -442,7 +444,7 @@ class ExtensionController internal constructor(
             synchronized(lock) { task.probing = running }
             // Whatever ended a trial before this was noted would not stop the task.
             db.read { it.requireRecorded(running) }
-            val report = trial.run(PackageCode(file, inspected.entryClasses), runtime?.code)
+            val report = trial.run(PackageCode(file, inspected.entryClasses, version), runtime?.code)
             synchronized(lock) { task.probing = emptyList() }
             val problem = problemOf(version, report, listed)
             db.write { writer ->
@@ -484,14 +486,14 @@ class ExtensionController internal constructor(
     private suspend fun usableRuntime(): UsableRuntime? {
         val (active, repositories) = database().read { it.activation.record(RuntimePackage.NAME).active to it.catalog.repositories() }
         val enabled = repositories.filter { it.enabled }.associateBy { it.id }
-        if (active?.format != PackageFormat.Apk || synchronized(lock) { active.standing(enabled.keys, damaged, unreadable) } != Standing.Usable) return null
+        if (active?.format != files.format || synchronized(lock) { active.standing(enabled.keys, damaged, unreadable) } != Standing.Usable) return null
         val file = reading(active) { files.find(it) }
         val inspected = reading(active, ::inspect)
         if (file == null || inspected == null) {
             synchronized(lock) { damaged = damaged + active.digest }
             return null
         }
-        return UsableRuntime(active, PackageCode(file, inspected.entryClasses), enabled.getValue(checkNotNull(active.repositoryId)).snapshot)
+        return UsableRuntime(active, PackageCode(file, inspected.entryClasses, active), enabled.getValue(checkNotNull(active.repositoryId)).snapshot)
     }
 
     private suspend fun inspectActive(digest: Sha256): Declarations? = try {
@@ -502,9 +504,9 @@ class ExtensionController internal constructor(
         null
     }
 
-    private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspectApk(it) }
+    private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspectCode(it) }
 
-    private suspend fun inspectApk(file: Path): InspectedPackage? = inspector.inspect(file)?.takeIf { it.format == PackageFormat.Apk }
+    private suspend fun inspectCode(file: Path): InspectedPackage? = inspector.inspect(file)?.takeIf { it.format == files.format }
 
     /** Runs [read] on the file of [version], so a failure is not taken for one of the library. */
     private suspend fun <T> reading(version: PackageApproval, read: suspend (Sha256) -> T): T = try {
@@ -605,7 +607,7 @@ class ExtensionController internal constructor(
 
     /** Called under [lock]. */
     private fun PackageApproval.standing(): Standing =
-        if (format == PackageFormat.Apk) standing(enabled, damaged, unreadable) else Standing.Damaged
+        if (format == files.format) standing(enabled, damaged, unreadable) else Standing.Damaged
 
     /** Called under [lock]. */
     private fun runtimeFor(digest: Sha256): RuntimeStatus {

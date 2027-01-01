@@ -87,7 +87,7 @@ internal class HelperFrame(val type: HelperFrameType, val id: Int, val payload: 
 }
 
 /** A frame that breaks the protocol, after which nothing more on its stream can be trusted. */
-internal class HelperProtocolException(message: String) : IOException(message)
+internal open class HelperProtocolException(message: String) : IOException(message)
 
 /**
  * The frames between Renkan and a desktop helper over two byte streams. Each frame starts with a
