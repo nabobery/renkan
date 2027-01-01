@@ -149,9 +149,13 @@ class CapacityObservationTest {
             stopping.start()
             stopStarted = true
             assertTrue(sampler.stopBegun.await(5, SECONDS))
-            if (interruptTheStop) stopping.interrupt()
-            // Nothing signals that stop() waits for the reading; one that gave up would count down `stopped` meanwhile.
-            assertFalse(stopped.await(300, MILLISECONDS), "stop() returned while the reading was under way")
+            // An untimed join parks as WAITING, and one with a deadline as TIMED_WAITING.
+            assertEquals(Thread.State.WAITING, parkedIn(stopping, stopped), "stop() waits for the reading with a deadline")
+            if (interruptTheStop) {
+                stopping.interrupt()
+                // Nothing signals that stop() waits again after the interrupt; one that gave up would count down `stopped` meanwhile.
+                assertFalse(stopped.await(300, MILLISECONDS), "stop() returned once it was interrupted")
+            }
         } catch (thrown: Throwable) {
             failure = thrown
         }
@@ -169,6 +173,22 @@ class CapacityObservationTest {
         assertEquals(123L, sampler.peaks().getValue("all").javaBytes)
         assertEquals(123L, sampler.peaks().getValue("reopen").javaBytes)
         assertEquals(interruptTheStop, keptInterrupt.get())
+    }
+
+    /**
+     * Waits until [stopping] parks in stop() and says how. Nothing signals that a thread parked, so this polls, and
+     * between checks waits on [stopped], which a stop() that gave up counts down.
+     */
+    private fun parkedIn(stopping: Thread, stopped: CountDownLatch): Thread.State {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (true) {
+            // Taken before the check, so a thread that parked while this thread was held up still counts.
+            val late = System.nanoTime() - deadline >= 0
+            val state = stopping.state
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) return state
+            assertFalse(late, "stop() did not park within 5 s; it is $state")
+            assertFalse(stopped.await(1, MILLISECONDS), "stop() returned while the reading was under way")
+        }
     }
 
     @Test
