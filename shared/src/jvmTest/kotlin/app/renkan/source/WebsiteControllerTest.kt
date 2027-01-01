@@ -320,7 +320,12 @@ class WebsiteControllerTest {
     @Test
     fun extensionWhoseRepositoryWasJustTurnedOnIsNotCalledDamaged() = websiteTest {
         setUp()
+        // A turned-off extension shows no other standing, so the sources show one that does first. Ready
+        // again can then only come from what they know once they have taken in that it is turned off.
+        found { it.copy(standing = Standing.Unreadable) }
+        source { it.standing == SourceStanding.ExtensionUnreadable }
         found { it.copy(standing = Standing.TurnedOff) }
+        source { it.standing == SourceStanding.Ready }
         // Its controller gives no file before it knows that the repository is on.
         code = null
         publish()
