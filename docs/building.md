@@ -79,7 +79,9 @@ Tests in `shared/src/androidDeviceTest` need a connected device or emulator. The
 ./gradlew :shared:connectedAndroidDeviceTest
 ```
 
-`PublishedExtensionTest` there also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
+In `WebsiteSourceTest`, the server returns 401 for `/private` and 403 for `/forbidden`, both with empty bodies. To repeat just that check against a local server with those responses, forward its port with `adb reverse tcp:8080 tcp:8080` and pass `-Pandroid.testInstrumentationRunnerArguments.class=app.renkan.source.WebsiteSourceTest#serverRefusalsAreRecordedOnlyForTheirOwnRequests -Pandroid.testInstrumentationRunnerArguments.renkan.refusalPort=8080` to the connected test task. Remove the mapping with `adb reverse --remove tcp:8080` afterwards. Without the port argument, the server runs inside the test.
+
+`PublishedExtensionTest` also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
 
 ```sh
 adb push komga.apk /data/local/tmp/komga.apk
@@ -109,6 +111,18 @@ adb shell am instrument -w -e class app.renkan.source.PublishedWebsiteTest \
 It allows each further site the source asks for, and logs every step it reached under `RenkanWebsite`. Reading the first chapter of the first title must give `renkan.websitePages` pages.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
+
+### Physical Android checks
+
+On a Nothing Phone (A142), Android 17 (API 37), with WebView 159, the connected suite finished with 116 passes, no failures and two picker tests skipped without folder arguments. Some tests return immediately without their opt-in arguments. The sign-in checks used local pages. A local server reached through USB returned 401 and 403 in successive calls. Only 401 requested sign-in, and only 403 supported a permission refusal. The two bind tests simulated a thrown `SecurityException` and a false return from `bindService`. A real account sign-in remains unchecked.
+
+With TalkBack 17 enabled, a temporary test activity showed the Compose screens with synthetic state. Keyboard focus moved through the grouped source actions and from Back through Sites, Add to library and the first chapter. The title stayed scrolled when the refused-site count changed. The reader offered no Retry for an empty action set and focused Retry when available. The title layout dialog exposed the three layouts and enabled direction choices for paged reading. Canceling Add and Rename by touch returned to Categories. TalkBack focus returned to the heading. With TalkBack off, neither button took keyboard focus on touch dismissal.
+
+The title sent accessibility content changes for a new refusal but none for an identical repeat. Two consecutive, identical repository failures each produced content changes. The logs did not expose the words spoken for these screens. Spoken order and announcement counts still need a listener.
+
+In the debug app the system picker granted access to a folder of three synthetic CBZ chapters. After one file moved, Rescan identified that chapter. Relinking it through the file picker and restarting kept read access to the document and the tree needed by the other two chapters. Moving and relinking the same file again released the previous document grant and preserved the saved place.
+
+In continuous mode an injected short swipe saved a position on page 1. A fling reached page 4. With a simulated drag still down, switching the system rotation to landscape and back preserved the settled position. A subsequent backward scroll changed the resume position without reducing furthest progress. Physical rotation by hand remains unchecked.
 
 ## Helper scripts
 
@@ -196,7 +210,7 @@ On Android and desktop, open **Check a backup** under **More** or from an empty 
 
 ### Restore, merge and linked chapters
 
-The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written, and before it prepares an import and again before it writes it, it needs at least 72 MiB free on the disk that holds your library. It refuses when there is less or the free space can't be read. Android stops at the preview for now, because the [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
+The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written, and before it prepares an import and again before it writes it, it needs at least 72 MiB free on the disk that holds your library. It refuses when there is less or the free space can't be read. Android stops at the preview for now. The [capacity measurements](capacity/restore-and-merge.md) have phone results for write times and native memory, including SQLite's page cache, but no phone limit or native reserve has been set from them.
 
 On the desktop, a fresh restore puts the selected records into an empty library. If Renkan says the library changed after you reviewed the backup, nothing was imported. Choose the file again to review it. If the library already has content, even removed titles, a merge lets you choose an existing collection or start a new one. For an existing collection, check that the backup came from the same library and say whether it came from the same device. **Compare** shows the changes before you review and confirm them.
 

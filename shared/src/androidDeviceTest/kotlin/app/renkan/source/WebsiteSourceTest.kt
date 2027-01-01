@@ -54,6 +54,7 @@ class WebsiteSourceTest {
             path.startsWith("/page/") -> "200 OK" to "<p><img src='${images.address}/image/$number${if (number == "13") "#endless" else "#mirrored"}'>".encodeToByteArray()
             path.startsWith("/image/") -> "200 OK" to shuffled
             path == "/private" -> "401 Unauthorized" to ByteArray(0)
+            path == "/forbidden" -> "403 Forbidden" to ByteArray(0)
             else -> "200 OK" to "<title>t</title><h1>Seed &amp; stone</h1>".encodeToByteArray()
         }
         it.getOutputStream().run {
@@ -113,10 +114,21 @@ class WebsiteSourceTest {
     }
 
     @Test
-    fun siteThatWantsASignInIsRememberedAsThat() = running { source, _ ->
-        val before = requests.mark()
-        assertFailsWith<SourceFailure> { source.say("heading: ${site.address}/private") }
-        assertEquals(SourceProblem.SignInNeeded, requests.problemSince(before))
+    fun serverRefusalsAreRecordedOnlyForTheirOwnRequests() {
+        val port = InstrumentationRegistry.getArguments().getString("renkan.refusalPort")?.toInt() ?: socket.localPort
+        val server = requireNotNull(SiteOrigin.of("http://127.0.0.1:$port", allowLoopback = true))
+        running(sites = setOf(server)) { source, _ ->
+            val before = requests.mark()
+            assertFailsWith<SourceFailure> { source.say("heading: ${server.address}/private") }
+            assertEquals(SourceProblem.SignInNeeded, requests.problemSince(before))
+            assertFalse(requests.acceptsSince(before, SourceProblem.NotPermitted))
+
+            val next = requests.mark()
+            assertFailsWith<SourceFailure> { source.say("heading: ${server.address}/forbidden") }
+            assertTrue(requests.acceptsSince(next, SourceProblem.NotPermitted))
+            assertFalse(requests.acceptsSince(next, SourceProblem.SignInNeeded))
+            assertEquals(null, requests.problemSince(next))
+        }
     }
 
     @Test
