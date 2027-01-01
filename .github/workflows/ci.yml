@@ -50,8 +50,15 @@ jobs:
     name: Build and test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 20
     steps:
+      - name: Note the start time
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -75,6 +82,7 @@ jobs:
           java-version: '21'
 
       - name: Set up Gradle
+        id: gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-provider: enhanced
@@ -82,10 +90,25 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
           validate-wrappers: true
 
+      # --continue runs every test task even after one fails, so each reports its own failures.
       - name: Test and build
-        run: ./gradlew --console=plain :shared:jvmTest :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :desktopApp:jar
+        id: test
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew --console=plain --continue :shared:jvmTest :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :desktopApp:jar 2>&1 | tee "$RUNNER_TEMP/test-and-build.log"
+
+      # Lint runs after failed tests too, so a lint error shows on the same run. It needs the code to compile, so
+      # after a failed Test and build it runs only when every failed task is a test task.
+      - name: Check that the code compiled
+        id: compiled
+        if: ${{ !cancelled() && steps.gradle.outcome == 'success' && steps.test.outcome != 'skipped' }}
+        env:
+          OUTCOME: ${{ steps.test.outcome }}
+        run: python3 .github/scripts/check_compiled.py --outcome "$OUTCOME" "$RUNNER_TEMP/test-and-build.log" >> "$GITHUB_OUTPUT"
 
       - name: Run Android lint
+        if: ${{ !cancelled() && steps.compiled.outputs.compiled == 'true' }}
         run: ./gradlew --console=plain :shared:lintAndroidMain :androidApp:lintDebug
 
       - name: Upload the JVM test results
@@ -98,14 +121,24 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload test reports
-        if: failure()
+      - name: Upload test results
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-reports
+          name: test-results-linux
           overwrite: true
-          path: shared/build/test-results/**/*.xml
+          path: |
+            shared/build/test-results/**/*.xml
+            androidApp/build/test-results/**/*.xml
+          if-no-files-found: ignore
           retention-days: 7
+
+      - name: Report failed tests and time
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: >-
+          python3 .github/scripts/report_tests.py --budget-minutes "$TIME_BUDGET_MINUTES" ${JOB_STARTED:+--started "$JOB_STARTED"}
+          shared/build/test-results/jvmTest shared/build/test-results/testAndroidHostTest
+          androidApp/build/test-results/testDebugUnitTest
 
   windows:
     name: Windows

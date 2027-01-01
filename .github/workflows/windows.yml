@@ -27,11 +27,18 @@ jobs:
           - shard: 2 of 2
             classes: -Prenkan.jvmTestExcept=.github/windows-jvm-test-shard.txt
             results: jvm-test-results-windows-2
+    env:
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 20
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Note the start time
+        run: '"JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -70,6 +77,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Report failed tests and time
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          $started = if ($env:JOB_STARTED) { @('--started', $env:JOB_STARTED) } else { @() }
+          python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES @started shared/build/test-results/jvmTest
+
   desktop:
     name: Windows package and launch
     runs-on: windows-2025
@@ -79,11 +92,17 @@ jobs:
       FIRST_VERSION: 1.0.0
       UPGRADE_VERSION: 1.0.1
       PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 15
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Note the start time
+        run: '"JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -252,3 +271,9 @@ jobs:
             ${{ runner.temp }}/renkan/*.json
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Report the time
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          $started = if ($env:JOB_STARTED) { @('--started', $env:JOB_STARTED) } else { @() }
+          python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES @started

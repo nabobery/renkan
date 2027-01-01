@@ -40,7 +40,7 @@ class SelectJobsTest(unittest.TestCase):
 
     def test_build_inputs_and_the_workflow_select_both(self):
         for path in ["gradle/libs.versions.toml", "gradle.properties", ".github/workflows/ci.yml",
-                     ".github/scripts/select_jobs.py"]:
+                     ".github/scripts/select_jobs.py", ".github/scripts/report_tests.py"]:
             self.assertEqual({"windows", "apple"}, self.selected(path), path)
 
     def test_every_build_script_that_gradle_configures_selects_both(self):
@@ -55,6 +55,9 @@ class SelectJobsTest(unittest.TestCase):
 
     def test_line_endings_select_both(self):
         self.assertEqual({"windows", "apple"}, self.selected(".gitattributes"))
+
+    def test_the_linux_compile_check_selects_neither(self):
+        self.assertEqual(set(), self.selected(".github/scripts/check_compiled.py"))
 
     def test_each_workflow_selects_its_own_job(self):
         self.assertEqual({"windows"}, self.selected(".github/workflows/windows.yml"))
