@@ -24,7 +24,8 @@ import kotlin.time.TimeSource
  * launcher stops taking it. Only the launcher's own watch of this process can then see it die.
  *
  * With `stalled-scan` it asks the launcher to hold each scan back for half a minute and waits until the launcher began
- * the first, so this process dies while the launcher waits for a scan.
+ * the first, so this process dies while the launcher waits for a scan. Only the launcher built with its test hooks
+ * reads that request, so the test names that launcher.
  */
 internal object ParentStandIn {
     @JvmStatic

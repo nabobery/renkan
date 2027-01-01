@@ -55,6 +55,9 @@ import okhttp3.OkHttpClient
 internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
     private val directory: Path = Files.createTempDirectory("renkan-windows-helper")
     private val launcherExe: Path = Path(checkNotNull(System.getProperty("renkan.windowsLauncher")) { "Gradle names the launcher." })
+
+    /** The launcher built with its test hooks, which alone reads [SCAN_STALL]. */
+    private val testLauncherExe: Path = Path(checkNotNull(System.getProperty("renkan.windowsTestLauncher")) { "Gradle names the test launcher." })
     private val fixtures = FixtureJars(directory)
     private val sinks = ControlSinks()
     private val packageName = "fixture.hostile"
@@ -77,8 +80,8 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
     /** Canaries that include the library at [libraryPath], which must exist before a launcher checks it. */
     private fun canaries(libraryPath: String) = Canaries(directory, libraryPath).also(made::add)
 
-    private fun launcher(canaries: Canaries) =
-        WindowsHelperLauncher(launcherExe, canaries.targets, mapOf("RENKAN_HELPER_TEST_CANARY" to canaries.environment))
+    private fun launcher(canaries: Canaries, environment: Map<String, String> = emptyMap()) =
+        WindowsHelperLauncher(launcherExe, canaries.targets, mapOf("RENKAN_HELPER_TEST_CANARY" to canaries.environment) + environment)
 
     /**
      * The fixture's plan. It names the canaries' disposable paths and the test's listeners, which no real helper
@@ -229,14 +232,17 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         }
     }
 
-    private fun standIn(vararg arguments: String) = ProcessBuilder(
+    private fun standIn(launcher: Path, vararg arguments: String) = ProcessBuilder(
         Path(System.getProperty("java.home"), "bin", "java.exe").toString(), "-cp", System.getProperty("java.class.path"), ParentStandIn::class.java.name,
-        launcherExe.toString(), *arguments,
+        launcher.toString(), *arguments,
     ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
 
-    /** Kills a stand-in for Renkan once it started a helper, and requires the helper gone [within] that and its profile removed. */
-    private suspend fun assertHelperEndsWhenRenkanDies(vararg arguments: String, within: Duration = 5.seconds) {
-        val parent = standIn(*arguments)
+    /**
+     * Kills a stand-in for Renkan once it started a helper through [launcher], and requires the helper gone [within]
+     * that and its profile removed.
+     */
+    private suspend fun assertHelperEndsWhenRenkanDies(vararg arguments: String, launcher: Path = launcherExe, within: Duration = 5.seconds) {
+        val parent = standIn(launcher, *arguments)
         try {
             val said = withContext(Dispatchers.IO) { parent.inputStream.bufferedReader().readLine() }
             val fields = checkNotNull(said) { "The stand-in started no helper." }.split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
@@ -269,7 +275,22 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
     @Test
     fun aHelperEndsAtOnceWhenRenkanDiesWhileTheLauncherWaitsForAScan() = libraryTest {
         // Each scan may take five seconds, so only a launcher that waits on Renkan's process beside the scan ends it sooner.
-        assertHelperEndsWhenRenkanDies("stalled-scan", within = 3.seconds)
+        assertHelperEndsWhenRenkanDies("stalled-scan", launcher = testLauncherExe, within = 3.seconds)
+    }
+
+    @Test
+    fun theLauncherRenkanShipsIgnoresTheTestsScanStall() = libraryTest { path ->
+        LibraryDatabase.open(path, PackageFormat.Jar).close()
+        val canaries = canaries(path)
+        val launcher = launcher(canaries, mapOf(SCAN_STALL to "30000"))
+        val guest = HelperSupervisor(launcher).start()
+        val helper = launcher.started.single()
+        // A stalled scan would pass its 5 second deadline and fail the helper, so a clean one shows the stall was ignored.
+        until("The launcher finished a scan.") { cleanScans(helper).any { it["canaries"] == canaries.targets.size + 1 } }
+        guest.end()
+        assertTrue(guest.awaitExit())
+        assertPassed(helper)
+        assertFalse("helper scan stalling" in helper.launcherLines, helper.launcherLines.joinToString("\n"))
     }
 
     @Test
@@ -299,5 +320,6 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
 
     private companion object {
         val SCAN_FIELD = Regex("""\b(\w+)=(\d+)""")
+        const val SCAN_STALL = "RENKAN_HELPER_SCAN_STALL_MILLIS"
     }
 }

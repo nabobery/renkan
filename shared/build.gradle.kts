@@ -200,6 +200,7 @@ tasks.register<Test>("windowsTest") {
     onlyIf("-Prenkan.windowsTest=true on Windows") { requested.get() && System.getProperty("os.name").startsWith("Windows") }
     jvmArgumentProviders.add(HelperJarArgument(windowsHelperJar.flatMap { it.archiveFile }))
     systemProperty("renkan.windowsLauncher", rootProject.layout.buildDirectory.file("windowsHost/launcher.exe").get().asFile.absolutePath)
+    systemProperty("renkan.windowsTestLauncher", rootProject.layout.buildDirectory.file("windowsHost/launcher-test.exe").get().asFile.absolutePath)
     outputs.upToDateWhen { false }
     outputs.cacheIf { false }
 }

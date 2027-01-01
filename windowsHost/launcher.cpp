@@ -907,7 +907,7 @@ Scan scan(const ScanInput& input) {
 // Runs scan on a thread of its own, within scanLimit, so a query that blocks cannot hold up the launcher. What the
 // scan uses it owns, so one left behind after its deadline touches nothing the launcher closes or frees. It waits on
 // parent, Renkan's process, and on the scan together, so Renkan's death ends the wait at once, however long the scan
-// would still take. Only tests set stallMillis, through RENKAN_HELPER_SCAN_STALL_MILLIS, to hold a scan back.
+// would still take. Only the test build sets stallMillis, through RENKAN_HELPER_SCAN_STALL_MILLIS, to hold a scan back.
 Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd,
                 const std::vector<relay::Target>& targets, HANDLE parent, DWORD stallMillis) {
     Scan found;
@@ -952,8 +952,12 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
     }
 }
 
-// How long tests ask each scan to wait before it looks, at most a minute. Renkan never sets it.
+// How long tests ask each scan to wait before it looks, at most a minute. Only the test build, compiled with
+// RENKAN_LAUNCHER_TEST_HOOKS, reads it. The launcher Renkan ships ignores it, whoever sets it.
 DWORD scanStall() {
+#ifndef RENKAN_LAUNCHER_TEST_HOOKS
+    return 0;
+#else
     wchar_t text[16];
     SetLastError(ERROR_SUCCESS);
     DWORD size = GetEnvironmentVariableW(L"RENKAN_HELPER_SCAN_STALL_MILLIS", text, 16);
@@ -966,6 +970,7 @@ DWORD scanStall() {
     auto millis = wcstoul(text, &end, 10);
     require(end == text + size && millis <= 60000, "scan stall");
     return DWORD(millis);
+#endif
 }
 
 std::vector<relay::Target> canaryTargets() {
