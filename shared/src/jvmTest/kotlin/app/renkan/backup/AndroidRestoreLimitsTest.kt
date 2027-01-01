@@ -8,6 +8,7 @@ import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.MergeLimits
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.seed
@@ -26,6 +27,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
@@ -257,5 +259,17 @@ class AndroidRestoreLimitsTest {
         w.merge.confirm()
         assertTrue(assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported && it !== prior }).isMerge)
         assertEquals(2, receipts())
+    }
+
+    @Test
+    fun aMergeAdmitsNothingInAnyPhaseWithoutTheNativeReserve() = runBlocking {
+        val limits = MergeLimits(100_000, 1_000_000, 10_000_000, 1L shl 20, 4L shl 20)
+        val target = RestoreTarget(Path.of("library.db").toAbsolutePath(), Path.of("staging").toAbsolutePath())
+        val disk = DatabaseSpace({ Long.MAX_VALUE }, ANDROID_WRITE_SPACE)
+        for (phase in MergePhase.entries) {
+            val usage = MergeUsage(phase, RestoreUsage(RestorePhase.Preview, 1), limits)
+            assertEquals(null, AndroidMergeCapacity(disk, NativeRoom({ ANDROID_NATIVE_RESERVE - 1 })).admit(target, usage), "$phase")
+            assertEquals(usage.leastBytes(), AndroidMergeCapacity(disk, NativeRoom({ ANDROID_NATIVE_RESERVE })).admit(target, usage), "$phase")
+        }
     }
 }
