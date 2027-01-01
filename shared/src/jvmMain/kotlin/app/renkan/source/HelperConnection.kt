@@ -56,6 +56,9 @@ internal class HelperConnection(
     /** The code's frames, which the writer sends right after the open and before anything queued behind it. */
     private var code: Iterator<ByteArray>? = null
 
+    /** The code's last frame is still to be written, so the open counts as unanswered even once its answer ended. */
+    private var sendingCode = false
+
     /**
      * Every call ID up to this one counts as used. Those above it that were are in [usedAbove], which
      * stays small as IDs are used in about the order they are taken. An ID taken but never used would
@@ -113,6 +116,7 @@ internal class HelperConnection(
         this.fetches = fetches
         opened = true
         this.code = code.frames()
+        sendingCode = true
         CallStream(0).also {
             calls[0] = it
             queue(HelperFrame(HelperFrameType.Open, 0, payload))
@@ -234,6 +238,7 @@ internal class HelperConnection(
                 HelperFrameType.Answer -> answer(id).take(frame.payload)
                 HelperFrameType.AnswerEnd -> {
                     answer(id).end()
+                    if (id == 0 && sendingCode) return
                     calls -= id
                     return@synchronized { answered(id) }
                 }
@@ -251,7 +256,7 @@ internal class HelperConnection(
     }
 
     /** Called holding [lock]. Every frame for a call the helper ended already breaks the protocol. */
-    private fun answer(id: Int): CallStream = calls[id] ?: throw HelperProtocolException(if (used(id)) "Call $id had its answer ended already." else "There is no call $id.")
+    private fun answer(id: Int): CallStream = calls[id]?.takeUnless { it.ended } ?: throw HelperProtocolException(if (used(id)) "Call $id had its answer ended already." else "There is no call $id.")
 
     /** Called holding [lock]. A fetch that ended is still mentioned, since its end and the helper's frames cross. */
     private fun fetch(id: Int): FetchStream? = fetchStreams[id] ?: if (id <= lastFetch) null else throw HelperProtocolException("There is no fetch $id.")
@@ -312,6 +317,12 @@ internal class HelperConnection(
             writer.write(HelperFrame(HelperFrameType.Code, 0, next))
         }
         writer.flush()
+        // The helper may have ended the open's answer before its code was all written.
+        val openEnded = synchronized(lock) {
+            sendingCode = false
+            (failure == null && calls[0]?.ended == true).also { if (it) calls -= 0 }
+        }
+        if (openEnded) answered(0)
     }
 
     /** Waits on [lock], which the caller holds. */
@@ -344,7 +355,8 @@ internal class HelperConnection(
         /** How much more the helper may send before Renkan reads some. */
         private var window = HelperWire.WINDOW
         private var unacknowledged = 0
-        private var ended = false
+        var ended = false
+            private set
         private var closed = false
 
         fun take(payload: ByteArray) {

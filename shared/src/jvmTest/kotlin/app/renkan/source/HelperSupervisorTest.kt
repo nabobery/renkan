@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.Path
 import kotlin.test.Test
@@ -73,6 +74,72 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         override val output: OutputStream = OutputStream.nullOutputStream()
         override fun killTree() = killed.countDown()
         override fun awaitExit(timeout: Duration): Boolean = confirms && killed.count == 0L
+    }
+
+    /**
+     * A helper that is no process and stops reading within its code, whatever the pipe could hold: it
+     * says hello, takes the open and one Code frame whole, then holds the writer in the next until it is
+     * ended. If it [answersEarly], it ends the open's answer as it stops reading.
+     */
+    private class StopsReadingCode(private val answersEarly: Boolean) : HelperProcess {
+        private val killed = CountDownLatch(1)
+        private val toParent = LinkedBlockingQueue<ByteArray>()
+        private var codeFrames = 0
+
+        /** Completes once one Code frame went through whole and the writer is held in the next. */
+        val codeBegan = CompletableDeferred<Unit>()
+
+        init {
+            toParent.put(frames(HelperFrame(HelperFrameType.Hello, 0)))
+        }
+
+        private fun frames(vararg frames: HelperFrame) = java.io.ByteArrayOutputStream().also { out -> HelperFrameWriter(out).let { writer -> frames.forEach(writer::write) } }.toByteArray()
+
+        override val pid = 4343L
+        override val input: InputStream = object : InputStream() {
+            private var current = ByteArray(0)
+            private var at = 0
+
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) == -1) -1 else one[0].toInt() and 0xFF
+            }
+
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                if (at == current.size) {
+                    current = toParent.take()
+                    at = 0
+                    if (current.isEmpty()) return (-1).also { toParent.put(current) }
+                }
+                val count = minOf(length, current.size - at)
+                current.copyInto(bytes, offset, at, at + count)
+                at += count
+                return count
+            }
+        }
+        override val output: OutputStream = object : OutputStream() {
+            override fun write(byte: Int) = write(byteArrayOf(byte.toByte()), 0, 1)
+
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                if (killed.count == 0L) throw IOException("The helper is gone.")
+                val codeHeader = length == HelperWire.HEADER_BYTES && bytes[offset + 1] == HelperFrameType.Code.code.toByte()
+                if (!codeHeader || ++codeFrames < 2) return
+                if (answersEarly) {
+                    val answer = java.io.ByteArrayOutputStream().also { FramedOutput(it).run { write(byteArrayOf(1)); finish() } }.toByteArray()
+                    toParent.put(frames(HelperFrame(HelperFrameType.Answer, 0, answer), HelperFrame(HelperFrameType.AnswerEnd, 0)))
+                }
+                codeBegan.complete(Unit)
+                killed.await()
+                throw IOException("The helper is gone.")
+            }
+        }
+
+        override fun killTree() {
+            killed.countDown()
+            toParent.put(ByteArray(0))
+        }
+
+        override fun awaitExit(timeout: Duration): Boolean = killed.count == 0L
     }
 
     private fun alive(pid: Long) = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
@@ -403,14 +470,35 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     @Test
     fun aHelperThatStopsReadingItsCodeIsEndedByTheOpensWatchdog() = test {
-        val supervisor = HelperSupervisor(Scripted("silent"), limits.copy(call = 300.milliseconds))
+        val helper = StopsReadingCode(answersEarly = false)
+        val supervisor = HelperSupervisor({ helper }, limits.copy(call = 300.milliseconds))
         val guest = supervisor.started(open = false)
-        val part = ByteArray(1024 * 1024)
-        val jar = TestCode.jar(*Array(8) { "r/$it" to part })
+        val jar = TestCode.jar("r/big" to ByteArray(3 * HelperWire.MAX_DATA))
         guest.open(SourceId(1), emptyMap(), jar, SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) }))
-        // The pipe fills long before the code is sent, and only the open's watchdog ends the helper.
-        assertEndedAndGone(guest)
-        assertIs<HelperProtocolException>(guest.endedBecause)
+        // The code began to arrive before the helper stopped reading, and only the open's watchdog ends it.
+        withTimeout(5.seconds) { helper.codeBegan.await() }
+        assertTrue(withTimeout(5.seconds) { guest.awaitExit() })
+        val cause = assertIs<HelperProtocolException>(guest.endedBecause)
+        assertTrue("Call 0" in cause.message.orEmpty(), cause.message)
+        assertNull(supervisor.unconfirmedHelper)
+    }
+
+    @Test
+    fun anOpenAnsweredBeforeItsCodeWasSentKeepsItsWatchdog() = test {
+        val helper = StopsReadingCode(answersEarly = true)
+        val supervisor = HelperSupervisor({ helper }, limits.copy(call = 300.milliseconds))
+        val guest = supervisor.started(open = false)
+        val jar = TestCode.jar("r/big" to ByteArray(3 * HelperWire.MAX_DATA))
+        val line = guest.open(SourceId(1), emptyMap(), jar, SourceRelay(guest, broker(), 20.seconds, imageDeadline = { delay(it) }))
+        withTimeout(5.seconds) { helper.codeBegan.await() }
+        // The open's answer came whole and ended while its code still waits to be written.
+        withContext(Dispatchers.IO) {
+            assertContentEquals(byteArrayOf(1), FramedInput(line.input).readAtMost(16))
+            assertEquals(-1, line.input.read())
+        }
+        assertTrue(withTimeout(5.seconds) { guest.awaitExit() })
+        val cause = assertIs<HelperProtocolException>(guest.endedBecause)
+        assertTrue("Call 0" in cause.message.orEmpty(), cause.message)
         assertNull(supervisor.unconfirmedHelper)
     }
 

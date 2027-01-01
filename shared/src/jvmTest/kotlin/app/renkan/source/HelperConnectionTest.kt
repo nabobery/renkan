@@ -95,8 +95,8 @@ internal class HelperConnectionTest {
         while (!condition()) delay(10)
     }
 
-    private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000) =
-        HelperConnection(feed, output, lost = { lost.complete(it) }, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes).also(made::add)
+    private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000, answered: (Int) -> Unit = {}) =
+        HelperConnection(feed, output, lost = { lost.complete(it) }, answered = answered, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes).also(made::add)
 
     private val noFetches = object : HelperFetches {
         override fun fetch(number: Int, request: ByteArray, line: SourceLine) = line.close()
@@ -211,6 +211,47 @@ internal class HelperConnectionTest {
         val cause = withTimeout(5.seconds) { lost.await() }
         assertEquals("The extension's code could not be sent.", cause.message)
         assertIs<IllegalStateException>(cause.cause)
+    }
+
+    @Test
+    fun anOpenAnsweredBeforeItsCodeWasSentIsAnsweredOnlyOnceTheCodeIs() = test {
+        val output = Stalled()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val answered = CompletableDeferred<Int>()
+        val connection = connection(output, answered = { answered.complete(it) }).apply { start() }
+        try {
+            val line = connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches)
+            output.stalled.await()
+            feed.send(HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 0))
+            // Its answer came whole and ended, and the open stays unanswered while its code waits.
+            assertContentEquals(byteArrayOf(1), FramedInput(line.input).readAtMost(16))
+            assertEquals(-1, line.input.read())
+            assertTrue(connection.answering(0))
+            assertFalse(answered.isCompleted)
+
+            output.release()
+            assertEquals(0, withTimeout(5.seconds) { answered.await() })
+            assertFalse(connection.answering(0))
+            assertFalse(lost.isCompleted)
+        } finally {
+            output.release()
+        }
+    }
+
+    @Test
+    fun anAnswerAfterAnOpensEarlyEndBreaksTheProtocolWhileItsCodeWaits() = test {
+        val output = Stalled()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection(output).apply { start() }
+        try {
+            connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches)
+            output.stalled.await()
+            feed.send(HelperFrame(HelperFrameType.AnswerEnd, 0), HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))))
+            val cause = withTimeout(5.seconds) { lost.await() }
+            assertEquals("Call 0 had its answer ended already.", cause.message)
+        } finally {
+            output.release()
+        }
     }
 
     @Test
