@@ -204,8 +204,19 @@ class SourceController(
             }
         }
         scope.launch(work) { gateway.keyStoreChecking.collect { checking -> synchronized(lock) { mutableState.update { it.copy(checkingKeyStore = checking) } } } }
-        // Whatever a check answered, what the sources show may have changed.
-        scope.launch(work) { gateway.keyStoreChecked.drop(1).collect { publish() } }
+        scope.launch(work) {
+            var seen = gateway.keyStoreChecked.value.checks
+            gateway.keyStoreChecked.drop(1).collect { checked ->
+                // One passed over may have ended the wait.
+                val skipped = checked.checks > seen + 1
+                seen = checked.checks
+                when (val answer = checked.answer) {
+                    is KeyStoreCheck.Waiting -> if (skipped) publish() else showKeyStoreWaiting(answer.problem)
+                    KeyStoreCheck.Ready, KeyStoreCheck.NoKey -> publish()
+                    null -> if (skipped) publish()
+                }
+            }
+        }
     }
 
     override fun checkKeyStore() {
@@ -1317,6 +1328,22 @@ class SourceController(
     private suspend fun settle() {
         answerOf { gateway.endWhatIsNotPermitted() }
         publish()
+    }
+
+    /**
+     * Shows [problem] for every source the key store keeps from starting, which a check found it still has, without
+     * reading each source's secret again.
+     */
+    private suspend fun showKeyStoreWaiting(problem: KeyStoreProblem) = publishing.withLock {
+        synchronized(lock) {
+            mutableState.update { state ->
+                state.copy(
+                    sources = state.sources.map { source ->
+                        if (source.standing is SourceStanding.KeyStoreUnavailable) source.copy(standing = SourceStanding.KeyStoreUnavailable(problem)) else source
+                    },
+                )
+            }
+        }
     }
 
     private suspend fun publish() = publishing.withLock {

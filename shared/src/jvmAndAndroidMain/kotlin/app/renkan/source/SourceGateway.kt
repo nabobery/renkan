@@ -155,8 +155,8 @@ class SourceGateway(
     /** Whether the key store is being checked. */
     val keyStoreChecking: StateFlow<Boolean> get() = keyStore.checking
 
-    /** How many checks of the key store ended. */
-    val keyStoreChecked: StateFlow<Long> get() = keyStore.checked
+    /** How many checks of the key store ended, and what the last one answered. */
+    val keyStoreChecked: StateFlow<CheckedKeyStore> get() = keyStore.checked
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)

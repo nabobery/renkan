@@ -329,8 +329,9 @@ class SourceGatewayTest {
         gateway.keyStoreRetries = listOf(10.milliseconds)
         val changes = gateway.sourceChanges.value
         for (source in sources) assertProblem(SourceProblem.KeyStoreLocked) { gateway.titles(source, SourceQuery.Popular, 1) }
-        val sourceReads = secrets.storeReads.get() - secrets.checks.get()
         withTimeout(10.seconds) { entered.receive() }
+        // Taken while the one check waits at its start, where it has counted itself and nothing else can count.
+        val sourceReads = secrets.storeReads.get() - secrets.checks.get()
         assertTrue(gateway.keyStoreChecking.value)
 
         // Asked again while the store's check runs, which joins it.
@@ -385,8 +386,10 @@ class SourceGatewayTest {
         secrets.checking = {}
         secrets.locked = KeyStoreProblem.Locked
         gateway.keyStoreRetries = listOf(10.milliseconds)
+        val checked = gateway.keyStoreChecked.value
         assertProblem(SourceProblem.KeyStoreLocked) { gateway.titles(source, SourceQuery.Popular, 1) }
-        withTimeout(10.seconds) { while (secrets.checks.get() < 3) delay(10.milliseconds) }
+        // Two checks that found it locked: the failure waits again, and the wait goes on.
+        withTimeout(10.seconds) { gateway.keyStoreChecked.first { it.checks >= checked.checks + 2 } }
         secrets.locked = null
         withTimeout(10.seconds) { gateway.sourceChanges.first { it > changes + 1 } }
         gateway.titles(source, SourceQuery.Popular, 1)

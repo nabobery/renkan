@@ -1383,6 +1383,27 @@ class SourceControllerTest {
     }
 
     @Test
+    fun aCheckThatFindsTheStoreStillWaitingShowsItsAnswerWithoutReadingEachSource() = sourcesTest {
+        val configured = listOf(setUp(0), setUp(1))
+        val store = MemoryWrappingKeyStore()
+        val folder = root.resolve("source-secrets")
+        val writer = DesktopSourceSecrets(folder, store)
+        for (source in configured) writer.write(source.id, secrets.kept.getValue(source.id))
+        fun waiting(problem: KeyStoreProblem): (SourcesState) -> Boolean = { state ->
+            state.sources.size == configured.size && state.sources.all { it.standing == SourceStanding.KeyStoreUnavailable(problem) }
+        }
+        store.problem = KeyStoreProblem.Locked
+        restart(DesktopSourceSecrets(folder, store))
+        until(waiting(KeyStoreProblem.Locked))
+        val loads = store.loads.get()
+
+        store.problem = KeyStoreProblem.Denied
+        sources.checkKeyStore()
+        until { !it.checkingKeyStore && waiting(KeyStoreProblem.Denied)(it) }
+        assertEquals(loads + 1, store.loads.get(), "One check asks the store once, however many sources wait for it.")
+    }
+
+    @Test
     fun checkAgainShowsASourceOnceTheStoreAnswersWithoutARestart() = sourcesTest {
         val source = setUp()
         val store = MemoryWrappingKeyStore()

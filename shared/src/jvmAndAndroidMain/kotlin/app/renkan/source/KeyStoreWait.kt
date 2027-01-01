@@ -42,13 +42,13 @@ internal class KeyStoreWait(
     private var last: Pair<TimeMark, KeyStoreCheck>? = null
 
     private val mutableChecking = MutableStateFlow(false)
-    private val mutableChecked = MutableStateFlow(0L)
+    private val mutableChecked = MutableStateFlow(CheckedKeyStore())
 
     /** Whether a check runs. */
     val checking: StateFlow<Boolean> = mutableChecking.asStateFlow()
 
-    /** How many checks ended, counted once each has settled the wait. */
-    val checked: StateFlow<Long> = mutableChecked.asStateFlow()
+    /** The checks that ended, each once it has settled the wait. */
+    val checked: StateFlow<CheckedKeyStore> = mutableChecked.asStateFlow()
 
     /** Starts the wait, unless it is under way. */
     fun await() {
@@ -65,11 +65,16 @@ internal class KeyStoreWait(
      * answers what that check did.
      */
     suspend fun checkAgain(): KeyStoreCheck {
-        synchronized(lock) {
-            val recent = last
-            if (running == null && recent != null && recent.first.elapsedNow() < REST) return recent.second
+        // Joining, answering from the last check and reserving a new one are one decision, so no check can end between them.
+        val joined = synchronized(lock) {
+            running ?: run {
+                val recent = last
+                if (recent != null && recent.first.elapsedNow() < REST) return recent.second
+                reserve()
+            }
         }
-        return shared().await()
+        joined.start()
+        return joined.await()
     }
 
     private suspend fun checkOnSchedule() {
@@ -77,29 +82,29 @@ internal class KeyStoreWait(
         while (true) {
             val waits = retries()
             delay(waits[minOf(asked++, waits.lastIndex)])
-            shared().await()
+            val joined = synchronized(lock) { running ?: reserve() }
+            joined.start()
+            joined.await()
         }
     }
 
-    private fun shared(): Deferred<KeyStoreCheck> {
-        val started = synchronized(lock) {
-            running?.let { return it }
-            scope.async(start = CoroutineStart.LAZY) { settle(answer()) }.also {
-                running = it
-                mutableChecking.value = true
-            }
-        }
-        started.invokeOnCompletion {
+    /** The check that runs next, which its caller starts once it let go of [lock]. Called while holding [lock]. */
+    private fun reserve(): Deferred<KeyStoreCheck> {
+        val reserved = scope.async(start = CoroutineStart.LAZY) { settle(answer()) }
+        running = reserved
+        mutableChecking.value = true
+        reserved.invokeOnCompletion { cause ->
             synchronized(lock) {
-                if (running === started) {
+                if (running === reserved) {
                     running = null
                     mutableChecking.value = false
                 }
+                // What [settle] kept, since no other check ran since.
+                val answer = if (cause == null) last?.second else null
+                mutableChecked.update { CheckedKeyStore(it.checks + 1, answer) }
             }
-            mutableChecked.update { it + 1 }
         }
-        started.start()
-        return started
+        return reserved
     }
 
     /** What the store answers. One that fails in a way it should not could not say, so the wait goes on. */
@@ -128,3 +133,6 @@ internal class KeyStoreWait(
         val REST = 2.seconds
     }
 }
+
+/** How many checks of the key store ended, and what the last answered, or null when it was cancelled. */
+data class CheckedKeyStore(val checks: Long = 0, val answer: KeyStoreCheck? = null)
