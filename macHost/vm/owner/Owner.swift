@@ -62,13 +62,25 @@ func processRecord(_ pid: pid_t) -> ProcessRecord? {
                          path: String(decoding: path, as: UTF8.self))
 }
 
+/// The executable path of the process [token] names, or nil once that process is gone or another holds its PID. The
+/// kernel compares the token's PID version with the live process's, so a reused PID never answers for the token.
+func pathOf(_ token: audit_token_t) -> String? {
+    var token = token
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    guard proc_pidpath_audittoken(&token, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+    return String(cString: buffer)
+}
+
 enum Attribution {
     case service(ProcessRecord, pidVersion: Int32)
     case refused(String)
 }
 
 /// The VZ service process that holds the other end of the guest's stream, named by the socket's own peer
-/// credentials. VZ hands the owner one end of a local socket whose other end the service holds.
+/// credentials. VZ hands the owner one end of a local socket whose other end the service holds. The `sysctl` record
+/// is read between two checks that the peer's audit token still names the live process, so the record is that
+/// generation's: a PID that changed hands in between fails the second check, and a PID never returns to an earlier
+/// generation.
 func attribute(_ fd: Int32, owner: ProcessRecord) -> Attribution {
     var address = sockaddr_storage()
     var addressLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
@@ -83,11 +95,12 @@ func attribute(_ fd: Int32, owner: ProcessRecord) -> Attribution {
     length = socklen_t(MemoryLayout<audit_token_t>.size)
     guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0 else { return .refused("no peer token") }
     guard audit_token_to_pid(token) == pid, pid > 1, pid != owner.pid else { return .refused("peer is not another process") }
-    guard let first = processRecord(pid) else { return .refused("peer gone") }
-    guard first.path == servicePath else { return .refused("peer is not the VZ service") }
-    guard !first.startsBefore(owner) else { return .refused("peer started before the owner") }
-    guard processRecord(pid) == first else { return .refused("peer replaced during attribution") }
-    return .service(first, pidVersion: audit_token_to_pidversion(token))
+    guard let before = pathOf(token) else { return .refused("peer gone") }
+    guard before == servicePath else { return .refused("peer is not the VZ service") }
+    guard let record = processRecord(pid), record.path == servicePath else { return .refused("peer replaced during attribution") }
+    guard !record.startsBefore(owner) else { return .refused("peer started before the owner") }
+    guard pathOf(token) == servicePath else { return .refused("peer replaced during attribution") }
+    return .service(record, pidVersion: audit_token_to_pidversion(token))
 }
 
 func badArguments() -> Never {
