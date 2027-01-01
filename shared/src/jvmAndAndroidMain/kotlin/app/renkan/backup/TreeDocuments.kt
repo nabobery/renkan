@@ -224,9 +224,8 @@ internal class TreeFolder(
     }
 
     /**
-     * Every copy at the top of the tree and in the claim folders cleanup left there: a document that didn't read back
-     * as the copy cleanup meant to delete, or a claimed copy kept while too few newer ones remained. A fresh install
-     * has no records of them, so recovery reads them from here.
+     * Every copy at the top of the tree and in the claim folders cleanup left there, which hold only what couldn't be
+     * checked as the copy it meant to delete. A fresh install has no records of them, so recovery reads them from here.
      */
     private fun candidates(): Set<String> {
         val entries = documents.children(capacity.maxFiles)
