@@ -2,6 +2,7 @@
 #include "probe/trace.h"
 #include "ac_access.h"
 #include "probe/frame.h"
+#include "relay.h"
 #include <iostream>
 
 namespace {
@@ -129,6 +130,45 @@ bool gateChecks() {
     return passed;
 }
 
+
+bool relayChecks() {
+    bool passed = true;
+    auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cerr << "Relay: " << what << "\n";
+            passed = false;
+        }
+    };
+    constexpr auto unread = relay::unreadPipeBytes;
+    expect(relay::withinRunningBound(1000 + unread, 1000), "bytes the pipe may hold must pass while the helper runs");
+    expect(!relay::withinRunningBound(1001 + unread, 1000), "a write beyond the pipe's buffer must fail");
+    expect(relay::nothingStored(1000, 1000) && relay::nothingStored(999, 1000), "relayed bytes must not count as stored");
+    expect(!relay::nothingStored(1001, 1000), "one byte beyond the relayed ones must count as stored");
+
+    std::vector<relay::Target> targets;
+    expect(relay::parseTargets(L"file:C:\\a b\\db|hkcu:Software\\Renkan-test", targets) && targets.size() == 2 &&
+           !targets[0].registry && targets[0].path == L"C:\\a b\\db" && targets[1].registry &&
+           targets[1].path == L"Software\\Renkan-test", "targets must keep their kinds and paths");
+    expect(relay::parseTargets(L"", targets) && targets.empty(), "no targets must be no list");
+    for (auto text : {L"file:", L"hklm:Software", L"file:a||file:b", L"file:a|", L"C:\\db"}) {
+        expect(!relay::parseTargets(text, targets), "accepted a malformed target list");
+    }
+    std::wstring many;
+    for (size_t i = 0; i <= relay::maxTargets; ++i) many += (i ? L"|" : L"") + std::wstring(L"file:x");
+    expect(!relay::parseTargets(many, targets), "accepted more targets than allowed");
+
+    std::vector<relay::Entry> before{{L"a", 1, 2, 16}, {L"a\\b", 3, 4, 32}};
+    expect(relay::changes(before, {before[1], before[0]}).empty(), "the order of a listing must not count as a change");
+    auto grown = before;
+    grown.push_back({L"c", 0, 0, 32});
+    expect(relay::changes(before, grown) == std::vector<std::wstring>{L"c"}, "missed an added entry");
+    expect(relay::changes(grown, before) == std::vector<std::wstring>{L"c"}, "missed a removed entry");
+    auto written = before;
+    written[1].written = 5;
+    expect(relay::changes(before, written) == std::vector<std::wstring>{L"a\\b"}, "missed a changed entry");
+    return passed;
+}
+
 }  // namespace
 
 int main() {
@@ -167,6 +207,7 @@ int main() {
     }
     passed = handleChecks() && passed;
     passed = gateChecks() && passed;
+    passed = relayChecks() && passed;
     PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
     strict.RaiseExceptionOnInvalidHandleReference = strict.HandleExceptionsPermanentlyEnabled = 1;
     if (!SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict, sizeof(strict))) {
@@ -180,6 +221,6 @@ int main() {
         }
     }
     if (!passed) return 1;
-    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan and lowering gate\n";
+    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan, lowering gate and helper relay rules\n";
     return 0;
 }

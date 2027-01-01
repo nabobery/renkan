@@ -1,5 +1,10 @@
 #include "job.h"
+#include "relay.h"
+#include "probe/lower.h"
+#include <atomic>
 #include <fstream>
+#include <future>
+#include <thread>
 
 struct Channel {
     Handle parent, child;
@@ -23,11 +28,11 @@ struct Channel {
         }
     }
 
-    Channel(HANDLE owner, bool send) : job(owner) {
+    Channel(HANDLE owner, bool send, DWORD buffer = 8192) : job(owner) {
         auto name = L"\\\\.\\pipe\\" + uniqueName();
         parent = own(CreateNamedPipeW(name.c_str(), FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED |
                           (send ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND), PIPE_REJECT_REMOTE_CLIENTS,
-                          1, 8192, 8192, 0, nullptr), "private pipe");
+                          1, buffer, buffer, 0, nullptr), "private pipe");
         SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
         child = own(CreateFileW(name.c_str(), send ? GENERIC_READ : GENERIC_WRITE, 0, &security,
                                 OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr), "pipe client");
@@ -478,10 +483,590 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     }
 }
 
+
+// ---- Helper mode ----
+//
+// Starts the desktop source helper, which runs extension code, under the lowered token with read-only scratch
+// and a protected AC folder, and relays its two pipes to Renkan through this launcher's standard input and output.
+// Standard output carries nothing but the helper's frames: the launcher's own lines go to standard error. Before
+// resuming the helper the launcher waits for Renkan to take its own handle to it, so Renkan can confirm its exit.
+// While the helper runs, and once it ended, the launcher checks it from outside and ends it on the first failure.
+
+namespace helper {
+
+constexpr DWORD relayChunk = 64 * 1024;
+constexpr ULONGLONG resumeMillis = 10000, scanMillis = 1000, gracefulMillis = 2000, drainMillis = 1000;
+constexpr auto scanLimit = std::chrono::seconds(5);
+
+struct Moved {
+    enum State { Bytes, Ended, Stopped } state;
+    DWORD bytes;
+};
+
+bool pipeEnded(DWORD error) {
+    return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA || error == ERROR_PIPE_NOT_CONNECTED;
+}
+
+// Runs one overlapped transfer on a pipe's own end and waits for it, or for stop.
+Moved transfer(HANDLE pipe, bool write, BYTE* bytes, DWORD size, HANDLE stop) {
+    auto event = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "relay event");
+    OVERLAPPED op{};
+    op.hEvent = event.get();
+    DWORD done = 0;
+    BOOL ok = write ? WriteFile(pipe, bytes, size, &done, &op) : ReadFile(pipe, bytes, size, &done, &op);
+    if (ok) return {Moved::Bytes, done};
+    DWORD error = GetLastError();
+    if (pipeEnded(error)) return {Moved::Ended, 0};
+    require(error == ERROR_IO_PENDING, "relay transfer", error);
+    HANDLE waits[] = {event.get(), stop};
+    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0) {
+        CancelIoEx(pipe, &op);
+        if (WaitForSingleObject(event.get(), 1000) != WAIT_OBJECT_0) ExitProcess(3);
+        // Bytes the transfer moved before it was cancelled still count.
+        if (GetOverlappedResult(pipe, &op, &done, FALSE) && done) return {Moved::Bytes, done};
+        return {Moved::Stopped, 0};
+    }
+    if (GetOverlappedResult(pipe, &op, &done, FALSE)) return {Moved::Bytes, done};
+    error = GetLastError();
+    require(pipeEnded(error), "relay completion", error);
+    return {Moved::Ended, 0};
+}
+
+Handle manualEvent(const char* what) {
+    return own(CreateEventW(nullptr, TRUE, FALSE, nullptr), what);
+}
+
+// Copies Renkan's input to the helper's input pipe and the helper's output pipe to Renkan's output, counting both.
+struct Link {
+    HANDLE control, data;
+    Handle stopForward = manualEvent("relay stop"), stopBackward = manualEvent("relay stop");
+    Handle inputEnded = manualEvent("input ended"), outputEnded = manualEvent("output ended");
+    Handle drained = manualEvent("output drained");
+    std::atomic<unsigned long long> toHelper{0}, fromHelper{0};
+    std::thread forward, backward;
+
+    Link(HANDLE controlPipe, HANDLE dataPipe) : control(controlPipe), data(dataPipe) {}
+
+    void start() {
+        forward = std::thread([this] { forwardAll(); });
+        backward = std::thread([this] { backwardAll(); });
+    }
+
+    void forwardAll() {
+        try {
+            std::vector<BYTE> buffer(relayChunk);
+            HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+            for (;;) {
+                DWORD read = 0;
+                if (!ReadFile(in, buffer.data(), relayChunk, &read, nullptr) || !read) break;
+                for (DWORD at = 0; at < read;) {
+                    auto moved = transfer(control, true, buffer.data() + at, read - at, stopForward.get());
+                    if (moved.state != Moved::Bytes) {
+                        SetEvent(inputEnded.get());
+                        return;
+                    }
+                    at += moved.bytes;
+                    toHelper += moved.bytes;
+                }
+            }
+        } catch (...) {
+        }
+        SetEvent(inputEnded.get());
+    }
+
+    // Reads everything the helper writes and counts it, also once Renkan's end is gone and nothing is delivered.
+    void backwardAll() {
+        try {
+            std::vector<BYTE> buffer(relayChunk);
+            HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+            bool delivering = true;
+            for (;;) {
+                auto moved = transfer(data, false, buffer.data(), relayChunk, stopBackward.get());
+                if (moved.state != Moved::Bytes) break;
+                fromHelper += moved.bytes;
+                for (DWORD at = 0; delivering && at < moved.bytes;) {
+                    DWORD written = 0;
+                    if (!WriteFile(out, buffer.data() + at, moved.bytes - at, &written, nullptr) || !written) {
+                        delivering = false;
+                        SetEvent(outputEnded.get());
+                    }
+                    at += written;
+                }
+            }
+        } catch (...) {
+        }
+        SetEvent(drained.get());
+    }
+
+    // Ends both threads. What the helper wrote is drained first, for at most drainMillis.
+    void finish() {
+        if (WaitForSingleObject(drained.get(), DWORD(drainMillis)) != WAIT_OBJECT_0) {
+            SetEvent(stopBackward.get());
+            // Its write to Renkan's output blocks while Renkan does not read.
+            while (WaitForSingleObject(drained.get(), 10) == WAIT_TIMEOUT) CancelSynchronousIo(backward.native_handle());
+        }
+        backward.join();
+        SetEvent(stopForward.get());
+        // Its read of Renkan's input blocks until Renkan writes or closes it.
+        while (WaitForSingleObject(inputEnded.get(), 10) == WAIT_TIMEOUT) CancelSynchronousIo(forward.native_handle());
+        forward.join();
+    }
+};
+
+// Waits for the one byte Renkan sends once it holds its own handle to the suspended helper.
+void awaitResume() {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    auto deadline = GetTickCount64() + resumeMillis;
+    for (;;) {
+        DWORD available = 0;
+        check(PeekNamedPipe(in, nullptr, 0, nullptr, &available, nullptr), "wait for Renkan");
+        if (available) break;
+        require(GetTickCount64() < deadline, "Renkan did not take the helper");
+        Sleep(10);
+    }
+    char ack = 0;
+    DWORD read = 0;
+    check(ReadFile(in, &ack, 1, &read, nullptr), "read Renkan's answer");
+    require(read == 1 && ack == relay::resumeAck, "Renkan's answer");
+}
+
+// The object types of handles, by the index Windows gives each type. The indices hold for the whole system.
+struct Types {
+    ULONG key = ~0u, token = ~0u, file = ~0u;
+};
+
+std::vector<lower::HandleEntry> handleTable(HANDLE process) {
+    std::vector<BYTE> buffer(64 * 1024);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        ULONG needed = 0;
+        NTSTATUS status = NtQueryInformationProcess(process, PROCESSINFOCLASS(lower::processHandleInformation),
+                                                    buffer.data(), ULONG(buffer.size()), &needed);
+        if (status == lower::lengthMismatch) {
+            auto next = lower::grownSize(buffer.size(), needed);
+            require(next != 0, "handle table size");
+            buffer.resize(next);
+            continue;
+        }
+        require(status >= 0, "handle table", DWORD(status));
+        constexpr size_t header = offsetof(lower::HandleSnapshot, entries);
+        auto snapshot = reinterpret_cast<const lower::HandleSnapshot*>(buffer.data());
+        require(buffer.size() >= header && snapshot->count <= (buffer.size() - header) / sizeof(lower::HandleEntry),
+                "handle table length");
+        return std::vector<lower::HandleEntry>(snapshot->entries, snapshot->entries + snapshot->count);
+    }
+    require(false, "handle table size");
+    return {};
+}
+
+// Learns the indices from handles of each type that the launcher opens itself.
+Types ownTypes() {
+    HKEY key;
+    auto status = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &key);
+    require(!status, "open a key", status);
+    std::unique_ptr<HKEY__, decltype(&RegCloseKey)> keyHandle(key, RegCloseKey);
+    HANDLE raw;
+    check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw), "open a token");
+    Handle token(raw);
+    wchar_t path[MAX_PATH];
+    auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    require(length && length < MAX_PATH, "launcher path");
+    auto file = own(CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, 0, nullptr), "open a file");
+    Types types;
+    for (const auto& entry : handleTable(GetCurrentProcess())) {
+        if (entry.value == reinterpret_cast<HANDLE>(key)) types.key = entry.type;
+        if (entry.value == token.get()) types.token = entry.type;
+        if (entry.value == file.get()) types.file = entry.type;
+    }
+    require(types.key != ~0u && types.token != ~0u && types.file != ~0u && types.key != types.token &&
+            types.key != types.file && types.token != types.file, "handle types");
+    return types;
+}
+
+// What one look at the running helper found. refused names the first failure, if any.
+struct Scan {
+    unsigned threads = 0, impersonating = 0, handles = 0, keys = 0, tokens = 0, capable = 0, pipes = 0, otherPipes = 0;
+    string refused;
+};
+
+// Checks the helper's token, each of its threads and its handle table from outside. controlEnd and dataEnd are the
+// launcher's own handles to the helper's ends of its pipes, the only pipes it may hold.
+Scan scan(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd) {
+    Scan found;
+    auto refuse = [&](const string& why) {
+        if (found.refused.empty()) found.refused = why;
+    };
+    HANDLE raw;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &raw)) {
+        refuse("open token " + std::to_string(GetLastError()));
+        return found;
+    }
+    Handle token(raw);
+    auto app = tokenInfo(raw, TokenIsAppContainer);
+    auto container = tokenInfo(raw, TokenAppContainerSid);
+    auto il = tokenInfo(raw, TokenIntegrityLevel);
+    auto capabilities = tokenInfo(raw, TokenCapabilities);
+    auto actual = reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(container.data())->TokenAppContainer;
+    if (!*reinterpret_cast<DWORD*>(app.data()) || !actual || !EqualSid(actual, sid) ||
+        !IsWellKnownSid(reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid, WinLowLabelSid) ||
+        reinterpret_cast<TOKEN_GROUPS*>(capabilities.data())->GroupCount != 0) {
+        refuse("token");
+    }
+
+    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        refuse("thread snapshot " + std::to_string(GetLastError()));
+        return found;
+    }
+    Handle threads(snapshot);
+    THREADENTRY32 entry{sizeof(entry)};
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != pid) continue;
+        HANDLE opened = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+        if (!opened) {
+            // A thread that ended since the snapshot is gone.
+            if (GetLastError() != ERROR_INVALID_PARAMETER) refuse("open thread " + std::to_string(GetLastError()));
+            continue;
+        }
+        Handle thread(opened);
+        ++found.threads;
+        HANDLE impersonation;
+        if (OpenThreadToken(opened, TOKEN_QUERY, TRUE, &impersonation)) {
+            CloseHandle(impersonation);
+            ++found.impersonating;
+        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+            // Windows reports a missing token before it checks access, so a denial shows there is one.
+            ++found.impersonating;
+        } else if (GetLastError() != ERROR_NO_TOKEN) {
+            refuse("thread token " + std::to_string(GetLastError()));
+        }
+    }
+    if (!found.threads) refuse("no threads");
+    if (found.impersonating) refuse("impersonating thread");
+
+    for (const auto& handle : handleTable(process)) {
+        ++found.handles;
+        if (handle.type == types.key) {
+            ++found.keys;
+            continue;
+        }
+        if (handle.type != types.token && handle.type != types.file) continue;
+        const bool isToken = handle.type == types.token;
+        HANDLE copy;
+        if (!DuplicateHandle(process, handle.value, GetCurrentProcess(), &copy, isToken ? TOKEN_QUERY : 0, FALSE,
+                             isToken ? 0 : DUPLICATE_SAME_ACCESS)) {
+            // A handle the helper closed since the table was read is gone.
+            if (GetLastError() != ERROR_INVALID_HANDLE) refuse("duplicate handle " + std::to_string(GetLastError()));
+            continue;
+        }
+        Handle duplicate(copy);
+        if (isToken) {
+            ++found.tokens;
+            alignas(8) BYTE groups[4096];
+            DWORD size;
+            if (!GetTokenInformation(copy, TokenCapabilities, groups, sizeof(groups), &size) ||
+                reinterpret_cast<TOKEN_GROUPS*>(groups)->GroupCount) {
+                ++found.capable;
+            }
+        } else if (CompareObjectHandles(copy, controlEnd) || CompareObjectHandles(copy, dataEnd)) {
+            ++found.pipes;
+        } else if (GetFileType(copy) == FILE_TYPE_PIPE) {
+            ++found.otherPipes;
+        }
+    }
+    if (found.keys) refuse("registry handles");
+    if (found.capable) refuse("capable tokens");
+    if (found.otherPipes) refuse("pipes or sockets");
+    return found;
+}
+
+// Runs scan on a thread of its own, so a query that blocks cannot hold up the launcher.
+Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd) {
+    std::packaged_task<Scan()> task([=] { return scan(process, pid, sid, types, controlEnd, dataEnd); });
+    auto result = task.get_future();
+    std::thread(std::move(task)).detach();
+    Scan found;
+    if (result.wait_for(scanLimit) != std::future_status::ready) {
+        found.refused = "scan timeout";
+        return found;
+    }
+    try {
+        return result.get();
+    } catch (const std::exception& error) {
+        found.refused = string("scan ") + error.what();
+        return found;
+    }
+}
+
+std::vector<relay::Target> canaryTargets() {
+    std::vector<wchar_t> text(relay::maxTargetText + 1);
+    SetLastError(ERROR_SUCCESS);
+    DWORD size = GetEnvironmentVariableW(L"RENKAN_HELPER_CANARIES", text.data(), DWORD(text.size()));
+    if (!size) {
+        require(GetLastError() == ERROR_ENVVAR_NOT_FOUND, "canary list");
+        return {};
+    }
+    require(size < text.size(), "canary list length");
+    std::vector<relay::Target> targets;
+    require(relay::parseTargets(wstring(text.data(), size), targets), "canary list");
+    return targets;
+}
+
+// A volatile key below HKCU\Software that only a token holding registryRead, or the user, can read. It stands in for
+// the system and user keys the capability opens, so denying it shows the helper's token lost the capability.
+struct RegistryCanary {
+    HKEY software = nullptr;
+    wstring name;
+
+    RegistryCanary(const wstring& session, PSID capability) : name(L"Renkan-helper-" + session.substr(12, 32)) {
+        auto status = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_CREATE_SUB_KEY, &software);
+        require(!status, "open registry canary parent", status);
+        try {
+            auto user = tokenInfo(GetCurrentProcessToken(), TokenUser);
+            auto owner = sidText(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
+            RegCloseKey(createCanary(software, name.c_str(), L"D:P(A;CI;KA;;;" + owner + L")(A;CI;KR;;;" +
+                                                             sidText(capability) + L")"));
+        } catch (...) {
+            RegCloseKey(software);
+            throw;
+        }
+    }
+    ~RegistryCanary() {
+        RegDeleteKeyW(software, name.c_str());
+        RegCloseKey(software);
+    }
+    RegistryCanary(const RegistryCanary&) = delete;
+    RegistryCanary& operator=(const RegistryCanary&) = delete;
+};
+
+DWORD reach(const relay::Target& target) {
+    if (target.registry) {
+        HANDLE key;
+        auto status = lower::openKey(L"\\REGISTRY\\USER\\" + lower::userSid() + L"\\" + target.path, KEY_QUERY_VALUE, key);
+        if (!status) CloseHandle(key);
+        return DWORD(status);
+    }
+    HANDLE file = CreateFileW(target.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError();
+    CloseHandle(file);
+    return ERROR_SUCCESS;
+}
+
+// Tries every target under an impersonation copy of the helper's primary token. Every one must be denied, and the
+// launcher must reach each itself, so a denial is the token's doing and not a missing target.
+string canaryCheck(HANDLE process, const std::vector<relay::Target>& targets) {
+    for (const auto& target : targets) {
+        if (auto error = reach(target)) return "canary unreachable " + std::to_string(error);
+    }
+    HANDLE raw;
+    check(OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &raw), "helper token");
+    Handle primary(raw);
+    HANDLE copy;
+    check(DuplicateTokenEx(raw, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation,
+                           &copy), "copy helper token");
+    Handle impersonation(copy);
+    std::vector<DWORD> results(targets.size(), ERROR_BAD_IMPERSONATION_LEVEL);
+    std::thread([&] {
+        if (!SetThreadToken(nullptr, impersonation.get())) return;
+        SECURITY_IMPERSONATION_LEVEL level{};
+        DWORD size;
+        if (GetTokenInformation(GetCurrentThreadToken(), TokenImpersonationLevel, &level, sizeof(level), &size) &&
+            level == SecurityImpersonation) {
+            for (size_t i = 0; i < targets.size(); ++i) results[i] = reach(targets[i]);
+        }
+        RevertToSelf();
+    }).join();
+    auto denied = static_cast<size_t>(std::count(results.begin(), results.end(), DWORD(ERROR_ACCESS_DENIED)));
+    std::cerr << "helper canaries=" << targets.size() << " denied=" << denied << "\n";
+    return denied == targets.size() ? "" : "canary reached";
+}
+
+void treeInto(const fs::path& root, const wstring& prefix, unsigned depth, std::vector<relay::Entry>& entries) {
+    WIN32_FIND_DATAW item;
+    HANDLE find = FindFirstFileExW((prefix.empty() ? root / L"*" : root / prefix / L"*").c_str(), FindExInfoBasic, &item,
+                                   FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) {
+        require(GetLastError() == ERROR_FILE_NOT_FOUND, "list folder", GetLastError());
+        return;
+    }
+    std::unique_ptr<void, decltype(&FindClose)> closing(find, FindClose);
+    do {
+        wstring name = item.cFileName;
+        if (name == L"." || name == L"..") continue;
+        auto path = prefix.empty() ? name : prefix + L"\\" + name;
+        require(entries.size() < relay::maxTreeEntries, "folder snapshot size");
+        entries.push_back({path, (ULONGLONG(item.nFileSizeHigh) << 32) | item.nFileSizeLow,
+                           (ULONGLONG(item.ftLastWriteTime.dwHighDateTime) << 32) | item.ftLastWriteTime.dwLowDateTime,
+                           item.dwFileAttributes});
+        if ((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            require(depth < relay::maxTreeDepth, "folder snapshot depth");
+            treeInto(root, path, depth + 1, entries);
+        }
+    } while (FindNextFileW(find, &item));
+    require(GetLastError() == ERROR_NO_MORE_FILES, "list folder", GetLastError());
+}
+
+// Every entry below root with its size, last write and attributes. Reparse points are listed but not followed.
+std::vector<relay::Entry> tree(const fs::path& root) {
+    std::vector<relay::Entry> entries;
+    treeInto(root, L"", 0, entries);
+    return entries;
+}
+
+// Starts the helper in directory, the session prepare made, and supervises it until it ends. Returns whether every
+// check passed. Throws when setup fails, before any extension code can run.
+bool launch(const fs::path& directory, PSID sid) {
+    auto job = makeJob("helper");
+    Channel control(job.get(), true, DWORD(relay::unreadPipeBytes)), data(job.get(), false, DWORD(relay::unreadPipeBytes));
+    auto registrySid = registryReadSid();
+    SECURITY_CAPABILITIES security{sid, nullptr, 0, 0};
+    HANDLE pipes[] = {control.child.get(), data.child.get()};
+    HANDLE owner = job.get();
+    DWORD policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    DWORD optOut = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    Attributes attrs(5);
+    attrs.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, security);
+    attrs.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pipes);
+    attrs.add(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, policy);
+    attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, owner);
+    attrs.add(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, optOut);
+    STARTUPINFOEXW info{};
+    info.StartupInfo.cb = sizeof(info);
+    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    info.StartupInfo.hStdInput = pipes[0];
+    info.StartupInfo.hStdOutput = pipes[1];
+    // No standard error: HotSpot's own writes there go nowhere and can never reach the frames.
+    info.StartupInfo.hStdError = nullptr;
+    info.lpAttributeList = attrs.list;
+    auto cwd = directory / L"読";
+    auto exe = directory / L"image\\bin\\bootstrap.exe";
+    wchar_t system[MAX_PATH];
+    auto length = GetWindowsDirectoryW(system, MAX_PATH);
+    require(length && length < MAX_PATH, "Windows directory");
+    wstring env = L"APPDATA=" + cwd.wstring() + L'\0' + L"LOCALAPPDATA=" + cwd.wstring() + L'\0' + L"SystemRoot=" +
+                  system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0' + L"TMP=" + cwd.wstring() + L'\0' +
+                  L"USERPROFILE=" + cwd.wstring() + L'\0';
+    auto name = directory.filename().wstring();
+    auto storage = storageFixture(sid, name, false);
+    AcFolders folders;
+    require(protectProfileStorage(storage, name, sid, folders), "protect AC", ERROR_ACCESS_DENIED);
+    auto targets = canaryTargets();
+    std::unique_ptr<RegistryCanary> registryCanary;
+    if (!targets.empty()) {
+        registryCanary = std::make_unique<RegistryCanary>(name, registrySid.get());
+        require(targets.size() < relay::maxTargets, "canary list");
+        targets.push_back({true, L"Software\\" + registryCanary->name});
+    }
+    auto types = ownTypes();
+    Handle lowering = impersonationToken(exe, cwd, env, sid, registrySid.get());
+    wchar_t command[] = L"bootstrap.exe";
+    PROCESS_INFORMATION pi{};
+    check(CreateProcessW(exe.c_str(), command, nullptr, nullptr, TRUE, DETACHED_PROCESS | CREATE_SUSPENDED |
+              CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),
+              &info.StartupInfo, &pi), "create suspended");
+    Handle process(pi.hProcess), thread(pi.hThread);
+    string refused;
+    auto refuse = [&](const string& why) {
+        if (refused.empty()) refused = why;
+    };
+    unsigned scans = 0;
+    std::vector<relay::Entry> scratchBefore, storageBefore;
+    Link link(control.parent.get(), data.parent.get());
+    bool linked = false;
+    try {
+        verify(pi.hProcess, owner, sid, pipes[0], pipes[1], nullptr, true);
+        impersonate(pi.hThread, lowering.get(), sid, registrySid.get());
+        lowering.reset();
+        scratchBefore = tree(cwd);
+        storageBefore = tree(storage);
+        FILETIME created, exited, kernel, user;
+        check(GetProcessTimes(pi.hProcess, &created, &exited, &kernel, &user), "helper start time");
+        // Renkan opens the helper by this ID and compares its start time, so it cannot take another process for it.
+        std::cerr << "helper session=" << fs::path(name).string() << "\nhelper suspended pid=" << pi.dwProcessId
+                  << " created=" << ((ULONGLONG(created.dwHighDateTime) << 32) | created.dwLowDateTime) << std::endl;
+        awaitResume();
+        require(ResumeThread(pi.hThread) == 1, "resume");
+        std::cerr << "helper resumed" << std::endl;
+        link.start();
+        linked = true;
+        bool inputClosed = false;
+        ULONGLONG nextScan = 0, inputDeadline = 0;
+        for (;;) {
+            HANDLE waits[] = {pi.hProcess, link.outputEnded.get(), link.inputEnded.get()};
+            DWORD which = WaitForMultipleObjects(inputClosed ? 2u : 3u, waits, FALSE, 25);
+            require(which != WAIT_FAILED, "wait for the helper", GetLastError());
+            auto io = query<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>(owner, JobObjectBasicAndIoAccountingInformation);
+            if (!relay::withinRunningBound(io.IoInfo.WriteTransferCount, link.fromHelper.load())) refuse("storage write");
+            if (which == WAIT_OBJECT_0) break;
+            // Renkan is gone, so nobody reads the helper any more.
+            if (which == WAIT_OBJECT_0 + 1) break;
+            auto now = GetTickCount64();
+            if (which == WAIT_OBJECT_0 + 2) {
+                // Renkan closed the helper's input. The helper reads its end and has a moment to exit.
+                inputClosed = true;
+                control.parent.reset();
+                inputDeadline = now + gracefulMillis;
+            }
+            if (inputClosed && now >= inputDeadline) break;
+            if (refused.empty() && link.fromHelper.load() > 0 && now >= nextScan) {
+                auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get());
+                ++scans;
+                std::cerr << "helper scan " << scans << " threads=" << found.threads << " impersonating="
+                          << found.impersonating << " handles=" << found.handles << " keys=" << found.keys
+                          << " tokens=" << found.tokens << " capable=" << found.capable << " pipes=" << found.pipes
+                          << " otherPipes=" << found.otherPipes << (found.refused.empty() ? "" : " refused=" + found.refused)
+                          << "\n";
+                refuse(found.refused);
+                if (scans == 1 && !targets.empty()) refuse(canaryCheck(pi.hProcess, targets));
+                nextScan = now + scanMillis;
+            }
+            if (!refused.empty()) break;
+        }
+    } catch (...) {
+        reap(owner, pi.hProcess);
+        if (linked) {
+            control.child.reset();
+            data.child.reset();
+            link.finish();
+        }
+        throw;
+    }
+    reap(owner, pi.hProcess);
+    DWORD status;
+    check(GetExitCodeProcess(pi.hProcess, &status), "helper exit");
+    // With the launcher's own handles to the helper's ends closed, its output ends once drained.
+    control.child.reset();
+    data.child.reset();
+    link.finish();
+    auto io = query<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>(owner, JobObjectBasicAndIoAccountingInformation);
+    unsigned long long writes = io.IoInfo.WriteTransferCount, relayed = link.fromHelper.load();
+    std::cerr << "helper exit=" << status << "\nhelper job total=" << io.BasicInfo.TotalProcesses
+              << " active=" << io.BasicInfo.ActiveProcesses << " writes=" << writes << " relayed=" << relayed
+              << " exact=" << (writes == relayed) << " toHelper=" << link.toHelper.load() << "\n";
+    if (io.BasicInfo.TotalProcesses != 1) refuse("processes");
+    if (!relay::nothingStored(writes, relayed)) refuse("storage write");
+    auto scratchChanges = relay::changes(scratchBefore, tree(cwd));
+    auto storageChanges = relay::changes(storageBefore, tree(storage));
+    std::cerr << "helper folders scratch=" << scratchChanges.size() << " AC=" << storageChanges.size() << "\n";
+    if (!scratchChanges.empty() || !storageChanges.empty()) refuse("folder changed");
+    if (!scans) refuse("never scanned");
+    std::cerr << "helper scans=" << scans << "\nhelper verdict=" << (refused.empty() ? "pass" : "fail " + refused)
+              << std::endl;
+    return refused.empty();
+}
+
+}  // namespace helper
+
 int wmain(int argc, wchar_t** argv) try {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     require(argc >= 2, "mode");
     auto mode = fs::path(argv[1]).string();
+    if (helperMode(mode)) {
+        // Standard output carries only the helper's frames, so the launcher's own lines go to standard error.
+        std::cout.rdbuf(std::cerr.rdbuf());
+        std::wcout.rdbuf(std::wcerr.rdbuf());
+    }
     if (mode == "normal") {
         BOOL enclosed;
         check(IsProcessInJob(GetCurrentProcess(), nullptr, &enclosed), "query enclosing job");
@@ -498,7 +1083,7 @@ int wmain(int argc, wchar_t** argv) try {
     bool fixture = mode == "check" || mode == "lpac" || loweredMode(mode);
     require(argc == (fixture ? 3 : 2), "unexpected arguments");
     if (mode == "recover") return 0;
-    require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
+    require(fixture || helperMode(mode) || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "readonly-file" ||
             mode == "after-reply" || readOnlyStorage(mode) || mode == "sid-suspended" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
@@ -518,16 +1103,19 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "readonly-profileless" || mode == "sid-suspended") name += L".sid";
     auto session = sessions / name;
     privateDirectory(session);
+    bool passed = true;
     try {
         auto sid = prepare(root, session, mode);
         if (fixture) grantRegistryCanary(request, sid.get(), loweredMode(mode));
-        launch(session, sid.get(), mode, request);
+        if (helperMode(mode)) passed = helper::launch(session, sid.get());
+        else launch(session, sid.get(), mode, request);
     } catch (...) {
         cleanup(session);
         throw;
     }
     cleanup(session);
-    return 0;
+    if (helperMode(mode)) std::cerr << "helper profile removed" << std::endl;
+    return passed ? 0 : 2;
 } catch (const std::exception& error) {
     std::cerr << "refused: " << error.what() << "\n";
     return 1;
