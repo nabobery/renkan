@@ -447,9 +447,10 @@ and PSS, and say nothing about the phone's cache. The earlier phone runs have no
 On a designated test phone, compare separate ordinary and diagnostic batches at 1,000 and
 20,000 chapters. Check which statement groups, commit and residual costs repeat across shapes
 before choosing a change. If preparation dominates there, test statement reuse while retaining
-row checks, receipts and the single atomic write. A decision on the 2 s target is still pending.
-The native reserve of 32 MiB is proposed, not measured against a defined gate. Android restore
-and merge remain unavailable.
+row checks, receipts and the single atomic write. The 2 s target and the 1,000 chapter cap stand
+until then, as [the decision above](#android-limits-encoded-but-off) records. The native reserve of
+32 MiB is proposed, not measured against a defined gate. Android restore and merge remain
+unavailable.
 
 ## Still needed from a physical device
 

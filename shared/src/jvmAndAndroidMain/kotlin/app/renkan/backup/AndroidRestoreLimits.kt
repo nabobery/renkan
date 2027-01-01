@@ -6,8 +6,8 @@ import kotlinx.coroutines.CoroutineScope
 
 /**
  * The most chapters an Android backup may hold. On the one phone measured, every restore and merge of 1,000 chapters
- * held every gate, the 2 s write target included, and every one of 20,000 missed that target. Whether the target stays
- * at 2 s on phones is undecided, so this follows it. See docs/capacity/restore-and-merge.md.
+ * held every gate, the 2 s write target included, and every one of 20,000 missed that target. The target stays at 2 s,
+ * and this cap with it, until the phone is measured again, as docs/capacity/restore-and-merge.md records.
  */
 internal const val ANDROID_CHAPTER_CAP = 1_000
 
