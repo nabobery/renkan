@@ -290,7 +290,7 @@ class LinkSourceScreenTest {
             val offer = withTimeout(10_000) { sources.state.first { it.offers.isNotEmpty() }.offers.single { it.sourceId == SourceFixture.sourceIds.first() } }
             sources.setUp(offer, "https://library.example", "key")
             val listed = withTimeout(10_000) { sources.state.first { it.browsing?.titles?.isNotEmpty() == true } }
-            sources.open(listed.browsing!!.titles.single())
+            sources.open(listed.browsing!!.titles.single(), listed.browsing!!.visit)
             val state = withTimeout(10_000) { sources.state.first { it.browsing?.opened?.chapters != null } }
             runComposeUiTest {
                 setContent {

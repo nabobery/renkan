@@ -72,20 +72,20 @@ interface Sources {
     fun deleteSearch(search: SavedSearch)
 
     /**
-     * The image at [address], which [source] gave as a cover, at a size for lists, or null when there
-     * is none to show. With [from], only that connection of the source is asked. While a site it needs
-     * is not allowed, this waits until one that was refused is, and then asks again.
+     * The image at [address], which [source] gave as a cover in [visit], at a size for lists, or null when there
+     * is none to show, also once that visit is over. With [from], only that connection of the source is asked. While a
+     * site it needs is not allowed, this waits until one that was refused is, and then asks again.
      */
-    suspend fun cover(source: SourceInstanceId, address: String, from: Long? = null): ImageBitmap?
+    suspend fun cover(source: SourceInstanceId, address: String, from: Long? = null, visit: Long): ImageBitmap?
 
     /** Lists the next part. Does nothing while something is listed or when there is none. */
     fun more()
 
-    /** Shows the chapters of [title], or the list again when it is null. */
-    fun open(title: ListedTitle?)
+    /** Shows the chapters of [title], or the list again when it is null, unless [visit], where it was chosen, is over. */
+    fun open(title: ListedTitle?, visit: Long)
 
-    /** Asks again for what failed last. */
-    fun retry()
+    /** Asks again for what failed last in [visit], unless it is over. */
+    fun retry(visit: Long)
 
     /**
      * Searches every source that can be asked for [text], or forgets the last search when it is
@@ -269,6 +269,11 @@ data class Browsing(
     val titleOnly: Boolean = false,
     /** The only connection of the source that what is shown may come from. */
     val connection: Long? = null,
+    /**
+     * Which visit of the source this is. A visit ends when the source asks as another account, also when its site ended
+     * the sign-in, and nothing listed in one is shown or asked for in another.
+     */
+    val visit: Long = 0,
     /** What the source offers, once it said so, or [offersProblem] why it did not. */
     val offers: SourceAbilities? = null,
     val offersProblem: SourceProblem? = null,
