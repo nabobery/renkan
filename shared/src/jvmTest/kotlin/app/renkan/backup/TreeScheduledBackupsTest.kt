@@ -10,6 +10,7 @@ import app.renkan.library.storage.SnapshotLimits
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.singleChapterEdition
 import app.renkan.reader.ResourceBudget
+import app.renkan.testing.Gate
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -25,6 +26,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -1182,10 +1184,10 @@ class TreeScheduledBackupsTest {
             val copy = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
 
             val reading = CompletableDeferred<Unit>()
-            val release = CountDownLatch(1)
+            val release = Gate("the check's read")
             documents.onRead = {
                 reading.complete(Unit)
-                check(release.await(10, TimeUnit.SECONDS))
+                release.pass(10.seconds)
             }
             documents.gone = false
             visible.value = true
@@ -1197,10 +1199,12 @@ class TreeScheduledBackupsTest {
                 assertEquals(copy, refused.forgetUnfinished)
             } finally {
                 documents.onRead = {}
-                release.countDown()
+                release.release()
             }
+            release.open()
             val checked = settled(backups) { it.schedule?.unfinished == false }
             assertNull(checked.forgetUnfinished)
+            assertNull(checked.problem)
             assertTrue(checked.scheduled)
             assertEquals(CopyOutcome.Interrupted, checked.schedule?.latest)
         } finally {

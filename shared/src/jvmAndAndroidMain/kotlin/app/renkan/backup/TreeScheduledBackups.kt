@@ -322,7 +322,10 @@ internal class TreeScheduledBackups(
             state.copy(
                 schedule = describe(read),
                 manualCleanup = read.room.cleanup(),
-                problem = state.problem.takeUnless { it == ScheduleProblem.SettingsUnreadable },
+                // A refusal while a copy was checked holds only until that check ends.
+                problem = state.problem.takeUnless {
+                    it == ScheduleProblem.SettingsUnreadable || (it == ScheduleProblem.CopyUnfinished && !schedule.writing)
+                },
                 forgetUnfinished = state.forgetUnfinished.takeIf { read.schedule.unfinished },
             ).noticed(state)
         }
@@ -538,8 +541,11 @@ internal class TreeScheduledBackups(
         changes.withLock {
             val shown = mutableState.value
             if (!shown.scheduled || shown.forgetUnfinished != copy) return@background
-            // A copy being made or checked now can finish or replace the attempt, so the answer waits for it to end.
-            if (schedule.writing) return@background refuse(ScheduleProblem.CopyUnfinished)
+            // A copy being made or checked now can finish or replace the attempt, so the answer waits for it to end. The
+            // refusal is shown only while that check still runs, since a reading after it clears the refusal.
+            if (schedule.writing) {
+                return@background mutableState.update { if (schedule.writing) it.copy(problem = ScheduleProblem.CopyUnfinished) else it }
+            }
             stopTimer()
             choosing++
             mutableState.update { it.copy(working = true, problem = null) }
