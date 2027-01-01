@@ -90,6 +90,14 @@ interface ChapterReader {
 
     /** Takes back the offer of [goToClaimedPlace] for the rest of the chapter. */
     fun declineClaimedPlace() {}
+
+    /**
+     * Whether nothing of the view can be seen, as while its window is minimized. A hidden reader
+     * keeps no decoded pixels and decodes nothing until it shows again, and keeps its place,
+     * progress and what it already checked. Hiding ends any gesture under way: movement not yet
+     * settled is not saved, and the person must reach the end again after it shows.
+     */
+    fun setHidden(hidden: Boolean) {}
 }
 
 /** What turning a page did. */
@@ -148,7 +156,9 @@ sealed interface ReaderView {
      * [offersReadMark] says that the person reached the end of a chapter from a source, and that it
      * does not count as read by itself because some of its pages were not read in this visit.
      * [claimedPage] is the page, counted from 1, where the other app stopped, while the reader
-     * offers to go there.
+     * offers to go there. [waiting] says, beside any [notice], that the view waits for image memory
+     * other reader windows use. [hides] counts the times the reader was hidden. Input gathered
+     * before the last hide or while [hidden] no longer counts when the reader returns.
      */
     data class Showing(
         val pages: List<VisiblePage>,
@@ -159,6 +169,9 @@ sealed interface ReaderView {
         val direction: ReadingDirection = ReadingDirection.TopToBottom,
         val offersReadMark: Boolean = false,
         val claimedPage: Int? = null,
+        val waiting: String? = null,
+        val hides: Int = 0,
+        val hidden: Boolean = false,
     ) : ReaderView
 }
 
