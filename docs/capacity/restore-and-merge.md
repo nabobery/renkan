@@ -472,8 +472,9 @@ In every shape, preparing the two chapter inserts took 31–38% of the write and
 closing, Kotlin work and the probe, took 35–43%, more than on the desktop. At 1,000 chapters the
 remainder took 48–60%, preparing 23–31% and stepping 12–15%. The repeat across shapes at 20,000
 chapters says preparation is the largest cost the change
-could remove: statement reuse, keeping row checks, receipts and the single atomic write, is the
-change to try next. The 2 s target is still undecided. Android restore and merge remain unavailable.
+could remove. [Statement reuse](#statement-reuse) now removes it, keeping row checks, receipts and
+the single atomic write. It has been measured on the desktop only, and the phone needs its own
+batches again. The 2 s target is still undecided. Android restore and merge remain unavailable.
 
 In every 20,000 chapter diagnostic run on the phone, the highest pager cache sample was
 2,111,975 bytes during both the write and the first listing. At 1,000 chapters the highest
@@ -496,6 +497,86 @@ figures, a reserve of **32 MiB** of native memory beside the Java budget would h
 
 Before encoding it, decide where it applies: a native gate in `tools/capacity/summarize.py`, a
 deduction from what Android gives a restore, or both. It rests on one phone with a 256 MiB class.
+
+### Statement reuse
+
+`SqlImportRows` now prepares each of its changes once per restore or merge and rebinds it for
+every row. The row checks, receipts, constraints and single transaction are unchanged. A 20,000
+chapter write prepares each chapter insert once instead of 20,000 times.
+
+These are **desktop measurements only**. On 2027-01-01, 11:18–11:27 UTC, an Apple M4 with
+Temurin 21.0.13.1 and AndroidX bundled SQLite 2.7.1 ran each batch in fresh 512 MiB JVMs, three
+runs of every restore and merge shape at 1,000 and 20,000 chapters. "Before" is `94a59baa`.
+"After" is `72a83804`, which differs only in the restore and merge write. The batches alternated:
+ordinary after, ordinary before, diagnostic before, diagnostic after. Other builds ran
+concurrently. All 192 runs of the four batches and the 12 of the repeat below passed their
+correctness checks, including counts, integrity and foreign keys. Times are in ms. Each range
+covers the three runs.
+
+An earlier pass of the same batches, 144 runs that all passed, was discarded. It ran while another
+job kept every core busy, so its timings measured that contention as well: 20,000 chapter
+diagnostic writes after the change took 700–5,186 ms. The comparison was run again, alternating
+the batches, once that job had finished. Only the rerun is reported below.
+
+Ordinary runs, without the SQLite profile:
+
+| Scenario | Shape | Chapters | Passed | Write before (ms) | Write after (ms) |
+| --- | --- | --- | --- | ---: | ---: |
+| restore | uniform | 1,000 | 3/3 and 3/3 | 45–95 | 31–41 |
+| restore | skew | 1,000 | 3/3 and 3/3 | 45–57 | 39–43 |
+| restore | largesttitle | 1,000 | 3/3 and 3/3 | 46–48 | 28–37 |
+| restore | widetext | 1,000 | 3/3 and 3/3 | 45–51 | 34–42 |
+| restore | uniform | 20,000 | 3/3 and 3/3 | 657–759 | 320–384 |
+| restore | skew | 20,000 | 3/3 and 3/3 | 603–774 | 315–443 |
+| restore | largesttitle | 20,000 | 3/3 and 3/3 | 626–662 | 290–383 |
+| restore | widetext | 20,000 | 3/3 and 3/3 | 685–797 | 354–488 |
+| merge | uniform | 1,000 | 3/3 and 3/3 | 37–42 | 23–25 |
+| merge | skew | 1,000 | 3/3 and 3/3 | 35–38 | 23–26 |
+| merge | largesttitle | 1,000 | 3/3 and 3/3 | 32–38 | 20–23 |
+| merge | widetext | 1,000 | 3/3 and 3/3 | 36–38 | 25–37 |
+| merge | uniform | 20,000 | 3/3 and 3/3 | 695–741 | 504–517 |
+| merge | skew | 20,000 | 3/3 and 3/3 | 648–797 | 423–531 |
+| merge | largesttitle | 20,000 | 3/3 and 3/3 | 587–726 | 423–501 |
+| merge | widetext | 20,000 | 3/3 and 3/3 | 701–821 | 410–547 |
+
+With the [SQLite profile](../../tools/capacity/README.md#profiling-sqlite), where "chapter
+prepares" counts both inserts and the share is their preparation time over the write:
+
+| Scenario | Shape | Chapters | Write before (ms) | Write after (ms) | Chapter prepares before / after | Chapter prepare share before | Chapter prepare share after |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| restore | uniform | 1,000 | 48–65 | 37–47 | 2,000 / 2 | 21%–25% | 0.1%–0.2% |
+| restore | skew | 1,000 | 46–49 | 34–53 | 2,000 / 2 | 24%–25% | 0.1%–0.1% |
+| restore | largesttitle | 1,000 | 42–50 | 28–38 | 2,000 / 2 | 25%–29% | 0.1%–0.2% |
+| restore | widetext | 1,000 | 45–52 | 35–52 | 2,000 / 2 | 23%–26% | 0.1%–0.1% |
+| restore | uniform | 20,000 | 633–745 | 348–681 | 40,000 / 2 | 32%–36% | < 0.1% |
+| restore | skew | 20,000 | 628–770 | 395–721 | 40,000 / 2 | 31%–36% | < 0.1% |
+| restore | largesttitle | 20,000 | 609–693 | 330–2,776 | 40,000 / 2 | 33%–38% | < 0.1% |
+| restore | widetext | 20,000 | 623–740 | 3,844–4,363 | 40,000 / 2 | 31%–37% | < 0.1% |
+| merge | uniform | 1,000 | 37–43 | 29–86 | 2,000 / 2 | 28%–32% | 0.1%–0.2% |
+| merge | skew | 1,000 | 39–39 | 27–38 | 2,000 / 2 | 30%–31% | 0.1%–0.3% |
+| merge | largesttitle | 1,000 | 36–40 | 19–24 | 2,000 / 2 | 31%–34% | 0.1%–0.2% |
+| merge | widetext | 1,000 | 37–41 | 23–25 | 2,000 / 2 | 30%–32% | 0.2%–0.2% |
+| merge | uniform | 20,000 | 661–1,306 | 359–565 | 40,000 / 2 | 28%–35% | < 0.1% |
+| merge | skew | 20,000 | 657–1,284 | 378–1,150 | 40,000 / 2 | 18%–36% | < 0.1% |
+| merge | largesttitle | 20,000 | 714–1,260 | 326–1,721 | 40,000 / 2 | 32%–36% | < 0.1% |
+| merge | widetext | 20,000 | 906–971 | 508–661 | 40,000 / 2 | 28%–32% | < 0.1% |
+
+Between 11:24:42 and 11:25:03 every statement group slowed, not only the chapter inserts. The
+slow restores fall in that window. The two slow merges outside it spent 0.7 and 1.3 s in
+COMMIT. A repeat of the two slowest restore groups right afterwards, after and then before,
+found no such delay:
+
+| Scenario | Shape | Chapters | Write before (ms) | Write after (ms) | Chapter prepares before / after | Chapter prepare share before | Chapter prepare share after |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| restore | largesttitle | 20,000 | 640–917 | 320–450 | 40,000 / 2 | 27%–39% | < 0.1% |
+| restore | widetext | 20,000 | 767–881 | 434–585 | 40,000 / 2 | 30%–33% | < 0.1% |
+
+Preparing the two chapter inserts took 21–34% of the write at 1,000 chapters and 18–39% at
+20,000 before, and at most 0.3% after. Ordinary 20,000 chapter writes took 587–821 ms before and
+290–547 ms after. After the change, stepping the two inserts took 42–92% of each profiled 20,000
+chapter write, except the two merges whose COMMIT took 64% and 75%. These runs show what
+preparation cost on the desktop. They say nothing about a phone, which still needs its own
+batches.
 
 ## Still needed from a physical device
 
