@@ -126,7 +126,7 @@ adb -s "${serial:?}" shell am force-stop app.renkan.shared.test
 
 The first instrumentation process must terminate at that point. If the stop is missed, the stage fails and reports the copy result. Start over with a new folder in that case.
 
-After a successful stop, run `interrupt_stage resume` in the original terminal. Require `Interrupted`, recovery of run 1, a successful run 3 and `OK (1 test)`. Before each recovery, the test checks that the only problem is `Damaged` for the document whose ID it saved after writing one byte. Recovery into a separate empty database must match every portable row each time. The second stage releases the grant, removes the private test data and deletes the private parent directory if empty. Retire the disposable folder and test installation after the trial, including if the process stops before cleanup.
+After a successful stop, run `interrupt_stage resume` in the original terminal. Require `Interrupted`, recovery of run 1, a successful run 3 at the retry time the interruption saved, and `OK (1 test)`. Before each recovery, the test checks that the only problem is `Damaged` for the document whose ID it saved after writing one byte. Recovery into a separate empty database must match every portable row each time. The second stage releases the grant, removes the private test data and deletes the private parent directory if empty. Retire the disposable folder and test installation after the trial, including if the process stops before cleanup.
 
 ### Phone results
 

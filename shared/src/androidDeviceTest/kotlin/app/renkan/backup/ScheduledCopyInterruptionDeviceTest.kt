@@ -178,10 +178,13 @@ class ScheduledCopyInterruptionDeviceTest {
                 assertEquals(CopyResult.Interrupted, interrupted.result)
                 assertEquals(0L, interrupted.lastSuccess)
                 report("After the stop: $first; ${trial.recoversNewest(db, 2 * DAY, 1)}.")
-                val next = schedule.onForeground(db)
+                // An interrupted copy waits before it is tried again, so the next run comes at the saved retry.
+                val retry = interrupted.nextDue
+                val later = trial.schedule(retry)
+                val next = later.onForeground(db)
                 assertEquals(CopyResult.Saved, next)
-                assertEquals(2 * DAY, checkNotNull(schedule.status()).lastSuccess)
-                report("Next copy: $next; ${trial.recoversNewest(db, 2 * DAY, 3)}.")
+                assertEquals(retry, checkNotNull(later.status()).lastSuccess)
+                report("Next copy: $next; ${trial.recoversNewest(db, retry, 3)}.")
             }
         }
     }
