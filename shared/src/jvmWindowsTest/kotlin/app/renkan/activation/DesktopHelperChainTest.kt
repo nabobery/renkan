@@ -4,10 +4,9 @@ import app.renkan.activation.DesktopExtensionBench.Listing
 import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceId
 import app.renkan.library.storage.libraryTest
-import app.renkan.source.ChildProcessLauncher
-import app.renkan.source.HelperLauncher
 import app.renkan.source.SourceNetworkFixture
 import app.renkan.source.SourceQuery
+import app.renkan.source.WindowsHelperLauncher
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.Path
@@ -20,18 +19,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Runs the real helper host from the helper's own JAR, with the classpath a helper gets, behind the real
- * controllers, trial, supervisor, relay and broker. The helper is a plain child JVM that confines nothing,
- * so it runs only the calm fixture built from this module's test classes, never a repository's package.
- * The Windows integration test drives the same chain with a confined helper and a hostile fixture.
+ * Runs the real helper host from the helper's own JAR, confined by the launcher's helper mode, behind the real
+ * controllers, trial, supervisor, relay and broker, with the calm fixture built from this module's test classes.
+ * Extension code runs only where it is confined, so this runs only on Windows; on other systems the parent's side
+ * is covered against scripted helpers that run none of the code they receive.
  */
 internal class DesktopHelperChainTest : SourceNetworkFixture() {
     private val directory: Path = Files.createTempDirectory("renkan-desktop-chain")
-    private val java = Path(System.getProperty("java.home"), "bin", "java").toString()
-    private val helperJar = checkNotNull(System.getProperty("renkan.helperJar")) { "Gradle names the helper's JAR." }
-    private val launcher = HelperLauncher {
-        ChildProcessLauncher(listOf(java, "-Xmx96m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", helperJar, "app.renkan.source.DesktopHelperHost")).start()
-    }
+    private val launcher = WindowsHelperLauncher(Path(checkNotNull(System.getProperty("renkan.windowsLauncher")) { "Gradle names the launcher." }))
     private val fixtures = FixtureJars(directory)
     private val packageName = "fixture.calm"
     private val sourceId = 4_242_424_242L
@@ -69,6 +64,7 @@ internal class DesktopHelperChainTest : SourceNetworkFixture() {
             assertEquals(listOf("/popular?page=1"), seen.map { it.path })
             relay.end()
             assertTrue(guest.awaitExit())
+            assertTrue(guest.awaitVerdict().passed, launcher.started.last().launcherLines.joinToString("\n"))
         } finally {
             bench.close()
         }

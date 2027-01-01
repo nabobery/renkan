@@ -178,13 +178,12 @@ val windowsHelperJar = tasks.register<HelperJar>("windowsHelperJar") {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 
-/** Names the helper's JAR for a test that starts the helper host from it. */
+/**
+ * Builds the helper's JAR, which the launcher copies into each helper's runtime, before the Windows integration test
+ * and names it to that test. Only that test runs the helper host, and always confined.
+ */
 class HelperJarArgument(@get:InputFile @get:PathSensitive(PathSensitivity.NONE) val jar: Provider<RegularFile>) : CommandLineArgumentProvider {
     override fun asArguments() = listOf("-Drenkan.helperJar=${jar.get().asFile.absolutePath}")
-}
-
-tasks.named<Test>("jvmTest") {
-    jvmArgumentProviders.add(HelperJarArgument(windowsHelperJar.flatMap { it.archiveFile }))
 }
 
 // Runs the Windows integration test with -Prenkan.windowsTest=true on Windows, after windowsHost\build.cmd built the
