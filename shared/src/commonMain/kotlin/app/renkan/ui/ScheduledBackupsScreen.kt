@@ -65,9 +65,8 @@ internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
 internal const val FORGET_UNFINISHED_FIX_TAG = "forget-unfinished-fix"
 private const val SUGGESTED_KEPT = 7
-private const val MANUAL_CLEANUP = "Renkan can't safely remove old copies automatically. You'll need to move them yourself."
-private const val MOVE_OLD_COPIES = "Keep at least two verified copies from this schedule here. " +
-    "Use your file manager to move only older copies from this schedule to another folder. If you're unsure, leave the files in place."
+private const val NEVER_DELETES = "Renkan never deletes copies in this folder. Remove older ones by hand."
+private const val KEPT_OLDER_COPIES = "Older copies stay in this folder."
 internal const val BACK_UP_NOW_EXPLANATION =
     "Back up now makes a copy at once, also while the schedule is paused. The schedule never deletes copies made this way."
 internal const val OLD_FOLDER_COPIES =
@@ -141,20 +140,41 @@ internal fun ScheduledBackupsScreen(
 
 private fun Modifier.announceWhen(active: Boolean) = if (active) semantics { liveRegion = LiveRegionMode.Polite } else this
 
-private fun ManualCleanup.warning() = when (this) {
+/** How [this] room reads for a folder chosen at setup, before any copy is there. */
+private fun ManualCleanup.setupWarning() = when (this) {
     ManualCleanup.Normal -> null
     ManualCleanup.NearLimit -> "This folder is close to Renkan's file limit."
     ManualCleanup.Blocked -> "Renkan can't save another backup in this folder because it has too many files."
     ManualCleanup.Unknown -> UNCHECKED_FOLDER
 }
 
-/** Whether [this] room asks the person to move older copies out of the folder. */
+/** How [this] room reads for a running [schedule], with how to make room once the folder fills. */
+private fun ManualCleanup.warning(schedule: DailySchedule) = when (this) {
+    ManualCleanup.Normal -> null
+    ManualCleanup.NearLimit -> "This folder is almost at Renkan's file limit, so later copies may not be saved. ${makeRoom(schedule.kept)}"
+    ManualCleanup.Blocked -> {
+        val last = schedule.lastSuccess?.let { "The last verified copy was saved ${it.text}." }
+            ?: "No verified copy has been saved in this folder yet."
+        "Renkan can't save another copy in this folder because it has too many files. $last ${makeRoom(schedule.kept)}"
+    }
+    ManualCleanup.Unknown -> UNCHECKED_FOLDER
+}
+
+/** What setup says about a folder where Renkan never deletes a copy, with the [kept] count when it is valid. */
+private fun keepsEveryCopy(kept: Int?) = "Renkan keeps every copy it saves in this folder and never deletes one. Remove older copies by hand, " +
+    "and keep ${kept?.let { "at least the newest $it" } ?: "the newest ones"}."
+
+/** How to make room by hand, keeping the newest [kept] copies when that count can be read. */
+private fun makeRoom(kept: Int?) = "To make room, use your file manager to move older copies from this schedule to another folder, or delete them." +
+    (kept?.let { " Keep at least the newest $it here." } ?: "")
+
+/** Whether [this] room's own warning says how to make room. */
 private val ManualCleanup.full get() = this == ManualCleanup.NearLimit || this == ManualCleanup.Blocked
 
 @Composable
 private fun Running(state: ScheduleState, schedule: DailySchedule, backups: ScheduledBackups) {
     val manual = state.manualCleanup != null
-    val warning = state.manualCleanup?.warning()
+    val warning = state.manualCleanup?.warning(schedule)
     val offered = backups.offered
     val folderFull = schedule.latest == CopyOutcome.TooLarge && schedule.limit == CopyLimit.FolderFiles
     BackupSection("Daily backup") {
@@ -182,7 +202,8 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
         }
         val result = when {
             state.needsFolderAccess -> "Renkan lost access to this folder. Choose the same folder so Renkan can check the unfinished copy."
-            manual && schedule.latest == CopyOutcome.CleanupIncomplete -> "Some files couldn't be removed."
+            manual && schedule.latest == CopyOutcome.CleanupIncomplete ->
+                if (last == null) KEPT_OLDER_COPIES else "${CopyOutcome.Saved.text()} $KEPT_OLDER_COPIES"
             folderFull -> "The latest copy wasn't saved because this folder had too many files."
             state.manualCleanup == ManualCleanup.Blocked && schedule.latest == CopyOutcome.TooLarge && schedule.limit == null ->
                 "The latest copy wasn't saved."
@@ -198,10 +219,8 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             }
         }
         if (manual && schedule.beyondTarget == true) Line("This folder holds more of this schedule's copies than the target.")
-        val crowded = state.manualCleanup?.full == true || manual && (folderFull || schedule.beyondTarget == true)
-        if (crowded || manual && schedule.latest == CopyOutcome.CleanupIncomplete) {
-            Explanation(MOVE_OLD_COPIES)
-        }
+        val crowded = manual && (folderFull || schedule.beyondTarget == true || schedule.latest == CopyOutcome.CleanupIncomplete)
+        if (crowded && state.manualCleanup?.full != true) Explanation(makeRoom(schedule.kept))
         if (state.needsFolderAccess) {
             OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
                 Text("Restore folder access")
@@ -240,7 +259,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             OutlinedButton(onClick = backups::changeFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Change folder") }
             Explanation(if (manual) "Changing the folder leaves every copy in the current folder where it is." else OLD_FOLDER_COPIES)
         }
-        if (manual) Explanation(MANUAL_CLEANUP)
+        if (manual) Explanation(NEVER_DELETES)
         HorizontalDivider()
         TurnOff(state, backups)
     }
@@ -257,10 +276,10 @@ internal const val FORGET_UNFINISHED_TITLE = "Turn off backups and stop checking
 internal const val FORGET_UNFINISHED =
     "Renkan will stop scheduled backups and forget the unfinished copy. Files in the folder stay where they are. " +
         "The unfinished file may be incomplete."
-internal const val FORGET_CLEANUP_TITLE = "Turn off backups and stop removing older copies?"
+internal const val FORGET_CLEANUP_TITLE = "Turn off backups before the check finishes?"
 internal const val FORGET_CLEANUP =
-    "Renkan will stop scheduled backups and won't finish removing older copies. Files in the folder stay where they are. " +
-        "The latest copy was saved and checked."
+    "The latest copy was saved and checked. Renkan hadn't finished checking the older copies in this folder. " +
+        "It never deletes them, so every file stays where it is."
 internal const val FORGET_KEY =
     "This device will also forget the schedule's key. Earlier copies open only with the recovery secret you saved at setup."
 
@@ -293,7 +312,7 @@ private fun ForgetUnfinished(state: ScheduleState, copy: UnfinishedCopy, backups
                     ) { Text("Restore folder access") }
                 }
                 TextButton(onClick = { backups.forgetUnfinished(copy) }, enabled = !state.working) {
-                    Text("Turn off and forget it", color = MaterialTheme.colorScheme.error)
+                    Text(if (copy.incomplete) "Turn off and forget it" else "Turn off", color = MaterialTheme.colorScheme.error)
                 }
             }
         },
@@ -324,8 +343,8 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
         )
         Line(state.folder?.let { "Folder: $it" } ?: "No folder chosen.")
         if (state.manualCleanup != null) {
-            Explanation(MANUAL_CLEANUP)
-            state.manualCleanup.warning()?.let { warning ->
+            Explanation(keepsEveryCopy(count))
+            state.manualCleanup.setupWarning()?.let { warning ->
                 val advice = if (state.manualCleanup == ManualCleanup.Unknown) "It checks again before each copy."
                 else "Choose a folder with fewer files."
                 Text(

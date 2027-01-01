@@ -120,8 +120,8 @@ data class Moment(val epochMillis: Long, val text: String)
  * is the schedule's folder, or otherwise the folder chosen for a new one. [encryptionAvailable] holds when this device
  * has a secret store for a recovery secret, and [recoverySecret] is the secret of a new encrypted schedule until the
  * person says they saved it. Set [manualCleanup] before folder selection and while running for destinations where
- * Renkan can't safely remove old copies. A null value keeps the automatic cleanup presentation. [forgetUnfinished] asks
- * whether turning off may forget a copy left unfinished.
+ * Renkan never deletes a copy, so the person removes older ones. A null value keeps the automatic cleanup presentation.
+ * [forgetUnfinished] asks whether turning off may forget a copy left unfinished.
  */
 data class ScheduleState(
     val loaded: Boolean = false,
@@ -145,7 +145,7 @@ data class ScheduleState(
 
 /**
  * A copy left unfinished that turning off would forget. [incomplete] holds when the copy itself was never checked, so the
- * file may be incomplete, and is false when only removing older copies is left after a verified one. [encrypted] holds
+ * file may be incomplete, and is false when only checking older copies is left after a verified one. [encrypted] holds
  * for an encrypted schedule, whose key the device forgets too. Each question is for one schedule and one attempt.
  */
 data class UnfinishedCopy(val incomplete: Boolean, val encrypted: Boolean, internal val attempt: String)

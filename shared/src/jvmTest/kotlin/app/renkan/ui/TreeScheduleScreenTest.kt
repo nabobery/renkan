@@ -4,6 +4,9 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -50,10 +53,10 @@ class TreeScheduleScreenTest {
     private val backups = OnlyCoreControls()
     private val daily = DailySchedule(7, notes = false, searches = false, Moment(3, "tomorrow"), Moment(1, "Monday"), CopyOutcome.Saved, unfinished = false)
     private val running = ScheduleState(loaded = true, scheduled = true, folder = "Documents/Backups", schedule = daily, manualCleanup = ManualCleanup.Normal)
-    private val limitation = "Renkan can't safely remove old copies automatically. You'll need to move them yourself."
+    private val reminder = "Renkan never deletes copies in this folder. Remove older ones by hand."
     private val unchecked = "Renkan couldn't check how many files this folder holds."
-    private val guidance = "Keep at least two verified copies from this schedule here. " +
-        "Use your file manager to move only older copies from this schedule to another folder. If you're unsure, leave the files in place."
+    private val guidance = "To make room, use your file manager to move older copies from this schedule to another folder, or delete them. " +
+        "Keep at least the newest 7 here."
 
     @Test
     fun controlsTheDeviceDoesNotOfferAreNotShown() = runComposeUiTest {
@@ -61,7 +64,7 @@ class TreeScheduleScreenTest {
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
         onNodeWithText("Turn off").performScrollTo().assertIsEnabled()
         onNodeWithText("Change target").assertExists()
-        onNodeWithText(limitation).performScrollTo().assertIsDisplayed()
+        onNodeWithText(reminder).performScrollTo().assertIsDisplayed()
         for (label in listOf("Back up now", "Pause", "Resume", "Change folder")) onNodeWithText(label).assertDoesNotExist()
         onNodeWithText("Back up now", substring = true).assertDoesNotExist()
         onNodeWithText("Pausing keeps", substring = true).assertDoesNotExist()
@@ -149,17 +152,22 @@ class TreeScheduleScreenTest {
     }
 
     @Test
-    fun cleanupLeftAfterAVerifiedCopyAsksWithoutCallingTheCopyIncomplete() = runComposeUiTest {
+    fun cleanupLeftAfterAVerifiedCopyAsksWithoutCallingTheCopyIncompleteOrPromisingRemoval() = runComposeUiTest {
         val copy = UnfinishedCopy(incomplete = false, encrypted = false, attempt = "schedule/cleanup")
         backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.KeyUnavailable, unfinished = true), forgetUnfinished = copy)
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
-        onNodeWithText(FORGET_CLEANUP_TITLE).assertIsDisplayed()
-        onNodeWithText(FORGET_CLEANUP).assertIsDisplayed()
+        onNodeWithText("Turn off backups before the check finishes?").assertIsDisplayed()
+        onNodeWithText(
+            "The latest copy was saved and checked. Renkan hadn't finished checking the older copies in this folder. " +
+                "It never deletes them, so every file stays where it is.",
+        ).assertIsDisplayed()
+        onNodeWithText("removing", substring = true).assertDoesNotExist()
         onNodeWithText("may be incomplete", substring = true).assertDoesNotExist()
         onNodeWithText(FORGET_UNFINISHED_TITLE).assertDoesNotExist()
         onNodeWithText("forget the schedule's key", substring = true).assertDoesNotExist()
+        onNodeWithText("Turn off and forget it").assertDoesNotExist()
         onNodeWithText("Keep checking").assertIsDisplayed()
-        onNodeWithText("Turn off and forget it").performClick()
+        onNode(hasText("Turn off") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
         assertEquals(listOf(copy), backups.forgotten)
     }
 
@@ -213,13 +221,14 @@ class TreeScheduleScreenTest {
 
     @Test
     fun aRecordedCauseWinsOverTheFolderRoomShownToday() = runComposeUiTest {
-        val blocked = "Renkan can't save another backup in this folder because it has too many files."
+        val blocked = "Renkan can't save another copy in this folder because it has too many files. " +
+            "The last verified copy was saved Monday. $guidance"
         backups.state.value = running.copy(manualCleanup = ManualCleanup.Blocked, schedule = daily.copy(latest = CopyOutcome.TooLarge, limit = CopyLimit.CopySize))
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
         onNodeWithText(CopyOutcome.TooLarge.text()).performScrollTo().assertIsDisplayed()
         onNodeWithText("The latest copy wasn't saved.").assertDoesNotExist()
         onNodeWithText(blocked).assertExists()
-        onNodeWithText(guidance).assertExists()
+        onNodeWithText(guidance).assertDoesNotExist()
         onNodeWithText("Last saved and verified Monday.").assertExists()
 
         backups.state.value = running.copy(manualCleanup = ManualCleanup.Blocked, schedule = daily.copy(latest = CopyOutcome.TooLarge, limit = CopyLimit.FolderFiles))
