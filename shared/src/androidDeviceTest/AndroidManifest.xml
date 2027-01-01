@@ -6,9 +6,11 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- The servers these tests talk to are on the device itself. -->
+    <!-- The servers these tests talk to are on the device itself. A system backup of the package stops its process,
+         which ends a running test. -->
     <application
         android:name="app.renkan.source.SignInTestApplication"
+        android:allowBackup="false"
         android:largeHeap="${testLargeHeap}"
         android:usesCleartextTraffic="true">
         <activity
