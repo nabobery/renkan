@@ -67,6 +67,10 @@ jobs:
           validate-wrappers: true
 
       - name: Test, package the first MSI and write a library to upgrade
+        env:
+          # Temporary files, the tests' included, go on the runner's D: drive with the workspace instead of C:.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'renkan'
           ./gradlew.bat --console=plain "-Prenkan.packageVersion=$env:FIRST_VERSION" "-Prenkan.upgradeFixture=$work\library-v23.db" `
