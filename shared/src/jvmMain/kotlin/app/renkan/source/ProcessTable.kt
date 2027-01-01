@@ -50,15 +50,15 @@ internal data class Inventory(val matching: Set<ProcessId>, val unreadable: Set<
     val all: Set<ProcessId> get() = matching + unreadable
 }
 
-/** The system's process table, as far as Renkan's own user can read it. */
+/**
+ * The system's process table, as far as Renkan's own user can read it. It only reads: the JVM cannot hold a process
+ * by its audit token, so a signal sent by PID could reach a process that took the PID after the check.
+ */
 internal interface ProcessTable {
     fun observe(pid: Long): Observation
 
     /** Renkan's user's processes that run [command], or null when one of that user's processes showed no start time. */
     fun running(command: String): Inventory?
-
-    /** Ends [process] without asking it, if [pid][ProcessFacts.pid] still names that process. */
-    fun kill(process: ProcessFacts)
 }
 
 /** The table through [ProcessHandle], which reads the public `sysctl` process table on macOS. Start times have millisecond precision. */
@@ -92,11 +92,6 @@ internal object SystemProcessTable : ProcessTable {
             }
         }
         return Inventory(matching, unreadable)
-    }
-
-    override fun kill(process: ProcessFacts) {
-        // The handle keeps the start time it found, and destroying it checks that time again.
-        ProcessHandle.of(process.pid).getOrNull()?.takeIf { it.facts() == process }?.destroyForcibly()
     }
 
     private fun ProcessHandle.facts(): ProcessFacts? {

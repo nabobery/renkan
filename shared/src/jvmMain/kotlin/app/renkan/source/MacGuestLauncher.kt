@@ -2,12 +2,15 @@ package app.renkan.source
 
 import java.io.IOException
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.charset.CharacterCodingException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.OpenOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -123,7 +126,7 @@ internal data class GuestRun(
  * directory under [RUNS]. A run writes and removes only its own record. The directory and everything in it must
  * belong to Renkan's user, be writable by nobody else and contain no links.
  */
-internal class GuestLedger(private val configured: Path) {
+internal open class GuestLedger(private val configured: Path) {
     @Volatile
     private var anchored: Path? = null
 
@@ -138,13 +141,16 @@ internal class GuestLedger(private val configured: Path) {
 
     private fun runs(root: Path): Path {
         val runs = root.resolve(RUNS)
-        if (!Files.exists(runs, NOFOLLOW_LINKS)) Files.createDirectory(runs, PosixFilePermissions.asFileAttribute(PRIVATE_DIRECTORY))
+        if (!present(runs)) Files.createDirectory(runs, PosixFilePermissions.asFileAttribute(PRIVATE_DIRECTORY))
         requirePrivate(runs, directory = true)
         return runs
     }
 
-    /** Runs [block] while this JVM and every other process hold the ledger, or throws [IOException] once [deadline] passes. */
-    fun <T> locked(deadline: TimeMark, block: () -> T): T {
+    /**
+     * Runs [block] while this JVM and every other process hold the ledger. Throws [IOException] instead when
+     * [deadline] passes before both locks are held.
+     */
+    open fun <T> locked(deadline: TimeMark, block: () -> T): T {
         val root = root()
         val local = LOCKS.computeIfAbsent(root) { ReentrantLock() }
         if (!local.tryLock(remaining(deadline).inWholeMilliseconds, TimeUnit.MILLISECONDS)) throw IOException("The guest's ledger stayed busy.")
@@ -158,7 +164,10 @@ internal class GuestLedger(private val configured: Path) {
                     Thread.sleep(POLL.inWholeMilliseconds)
                     held = channel.tryLock()
                 }
-                return held.use { block() }
+                return held.use {
+                    if (deadline.hasPassedNow()) throw IOException("The guest's ledger was taken after its deadline.")
+                    block()
+                }
             }
         } finally {
             local.unlock()
@@ -209,12 +218,12 @@ internal class GuestLedger(private val configured: Path) {
     fun replace(previous: GuestRun?, next: GuestRun) {
         val root = root()
         val file = root.resolve(recordName(next))
-        val current = if (Files.exists(file, NOFOLLOW_LINKS)) read(file) else null
+        val current = if (present(file)) read(file) else null
         if (current != previous) throw IOException("The record of guest run ${next.directory} changed.")
         val partial = root.resolve(recordName(next) + PARTIAL_SUFFIX)
         FileChannel.open(partial, setOf<OpenOption>(CREATE_NEW, WRITE, NOFOLLOW_LINKS), PosixFilePermissions.asFileAttribute(PRIVATE_FILE)).use { channel ->
             try {
-                val bytes = ByteBuffer.wrap(encode(next).encodeToByteArray())
+                val bytes = ByteBuffer.wrap(encode(next).toByteArray(Charsets.UTF_8))
                 while (bytes.hasRemaining()) channel.write(bytes)
                 channel.force(true)
                 Files.move(partial, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -229,11 +238,14 @@ internal class GuestLedger(private val configured: Path) {
     fun createScratch(run: GuestRun): Path =
         Files.createDirectory(runs(root()).resolve(run.directory), PosixFilePermissions.asFileAttribute(PRIVATE_DIRECTORY))
 
-    /** Removes [run]'s scratch directory and then its record, or throws [IOException] and keeps what is left. Call it while [locked]. */
-    fun remove(run: GuestRun) {
+    /**
+     * Removes [run]'s scratch directory and then its record, or throws [IOException] and keeps what is left, also
+     * when it cannot tell whether the scratch directory is there. Call it while [locked].
+     */
+    open fun remove(run: GuestRun) {
         val root = root()
         val directory = runs(root).resolve(run.directory)
-        if (Files.exists(directory, NOFOLLOW_LINKS)) {
+        if (present(directory)) {
             scratchIn(directory)?.let(Files::delete)
             Files.delete(directory)
         }
@@ -255,10 +267,23 @@ internal class GuestLedger(private val configured: Path) {
         return scratch
     }
 
+    /**
+     * Whether [path] is there, not following a link. Only the system saying that no such file exists counts as
+     * absent; any other failure to tell throws.
+     */
+    private fun present(path: Path): Boolean = try {
+        Files.readAttributes(path, PosixFileAttributes::class.java, NOFOLLOW_LINKS)
+        true
+    } catch (_: NoSuchFileException) {
+        false
+    }
+
+    /** Reads a record as UTF-8, the encoding [encode]'s text is written in, refusing bytes that are not. */
     private fun read(file: Path): GuestRun {
         requirePrivate(file, directory = false)
-        val record = Properties().apply { Files.newInputStream(file, NOFOLLOW_LINKS).use(::load) }
         return try {
+            val record = Properties()
+            InputStreamReader(Files.newInputStream(file, NOFOLLOW_LINKS), Charsets.UTF_8.newDecoder()).use(record::load)
             require(record.getProperty("version") == "2")
             require(record.stringPropertyNames().all { it in FIELDS })
             val vm = facts(record, "vm")
@@ -272,6 +297,8 @@ internal class GuestLedger(private val configured: Path) {
                 vmPidVersion = record.getProperty("vm.pidVersion")?.toInt(),
             )
         } catch (failure: RuntimeException) {
+            throw IOException("The record ${file.name} cannot be read.", failure)
+        } catch (failure: CharacterCodingException) {
             throw IOException("The record ${file.name} cannot be read.", failure)
         }
     }
@@ -399,9 +426,11 @@ internal fun ownerReport(line: String): Map<String, String>? {
 
 /**
  * Starts the macOS guest's owner for one source run. Before it does, it accounts for every run the ledger holds: it
- * ends a run's owner if that process is still the one recorded and runs the configured owner, waits for each owner
- * and its VM to be gone, and removes each run's scratch and record. While any of that stays unconfirmed, it throws
- * [IOException] and starts nothing.
+ * waits for each run's owner and VM to be gone and removes each run's scratch and record. It never signals a process
+ * it knows only from a record. An owner ends itself once its parent has exited, so a run left by an earlier app goes
+ * on its own. While any of that stays unconfirmed at [HelperLimits.exitConfirm] from the start's call, it throws
+ * [IOException], keeps the records and starts nothing. It signals only an owner it spawned itself, through that
+ * process's handle.
  *
  * It starts owners only on an arm64 host whose macOS version is in [verified].
  */
@@ -415,9 +444,8 @@ internal class MacGuestLauncher(
     private val architecture: String = System.getProperty("os.arch"),
     private val clock: () -> Instant = Instant::now,
     private val time: TimeSource = TimeSource.Monotonic,
+    private val ledger: GuestLedger = GuestLedger(guest.state),
 ) : HelperLauncher {
-    private val ledger = GuestLedger(guest.state)
-
     @Volatile
     private var ownerCommand: String? = null
 
@@ -427,8 +455,9 @@ internal class MacGuestLauncher(
     override fun start(): HelperProcess {
         if (architecture != "aarch64" || host !in verified) throw IOException("The guest has not been verified on macOS $host ($architecture).")
         val ownerCommand = ownerCommand()
-        return ledger.locked(time.markNow() + limits.exitConfirm) {
-            recover(ownerCommand)
+        val deadline = time.markNow() + limits.exitConfirm
+        return ledger.locked(deadline) {
+            recover(ownerCommand, deadline)
             val began = time.markNow()
             val run = GuestRun(
                 "run-${UUID.randomUUID()}", clock().truncatedTo(ChronoUnit.MILLIS),
@@ -479,24 +508,21 @@ internal class MacGuestLauncher(
     }
 
     /**
-     * Accounts for every run the ledger holds. Call it while the ledger is locked.
+     * Accounts for every run the ledger holds by [deadline], signalling none of them. Call it while the ledger is
+     * locked.
      */
-    private fun recover(ownerCommand: String) {
+    private fun recover(ownerCommand: String, deadline: TimeMark) {
         val earlier = ledger.records()
         ledger.removePartials()
         if (earlier.isEmpty()) return
         earlier.forEach { it.requireConsistent(ownerCommand) }
         if (earlier.any { clock().isBefore(it.began) }) throw IOException("The clock is behind an earlier guest run.")
-        for (run in earlier) {
-            val owner = run.owner ?: continue
-            if (table.observe(owner.pid) == Observation.Running(owner)) table.kill(owner)
-        }
-        val deadline = time.markNow() + limits.exitConfirm
         val gone = settled(deadline) {
             earlier.map { run -> combine(ownerPresence(run, ownerCommand), vmPresence(run, run.vm, began = null)) }.reduce(::combine)
         }
         if (!gone) throw IOException("A guest from an earlier run may still be running.")
         earlier.forEach(ledger::remove)
+        if (deadline.hasPassedNow()) throw IOException("Earlier guest runs were accounted for after the deadline.")
     }
 
     /**
@@ -640,7 +666,7 @@ internal class MacGuestLauncher(
             if (!settled(deadline) { vmPresence(run, vm, began) }) return false
             return try {
                 ledger.locked(deadline) { ledger.remove(run) }
-                true
+                !deadline.hasPassedNow()
             } catch (_: IOException) {
                 false
             }

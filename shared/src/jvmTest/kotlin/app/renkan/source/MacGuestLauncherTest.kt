@@ -37,6 +37,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -77,7 +78,27 @@ internal class MacGuestLauncherTest {
         architecture: String = "aarch64",
         time: TimeSource = TimeSource.Monotonic,
         clock: () -> Instant = { now },
-    ) = MacGuestLauncher(guest, verified, table, ::spawn, limits, host, architecture, clock, time)
+        ledger: GuestLedger = GuestLedger(guest.state),
+    ) = MacGuestLauncher(guest, verified, table, ::spawn, limits, host, architecture, clock, time, ledger)
+
+    /** The ledger, with each lock taking [lockTakes] and each removal [removeTakes] of [time]. */
+    private inner class SlowLedger(private val time: TestTimeSource) : GuestLedger(guest.state) {
+        @Volatile
+        var lockTakes = Duration.ZERO
+
+        @Volatile
+        var removeTakes = Duration.ZERO
+
+        override fun <T> locked(deadline: TimeMark, block: () -> T): T {
+            time += lockTakes
+            return super.locked(deadline, block)
+        }
+
+        override fun remove(run: GuestRun) {
+            super.remove(run)
+            time += removeTakes
+        }
+    }
 
     private fun spawn(command: List<String>): OwnerProcess {
         spawned += command
@@ -93,7 +114,6 @@ internal class MacGuestLauncherTest {
     /** Queues an owner for the next start, whose process, and [vm] if given, join the table once it is started. */
     private fun owner(pid: Long, hello: Boolean = false, vm: ProcessFacts? = null): FakeOwner = FakeOwner(pid, table, hello).also {
         owners += it
-        table.owners[pid] = it
         vm?.let { facts -> startsWith[pid] = facts }
     }
 
@@ -372,10 +392,71 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
+    fun anExitWhoseLedgerLockIsTakenAfterItsDeadlineIsNotReported() {
+        val time = TestTimeSource()
+        val ledger = SlowLedger(time)
+        val owner = owner(100)
+        val process = launcher(time = time, ledger = ledger).start()
+        val vm = vm(200).also(table::put)
+        owner.report(attributed(vm))
+        owner.guestSays(1)
+        assertEquals(1, process.input.read())
+        table.remove(vm.pid)
+        ledger.lockTakes = 1.seconds
+
+        process.killTree()
+        assertFalse(process.awaitExit(500.milliseconds))
+        assertEquals(vm, record()?.vm)
+    }
+
+    @Test
+    fun anExitWhoseCleanupFinishesAfterItsDeadlineIsNotReported() {
+        val time = TestTimeSource()
+        val ledger = SlowLedger(time)
+        val owner = owner(100)
+        val process = launcher(time = time, ledger = ledger).start()
+        val vm = vm(200).also(table::put)
+        owner.report(attributed(vm))
+        owner.guestSays(1)
+        assertEquals(1, process.input.read())
+        table.remove(vm.pid)
+        ledger.removeTakes = 1.seconds
+
+        process.killTree()
+        assertFalse(process.awaitExit(500.milliseconds))
+    }
+
+    @Test
+    fun anExitWhoseScratchCannotBeCheckedStaysUnconfirmedAndKeepsItsRecord() {
+        val owner = owner(100)
+        val process = launcher().start()
+        val vm = vm(200).also(table::put)
+        owner.report(attributed(vm))
+        owner.guestSays(1)
+        assertEquals(1, process.input.read())
+        table.remove(vm.pid)
+
+        process.killTree()
+        // Nobody can look inside the runs folder, so whether the run's scratch directory is gone cannot be told.
+        Files.setPosixFilePermissions(guest.runs, PosixFilePermissions.fromString("---------"))
+        try {
+            assertFalse(process.awaitExit(1.seconds))
+            assertTrue(guest.state.listDirectoryEntries().any { it.name.endsWith(".record") })
+        } finally {
+            Files.setPosixFilePermissions(guest.runs, PosixFilePermissions.fromString("rwx------"))
+        }
+        assertEquals(vm, record()?.vm)
+
+        assertTrue(process.awaitExit(1.seconds))
+        assertNull(record())
+    }
+
+    @Test
     fun aFinishedRunLeavesAnotherRunsRecordInPlace() {
-        table.killRemoves = true
-        owner(100)
+        val firstOwner = owner(100)
         val first = launcher().start()
+        // The first owner ends on its own, as it does once its parent is gone, before its run confirms the exit.
+        firstOwner.exit()
         owner(101)
         launcher().start()
 
@@ -424,7 +505,6 @@ internal class MacGuestLauncherTest {
             }
         }
         owners += owner
-        table.owners[100] = owner
         table.unreadable += 100
 
         assertFailsWith<IOException> { launcher().start() }
@@ -454,20 +534,35 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun aSurvivingOwnerFromAnEarlierRunIsEndedBeforeItsVmIsChecked() {
+    fun anEarlierOwnerThatEndsOnItsOwnDuringRecoveryLetsTheStartProceedUnsignalled() {
         val earlier = ProcessFacts(100, now.minusSeconds(60), ownerCommand).also(table::put)
-        table.killRemoves = true
         earlier(earlier)
+        var reads = 0
+        // The owner notices that its parent is gone and ends while recovery waits for it.
+        table.onRead = { if (++reads == 3) table.remove(earlier.pid) }
         owner(101)
 
         launcher().start()
 
-        assertEquals(listOf(earlier), table.killed)
         assertEquals(1, spawned.size)
+        assertEquals(listOf(101L), records().map { it.owner?.pid })
     }
 
     @Test
-    fun anOwnerWhoseProcessIdNowNamesAnotherProcessIsNeverEnded() {
+    fun anEarlierOwnerThatOutlivesItsParentMakesRecoveryRefuseAndKeepsItsRecord() {
+        val earlier = ProcessFacts(100, now.minusSeconds(60), ownerCommand).also(table::put)
+        val run = earlier(earlier, scratch = true)
+        owner(101)
+
+        // Something else holds the owner's input open, so it runs on after its parent died.
+        assertFailsWith<IOException> { launcher().start() }
+        assertTrue(spawned.isEmpty())
+        assertEquals(run, record())
+        assertTrue(guest.runs.resolve(run.directory).resolve("scratch.img").exists())
+    }
+
+    @Test
+    fun anOwnerWhoseProcessIdNowNamesAnotherProcessCountsAsGone() {
         val earlier = ProcessFacts(100, now.minusSeconds(60), ownerCommand)
         table.put(earlier.copy(start = now.minusSeconds(5), command = "/usr/bin/true"))
         earlier(earlier)
@@ -475,7 +570,7 @@ internal class MacGuestLauncherTest {
 
         launcher().start()
 
-        assertTrue(table.killed.isEmpty())
+        assertEquals(1, spawned.size)
     }
 
     @Test
@@ -485,7 +580,6 @@ internal class MacGuestLauncherTest {
         owner(101)
 
         assertFailsWith<IOException> { launcher().start() }
-        assertTrue(table.killed.isEmpty())
         assertTrue(spawned.isEmpty())
         assertEquals(service, record()?.owner)
     }
@@ -498,7 +592,6 @@ internal class MacGuestLauncherTest {
         owner(101)
 
         assertFailsWith<IOException> { launcher().start() }
-        assertTrue(table.killed.isEmpty())
         assertTrue(spawned.isEmpty())
     }
 
@@ -510,7 +603,6 @@ internal class MacGuestLauncherTest {
         owner(101)
 
         assertFailsWith<IOException> { launcher().start() }
-        assertTrue(table.killed.isEmpty())
         assertTrue(spawned.isEmpty())
     }
 
@@ -581,6 +673,33 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
+    fun aLedgerLockTakenAfterTheStartsDeadlineRefuses() {
+        val time = TestTimeSource()
+        owner(101)
+
+        assertFailsWith<IOException> { launcher(time = time, ledger = SlowLedger(time).apply { lockTakes = 1.seconds }).start() }
+        assertTrue(spawned.isEmpty())
+    }
+
+    @Test
+    fun recoveryCountsTheTimeTheLockTookAgainstItsBudget() {
+        val time = TestTimeSource()
+        val earlierVm = vm(200, now.minusSeconds(59)).also(table::put)
+        earlier(ProcessFacts(100, now.minusSeconds(60), ownerCommand), earlierVm)
+        val began = time.markNow()
+        // The lock takes 200 ms of the 300 ms budget, and the earlier VM ends 400 ms into the start.
+        table.onRead = {
+            time += 10.milliseconds
+            if (began.elapsedNow() >= 400.milliseconds) table.remove(earlierVm.pid)
+        }
+        owner(101)
+
+        assertFailsWith<IOException> { launcher(time = time, ledger = SlowLedger(time).apply { lockTakes = 200.milliseconds }).start() }
+        assertTrue(spawned.isEmpty())
+        assertEquals(1, records().size)
+    }
+
+    @Test
     fun recoveryWithAClockBehindTheEarlierRunRefuses() {
         earlier()
         owner(101)
@@ -592,6 +711,24 @@ internal class MacGuestLauncherTest {
     @Test
     fun aRecordThatCannotBeReadRefuses() {
         guest.state.resolve("$EARLIER.record").writeText("version=2\ndirectory=../elsewhere\nbegan=0\nownersBefore=\nvmsBefore=\n")
+        owner(101)
+
+        assertFailsWith<IOException> { launcher().start() }
+        assertTrue(spawned.isEmpty())
+    }
+
+    @Test
+    fun aRecordOfAnOwnerAtANonAsciiPathReadsBackWhole() {
+        val owner = ProcessFacts(100, now.minusSeconds(60), "/Users/Zoë/Applications/Renkan 漫画.app/Contents/Helpers/renkan-vm-owner")
+        val run = GuestRun(EARLIER, now.minusSeconds(60), emptySet(), emptySet(), owner)
+        GuestLedger(guest.state).create(run)
+
+        assertEquals(listOf(run), records())
+    }
+
+    @Test
+    fun aRecordWithAMalformedEscapeRefusesAsAnUnreadableRecord() {
+        guest.state.resolve("$EARLIER.record").writeText("version=2\ndirectory=$EARLIER\nbegan=0\nownersBefore=\nvmsBefore=\nowner.command=\\uZZZZ\n")
         owner(101)
 
         assertFailsWith<IOException> { launcher().start() }
@@ -758,8 +895,6 @@ internal class MacGuestLauncherTest {
 
     private class FakeTable : ProcessTable {
         private val processes = ConcurrentHashMap<Long, ProcessFacts>()
-        val killed = CopyOnWriteArrayList<ProcessFacts>()
-        val owners = ConcurrentHashMap<Long, FakeOwner>()
 
         /** Processes that are there but whose executable the table does not show. */
         val unreadable: MutableSet<Long> = ConcurrentHashMap.newKeySet()
@@ -771,9 +906,6 @@ internal class MacGuestLauncherTest {
         /** Runs on every read of the table, as the time a read takes. */
         @Volatile
         var onRead: () -> Unit = {}
-
-        @Volatile
-        var killRemoves = false
 
         fun put(facts: ProcessFacts) {
             processes[facts.pid] = facts
@@ -797,10 +929,6 @@ internal class MacGuestLauncherTest {
             return Inventory(shown.filter { it.command == command }.map { it.id }.toSet(), hidden.map { it.id }.toSet())
         }
 
-        override fun kill(process: ProcessFacts) {
-            killed += process
-            if (killRemoves && processes.remove(process.pid, process)) owners[process.pid]?.exit()
-        }
     }
 
     /** Bytes handed out one chunk at a time, until [end]. */

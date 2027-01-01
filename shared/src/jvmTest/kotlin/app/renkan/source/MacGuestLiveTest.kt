@@ -53,6 +53,14 @@ class MacGuestLiveTest {
 
     private fun gone(facts: ProcessFacts) = SystemProcessTable.observe(facts.pid).presenceOf(facts) == Presence.Gone
 
+    private fun running(facts: ProcessFacts) = SystemProcessTable.observe(facts.pid) == Observation.Running(facts)
+
+    /** Sends [signal] by PID to the trusted owner this test's app started, once it checks out as the recorded process. */
+    private fun signal(owner: ProcessFacts, signal: String) {
+        assertTrue(running(owner), "The owner to signal is not the recorded one")
+        assertEquals(0, ProcessBuilder("/bin/kill", "-$signal", owner.pid.toString()).start().waitFor())
+    }
+
     /**
      * Writes one case's trials with what they ran on: the owner, kernel and root, the adapter's and this test's
      * sources, the host, and the ID of the `run.py --live adapter` invocation that started this Gradle run.
@@ -100,42 +108,107 @@ class MacGuestLiveTest {
         record("appAndOwnerKilled", (1..5).map { crashAndRecover(killOwnerToo = true) })
     }
 
+    /**
+     * Restarts while the earlier owner still runs after its app died. Recovery signals nothing: the owner sees its
+     * parent exit and ends itself. The restarted run then ends, and a third start accounts for it before the
+     * restarted run confirms its own exit, which must leave the third run's record in place.
+     */
     @Test
-    fun restartWhileTheEarlierOwnerStillRunsEndsThatOwnerAndConfirmsItsVm() = runBlocking {
+    fun restartWhileTheEarlierOwnerStillRunsWaitsForItToEndOnItsOwn() {
         val trials = (1..5).map {
-            val first = launcher().start()
-            assertTrue(first.input.read() >= 0)
-            val earlier = records().single()
-            val started = TimeSource.Monotonic.markNow()
-            val second = launcher().start()
-            val recovered = started.elapsedNow()
-            val ownerGone = gone(earlier.owner!!)
-            val vmGone = gone(earlier.vm!!)
-            assertTrue(ownerGone && vmGone)
-            // Once the second owner has named its VM, its record changes no more.
-            assertTrue(second.input.read() >= 0)
-            val secondRecord = records().single()
-            assertTrue(first.awaitExit(1.seconds))
-            val secondRecordKept = records() == listOf(secondRecord)
-            assertTrue(secondRecordKept, "The first run's end removed the second run's record")
-            second.killTree()
-            assertTrue(second.awaitExit(5.seconds))
-            mapOf("recoveredMs" to recovered.inWholeMilliseconds, "ownerGone" to ownerGone, "vmGone" to vmGone, "secondRecordKept" to secondRecordKept)
+            val (app, earlier) = crashedApp()
+            try {
+                app.destroyForcibly()
+                assertTrue(app.waitFor(10, TimeUnit.SECONDS))
+                val ownerRunningAtRestart = running(earlier.owner!!)
+                val started = TimeSource.Monotonic.markNow()
+                val second = launcher().start()
+                val recovered = started.elapsedNow()
+                val ownerGone = gone(earlier.owner!!)
+                val vmGone = gone(earlier.vm!!)
+                assertTrue(ownerGone && vmGone)
+                assertTrue(second.input.read() >= 0)
+                second.killTree()
+                val third = launcher().start()
+                // Once the third owner has named its VM, its record changes no more.
+                assertTrue(third.input.read() >= 0)
+                val thirdRecord = records().single()
+                assertTrue(second.awaitExit(1.seconds))
+                val secondRecordKept = records() == listOf(thirdRecord)
+                assertTrue(secondRecordKept, "The restarted run's end removed the next run's record")
+                third.killTree()
+                assertTrue(third.awaitExit(5.seconds))
+                mapOf(
+                    "recoveredMs" to recovered.inWholeMilliseconds, "ownerRunningAtRestart" to ownerRunningAtRestart,
+                    "ownerGone" to ownerGone, "vmGone" to vmGone, "secondRecordKept" to secondRecordKept,
+                )
+            } finally {
+                app.destroyForcibly()
+            }
         }
         record("ownerSurvivedRestart", trials)
     }
 
-    private fun crashAndRecover(killOwnerToo: Boolean): Map<String, Any?> {
+    /**
+     * Stops the earlier owner before its app dies, so it outlives its parent as one would that missed the parent's
+     * exit. Recovery must refuse and keep the record. Once the owner resumes, it sees its parent gone and ends
+     * itself, and the next start recovers.
+     */
+    @Test
+    fun anOwnerThatOutlivesItsParentMakesRecoveryRefuseUntilItEnds() {
+        val trials = (1..5).map {
+            val (app, earlier) = crashedApp()
+            var stopped = false
+            try {
+                signal(earlier.owner!!, "STOP")
+                stopped = true
+                app.destroyForcibly()
+                assertTrue(app.waitFor(10, TimeUnit.SECONDS))
+                val refused = runCatching { launcher().start() }.exceptionOrNull() is IOException
+                val recordKept = records() == listOf(earlier) && guest.runs.resolve(earlier.directory).exists()
+                val ownerRanOn = running(earlier.owner!!)
+                assertTrue(refused && recordKept && ownerRanOn)
+                signal(earlier.owner!!, "CONT")
+                stopped = false
+                val resumed = TimeSource.Monotonic.markNow()
+                val next = launcher().start()
+                val recovered = resumed.elapsedNow()
+                val recoveredAfterResume = gone(earlier.owner!!) && gone(earlier.vm!!) && !guest.runs.resolve(earlier.directory).exists()
+                assertTrue(recoveredAfterResume)
+                next.killTree()
+                assertTrue(next.awaitExit(5.seconds))
+                mapOf(
+                    "refused" to refused, "recordKept" to recordKept, "ownerRanOn" to ownerRanOn,
+                    "recoveredAfterResume" to recoveredAfterResume, "recoveredMs" to recovered.inWholeMilliseconds,
+                )
+            } finally {
+                if (stopped) signal(earlier.owner!!, "CONT")
+                app.destroyForcibly()
+            }
+        }
+        record("ownerOutlivedParent", trials)
+    }
+
+    /** Starts [MacGuestCrashApp] and returns it with its run's record once its VM is named. */
+    private fun crashedApp(): Pair<Process, GuestRun> {
         val java = Path(System.getProperty("java.home"), "bin", "java").toString()
         val app = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), MacGuestCrashApp::class.java.name, build.toString(), state.toString())
             .redirectError(ProcessBuilder.Redirect.INHERIT).start()
         try {
-            val ready = app.inputStream.bufferedReader().readLine()
-            assertEquals("named", ready, "The app's guest was not named")
-            val earlier = records().single()
+            assertEquals("named", app.inputStream.bufferedReader().readLine(), "The app's guest was not named")
+            return app to records().single()
+        } catch (failure: Throwable) {
+            app.destroyForcibly()
+            throw failure
+        }
+    }
+
+    private fun crashAndRecover(killOwnerToo: Boolean): Map<String, Any?> {
+        val (app, earlier) = crashedApp()
+        try {
             val scratch = guest.runs.resolve(earlier.directory)
             val killed = TimeSource.Monotonic.markNow()
-            if (killOwnerToo) SystemProcessTable.kill(earlier.owner!!)
+            if (killOwnerToo) signal(earlier.owner!!, "KILL")
             app.destroyForcibly()
             assertTrue(app.waitFor(10, TimeUnit.SECONDS))
             val leftScratch = scratch.resolve("scratch.img").exists()
