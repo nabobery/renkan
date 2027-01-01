@@ -10,6 +10,9 @@ import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
 internal interface TreeDocuments {
+    /** Whether this provider can ever report the free space a copy needs. Without it, no copy is written there. */
+    val supportsCopies: Boolean
+
     fun available(): Long?
     /** Return all entries, including directories. Throw on incomplete results and refuse counts above [limit] with [CopyResult.TooLarge]. */
     fun children(limit: Int): Map<String, String>
@@ -19,10 +22,14 @@ internal interface TreeDocuments {
     fun deleteIfUnchanged(id: String, digest: String): Boolean
 }
 
+/** Thrown by [TreeDocuments] when the provider says the folder itself no longer exists, not that it is out of reach for now. */
+internal class FolderGone : Exception()
+
 internal data class TreeCopy(val tree: String, val id: String, val header: CopyHeader, val digest: String)
 internal class TreeScan(val scheduled: Map<Uuid, List<TreeCopy>>, val manual: List<TreeCopy>, val problems: Map<String, CopyProblem>)
 
-internal enum class TreeRoom { Available, OneLeft, Blocked, Unknown }
+/** How full a folder is. [Unsupported] when its provider can't report free space, so it takes no copy at all. */
+internal enum class TreeRoom { Available, OneLeft, Blocked, Unknown, Unsupported }
 
 internal class TreeListing(private val entries: Map<String, String>, limit: Int) {
     val room = when {
@@ -48,15 +55,22 @@ internal class TreeFolder(
 ) {
     private val files = RenkanFiles(capacity.limits)
 
-    fun requireSpace() = requireSpace(documents.available(), capacity.writeBytes)
+    val supportsCopies get() = documents.supportsCopies
+
+    fun requireSpace() {
+        if (!documents.supportsCopies) throw CopyRefused(CopyResult.FolderUnsupported)
+        requireSpace(documents.available(), capacity.writeBytes)
+    }
 
     fun listing() = TreeListing(documents.children(capacity.maxFiles), capacity.maxFiles)
 
-    fun write(copy: RenkanCopy, begin: () -> Unit, record: (TreeCopy) -> Unit): TreeCopy {
+    /** Calls [begin] before the last checks and [creating] just before the document is created, which may leave it behind. */
+    fun write(copy: RenkanCopy, begin: () -> Unit, creating: () -> Unit = {}, record: (TreeCopy) -> Unit): TreeCopy {
         val existing = listing().requireRoom()
         begin()
         requireSpace()
         calls.checkpoint()
+        creating()
         val id = documents.create("renkan-${copy.header.id}.rkn")
         valid(id.isNotBlank() && id !in existing)
         val digest = MessageDigest.getInstance("SHA-256")

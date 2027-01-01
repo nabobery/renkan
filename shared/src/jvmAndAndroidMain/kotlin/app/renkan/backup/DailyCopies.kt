@@ -57,7 +57,18 @@ internal suspend fun <T> CopyCapacity.reserved(memory: ResourceBudget, block: su
 }
 
 internal enum class CopyProblem { Damaged, Unsupported, Unreadable, Locked }
-internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed }
+internal enum class CopyResult {
+    NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed,
+
+    /** The folder's provider can't report the free space a copy needs, so no copy is ever written there. */
+    FolderUnsupported,
+
+    /** The provider says the folder itself no longer exists, as opposed to being out of reach for now. */
+    FolderGone,
+
+    /** The secret store answered and holds no secret under the name the schedule's records give. */
+    KeyLost,
+}
 
 private const val DAY = 86_400_000L
 internal fun nextDaily(now: Long, due: Long) = Math.addExact(now, DAY - Math.floorMod(Math.subtractExact(now, due), DAY))
@@ -118,6 +129,9 @@ internal fun outcomeOf(result: CopyResult) = when (result) {
     CopyResult.LostAccess -> CopyOutcome.LostAccess
     CopyResult.Invalid -> CopyOutcome.Invalid
     CopyResult.Failed -> CopyOutcome.Failed
+    CopyResult.FolderUnsupported -> CopyOutcome.FolderUnsupported
+    CopyResult.FolderGone -> CopyOutcome.FolderGone
+    CopyResult.KeyLost -> CopyOutcome.KeyLost
 }
 
 internal fun fileProblem(problem: CopyProblem) = when (problem) {

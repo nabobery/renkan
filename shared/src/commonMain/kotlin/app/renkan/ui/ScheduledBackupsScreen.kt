@@ -104,10 +104,11 @@ internal fun ScheduledBackupsScreen(
             state.recoverySecret?.let { RecoverySecretShown(it, backups::secretSaved) }
             state.problem?.let { problem ->
                 Text(
-                    if (problem == ScheduleProblem.CopyUnfinished && state.needsFolderAccess) {
-                        "Restore folder access before turning off the schedule."
-                    } else {
-                        problem.text()
+                    when {
+                        problem != ScheduleProblem.CopyUnfinished -> problem.text()
+                        state.needsFolderAccess -> "Restore folder access before turning off the schedule."
+                        state.schedule?.latest in readAsMissing -> "The schedule stays on until Renkan can check the unfinished copy."
+                        else -> problem.text()
                     },
                     Modifier.repositoryContent().announceWhen(state.recovery == RecoveryState.Idle),
                     color = MaterialTheme.colorScheme.error,
@@ -182,7 +183,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             folderFull -> "The latest copy wasn't saved because this folder had too many files."
             state.manualCleanup == ManualCleanup.Blocked && schedule.latest == CopyOutcome.TooLarge && schedule.limit == null ->
                 "The latest copy wasn't saved."
-            else -> schedule.latest.text(offered)
+            else -> schedule.latest.text(offered, schedule.unfinished)
         }
         val status = Modifier.repositoryContent().testTag(LATEST_COPY_TAG).announceWhen(state.problem == null && state.recovery == RecoveryState.Idle)
         if (warning == null) {
@@ -202,7 +203,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
                 Text("Restore folder access")
             }
-        } else if (schedule.unfinished) {
+        } else if (schedule.unfinished && schedule.latest !in readAsMissing) {
             Line("An unfinished copy is checked before the next one.")
         }
         if (state.backingUp) Line("Making a copy now…")
@@ -422,14 +423,30 @@ private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     return "${if (total == 1) "1 file" else "$total files"} in this folder can't be used: ${parts.joinToString(", ")}."
 }
 
-/** How [this] outcome reads where only the [offered] controls are shown. */
-internal fun CopyOutcome.text(offered: Set<ScheduleControl>) = when {
+/** Outcomes whose own text says that an unfinished copy keeps the schedule on. */
+private val readAsMissing = setOf(CopyOutcome.FolderGone, CopyOutcome.KeyLost)
+
+/** How [this] outcome reads where only the [offered] controls are shown, with a copy left [unfinished] or not. */
+internal fun CopyOutcome.text(offered: Set<ScheduleControl>, unfinished: Boolean = false) = when {
+    this == CopyOutcome.FolderGone && unfinished ->
+        "Renkan can't find the backup folder, so no new copy can be made. Any copy saved before was in that folder. The " +
+            "unfinished copy there is kept, and the schedule stays on until Renkan can check it. Renkan tries again while it's open."
+    this == CopyOutcome.KeyLost && unfinished ->
+        "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted " +
+            "copy was written. Earlier copies still open with the recovery secret shown at setup. The unfinished copy is " +
+            "kept, and the schedule stays on until Renkan can check it. Renkan tries again while it's open."
     this == CopyOutcome.KeyUnavailable && ScheduleControl.BackUpNow !in offered ->
         "The latest copy wasn't made because this schedule's recovery secret can't be read from the device's secret store. " +
             "No unencrypted copy was written. Unlock or allow the secret store, and Renkan tries again while it's open. If the " +
             "secret is gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
     this == CopyOutcome.LostAccess && ScheduleControl.ChangeFolder !in offered ->
         "The latest copy failed because Renkan can no longer use the folder. Turn the schedule off, then set it up again with a folder."
+    this == CopyOutcome.FolderUnsupported && ScheduleControl.ChangeFolder !in offered ->
+        "No copy is made in this folder because its storage can't say how much space is free. Turn the schedule off, then " +
+            "set it up again with a folder on this device's own storage, on Android 11 or later."
+    this == CopyOutcome.FolderGone && ScheduleControl.ChangeFolder !in offered ->
+        "The backup folder no longer exists, so no new copy can be made. Any copy saved before was in that folder. Turn the " +
+            "schedule off, then set it up again with another folder."
     else -> text()
 }
 
@@ -448,6 +465,13 @@ internal fun CopyOutcome.text() = when (this) {
     CopyOutcome.LostAccess -> "The latest copy failed because Renkan can no longer use the folder. Choose another one with Change folder."
     CopyOutcome.Invalid -> "The latest copy didn't read back as written, so it doesn't count."
     CopyOutcome.Failed -> "The latest copy failed."
+    CopyOutcome.FolderUnsupported ->
+        "No copy is made in this folder because its storage can't say how much space is free. Choose another one with Change folder."
+    CopyOutcome.FolderGone ->
+        "The backup folder no longer exists, so no new copy can be made. Any copy saved before was in that folder. Choose another one with Change folder."
+    CopyOutcome.KeyLost ->
+        "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted copy " +
+            "was written. Earlier copies still open with the recovery secret shown at setup. Turn the schedule off, then set it up again."
 }
 
 private fun ScheduleProblem.text() = when (this) {
@@ -455,6 +479,9 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.KeptOutOfRange -> "Keep from $FEWEST_KEPT_COPIES to $MOST_KEPT_COPIES copies."
     ScheduleProblem.NoFolder -> "Choose a folder first."
     ScheduleProblem.FolderUnusable -> "Renkan can't write copies to that folder. Choose another one."
+    ScheduleProblem.FolderUnsupported ->
+        "That folder's storage can't say how much space is free, so Renkan can't keep copies there. Choose a folder on this " +
+            "device's own storage, on Android 11 or later."
     ScheduleProblem.RestoreAccessFailed -> "Renkan couldn't restore access. Select the original backup folder and allow access."
     ScheduleProblem.SettingsUnreadable -> "The schedule's settings could not be read."
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."
