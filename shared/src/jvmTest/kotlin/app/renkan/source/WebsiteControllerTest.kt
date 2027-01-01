@@ -132,10 +132,15 @@ class WebsiteControllerTest {
             notice()
         }
 
-        /** Says what its controller found of the active version. */
+        /**
+         * Says what its controller found of the active version, and returns once the sources have taken it in. They
+         * end what may no longer run after each change of the extensions, which [SourceGateway.sourceChanges] counts.
+         */
         suspend fun found(status: (ExtensionStatus) -> ExtensionStatus) {
             val active = library.openDatabase().read { it.activation.record(packageName).active }
+            val before = gateway.sourceChanges.value
             installed.value = ExtensionsState(loaded = true, extensions = listOf(status(ExtensionStatus(packageName, active = active))))
+            withTimeout(20_000) { gateway.sourceChanges.first { it > before } }
         }
 
         /** Asks for the website to be set up and returns why it was not, or null when it was. */
