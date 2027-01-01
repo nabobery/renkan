@@ -43,6 +43,20 @@ kotlin {
         compilerOptions {
             jvmTarget = JvmTarget.JVM_21
         }
+        // The opt-in Windows integration test. It drives the real helper chain under the launcher's confinement
+        // with a hostile fixture, so it runs only on Windows and only when asked; see the windowsTest task.
+        val main = compilations.getByName("main")
+        val test = compilations.getByName("test")
+        compilations.create("windowsTest") {
+            associateWith(main)
+            associateWith(test)
+            defaultSourceSet.dependencies {
+                implementation(libs.kotlin.test)
+                implementation(libs.kotlin.junit)
+                implementation(libs.kotlinx.coroutines.core)
+                implementation(libs.okhttp)
+            }
+        }
     }
 
     listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
@@ -171,6 +185,24 @@ class HelperJarArgument(@get:InputFile @get:PathSensitive(PathSensitivity.NONE) 
 
 tasks.named<Test>("jvmTest") {
     jvmArgumentProviders.add(HelperJarArgument(windowsHelperJar.flatMap { it.archiveFile }))
+}
+
+// Runs the Windows integration test with -Prenkan.windowsTest=true on Windows, after windowsHost\build.cmd built the
+// launcher and the helper's runtime. It uses a disposable library and package store and plants its own canaries.
+val windowsIntegration = providers.gradleProperty("renkan.windowsTest").map { it.toBooleanStrict() }.orElse(false)
+tasks.register<Test>("windowsTest") {
+    description = "Drives the confined Windows helper with a hostile fixture. Opt in with -Prenkan.windowsTest=true on Windows."
+    group = "verification"
+    val compilation = kotlin.jvm().compilations.getByName("windowsTest")
+    testClassesDirs = compilation.output.classesDirs
+    classpath = compilation.output.allOutputs + files(compilation.runtimeDependencyFiles)
+    useJUnit()
+    val requested = windowsIntegration
+    onlyIf("-Prenkan.windowsTest=true on Windows") { requested.get() && System.getProperty("os.name").startsWith("Windows") }
+    jvmArgumentProviders.add(HelperJarArgument(windowsHelperJar.flatMap { it.archiveFile }))
+    systemProperty("renkan.windowsLauncher", rootProject.layout.buildDirectory.file("windowsHost/launcher.exe").get().asFile.absolutePath)
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
 }
 
 // A local copy of a published catalog index and its independently extracted source IDs, replayed

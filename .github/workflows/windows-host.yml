@@ -6,10 +6,24 @@ on:
     branches: [main]
     paths:
       - 'windowsHost/**'
+      - 'shared/src/jvmWindowsTest/**'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/DesktopHelperHost.kt'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/WindowsHelperLauncher.kt'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/HelperConnection.kt'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/source/HelperWire.kt'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/source/HelperCode.kt'
       - .github/workflows/windows-host.yml
   pull_request:
     paths:
       - 'windowsHost/**'
+      - 'shared/src/jvmWindowsTest/**'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/DesktopHelperHost.kt'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/WindowsHelperLauncher.kt'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/HelperConnection.kt'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/source/HelperWire.kt'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/source/HelperCode.kt'
       - .github/workflows/windows-host.yml
 
 permissions:
@@ -22,7 +36,7 @@ concurrency:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +61,19 @@ jobs:
         env:
           RENKAN_CLIPBOARD_FIXTURE: '1'
         run: python -Es -X utf8 windowsHost/hosted.py
+
+      - name: Drive the confined helper with the hostile fixture
+        shell: cmd
+        run: gradlew.bat --no-daemon --console=plain :shared:windowsTest -Prenkan.windowsTest=true
+
+      - name: Upload the Windows helper test report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-helper-test-report
+          path: shared/build/reports/tests/windowsTest
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Summarize hosted CI
         if: always()

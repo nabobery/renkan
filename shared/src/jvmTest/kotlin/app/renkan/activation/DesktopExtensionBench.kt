@@ -48,21 +48,27 @@ internal class FixtureJars(directory: Path) {
     val signer: Sha256 = SignedJarFixtures.digest(key.certificate.encoded)
 
     /**
-     * Version [versionCode] of [packageName]: every class below [classes] of the test classpath, started
-     * from [entryClass], with [resources] beside them.
+     * Version [versionCode] of [packageName]: every class below [classes] in the compiled classes that hold
+     * [beside], started from [entryClass], with [resources] beside them.
      */
-    fun jar(packageName: String, versionCode: Long, entryClass: String, classes: String, resources: Map<String, ByteArray> = emptyMap()): ByteArray {
+    fun jar(
+        packageName: String,
+        versionCode: Long,
+        entryClass: String,
+        classes: String,
+        resources: Map<String, ByteArray> = emptyMap(),
+        beside: Class<*> = FixtureJars::class.java,
+    ): ByteArray {
         val xml = SignedJarFixtures.xml.replace("app.example.one", packageName).replace("android:versionCode=\"20\"", "android:versionCode=\"$versionCode\"")
             .replace("keiyoushi.source.Generated", entryClass)
         val payload = LinkedHashMap<String, ByteArray>()
         payload[SignedJarFixtures.XML] = xml.encodeToByteArray()
-        payload += classFiles(classes)
+        payload += classFiles(Path.of(beside.protectionDomain.codeSource.location.toURI()), classes)
         payload += resources
         return SignedJarFixtures.zip(SignedJarFixtures.signed(key, payload))
     }
 
-    private fun classFiles(prefix: String): Map<String, ByteArray> {
-        val root = Path.of(FixtureJars::class.java.protectionDomain.codeSource.location.toURI())
+    private fun classFiles(root: Path, prefix: String): Map<String, ByteArray> {
         val below = root.resolve(prefix)
         val files = Files.walk(below).use { paths -> paths.filter { it.isRegularFile() && it.toString().endsWith(".class") }.sorted().toList() }
         check(files.isNotEmpty()) { "No classes below $prefix." }
@@ -110,7 +116,8 @@ internal class DesktopExtensionBench private constructor(
                     ),
                 )
             }
-            return CatalogResponse.Body(listed.first { jarUrl(it) == address.text }.jar)
+            // Anything else, such as a repository a test planted, finds nothing there.
+            return listed.firstOrNull { jarUrl(it) == address.text }?.let { CatalogResponse.Body(it.jar) } ?: CatalogResponse.Redirect(null)
         }
     }
 
