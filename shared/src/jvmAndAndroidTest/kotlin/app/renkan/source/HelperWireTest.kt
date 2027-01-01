@@ -143,6 +143,25 @@ class HelperWireTest {
     }
 
     @Test
+    fun aTrialCarriesOnlyItsCodesManifestAndGoesOnlyToTheHelperOnTheOpensId() {
+        val payload = HelperWire.trial(manifest)
+        val read = assertNotNull(HelperWire.trial(payload))
+        assertEquals(digest, read.digest)
+        assertEquals(listOf("a.B"), read.entryClasses)
+        assertEquals(1, read.entries)
+        assertEquals(100, read.bytes)
+        assertNull(HelperWire.trial(payload + byteArrayOf(0)))
+        assertNull(HelperWire.trial(HelperWire.trial(HelperCodeManifest(digest, listOf("a.B"), 0, 100))))
+
+        val frame = HelperFrame(HelperFrameType.Trial, 0, payload)
+        val helper = HelperFrameReader(ByteArrayInputStream(written(frame)), HelperSide.Helper).next()!!
+        assertEquals(HelperFrameType.Trial, helper.type)
+        assertContentEquals(payload, helper.payload)
+        assertFailsWith<HelperProtocolException> { HelperFrameReader(ByteArrayInputStream(written(frame)), HelperSide.Parent).next() }
+        assertFailsWith<HelperProtocolException> { HelperFrameReader(ByteArrayInputStream(header(type = HelperFrameType.Trial.code, id = 1, length = payload.size, payload = payload)), HelperSide.Helper).next() }
+    }
+
+    @Test
     fun aWrongVersionIsRefusedBeforeItsPayloadIsRead() {
         val input = Counted(header(version = 2, type = HelperFrameType.Hello.code, id = 0, length = 0) + ByteArray(64))
         assertFailsWith<HelperProtocolException> { HelperFrameReader(input, HelperSide.Parent).next() }

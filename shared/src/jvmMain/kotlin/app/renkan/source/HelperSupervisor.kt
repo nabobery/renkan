@@ -23,12 +23,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * How long a helper may take. [connect] runs from the moment its process has started to its hello: the
  * launch itself blocks in the system, which bounds it, and no coroutine can stop it. [call] runs from
- * asking to the end of an answer, image bodies included, [gracefulEnd] from asking it to end to its
- * exit, and [exitConfirm] from ending it without asking to the system saying it is gone.
+ * asking to the end of an answer, image bodies included, [trial] from asking for a trial to the end of its
+ * answer, [gracefulEnd] from asking it to end to its exit, and [exitConfirm] from ending it without asking
+ * to the system saying it is gone.
  */
 internal data class HelperLimits(
     val connect: Duration = 30.seconds,
     val call: Duration = 90.seconds,
+    val trial: Duration = 30.seconds,
     val gracefulEnd: Duration = 2.seconds,
     val exitConfirm: Duration = 5.seconds,
 )
@@ -131,11 +133,13 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
             return withContext(NonCancellable) { exited.await() }
         }
 
-        /** Ends the epoch if call [number] has no whole answer within [HelperLimits.call]. */
-        fun watch(number: Int) {
+        /** Ends the epoch if call [number] has no whole answer within [HelperLimits.call], or a trial on stream 0 within [HelperLimits.trial]. */
+        fun watch(number: Int, trial: Boolean = false) {
+            val limit = if (trial) limits.trial else limits.call
             val watcher = scope.launch(watching) {
-                delay(limits.call)
-                if (connection.answering(number)) invalidate(HelperProtocolException("Call $number had no whole answer within ${limits.call}."))
+                delay(limit)
+                if (!connection.answering(number)) return@launch
+                invalidate(HelperProtocolException(if (trial) "The trial had no whole answer within $limit." else "Call $number had no whole answer within $limit."))
             }
             watchers[number] = watcher
             watcher.invokeOnCompletion { watchers.remove(number, watcher) }
@@ -190,6 +194,18 @@ internal class DesktopGuest(private val epoch: HelperSupervisor.HelperEpoch) : S
 
     /** The watchdog of call [number], while its answer has not ended. */
     fun watcher(number: Int): Job? = epoch.watcher(number)
+
+    /**
+     * Tries the version whose [code] this is, the snapshot [app.renkan.activation.JarPackageInspector.snapshot] checked just now. Its
+     * entry classes start without any network, and what they created comes on the line returned as a
+     * [app.renkan.activation.TrialAnswer]. The epoch ends unless that answer ends within [HelperLimits.trial]. Throws
+     * [SourceFailure] with [SourceProblem.TooLarge] when its reader would refuse the code.
+     */
+    fun trial(code: VerifiedJar): SourceLine {
+        ensureValid()
+        val stream = code.forHelper() ?: throw SourceFailure(SourceProblem.TooLarge, "The extension's code is larger than a helper accepts.")
+        return epoch.connection.trial(stream).also { epoch.watch(0, trial = true) }
+    }
 
     /**
      * Starts the source with [code], whose fetches go to [relay]. Its outcome comes on the line returned.

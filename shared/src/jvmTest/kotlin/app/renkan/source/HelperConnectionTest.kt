@@ -1,5 +1,9 @@
 package app.renkan.source
 
+import app.renkan.activation.ProvidedSource
+import app.renkan.activation.TrialAnswer
+import app.renkan.activation.TrialOutcome
+import app.renkan.activation.TrialReport
 import app.renkan.catalog.SourceId
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -257,6 +261,52 @@ internal class HelperConnectionTest {
         } finally {
             output.release()
         }
+    }
+
+    @Test
+    fun aTrialSendsItsCodeAndTakesNoCallAndNoSecondStart() = test {
+        val output = Captured()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection(output).apply { start() }
+        val stream = TestCode.stream()
+        connection.trial(stream)
+        assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure> { connection.call(1, SourceCall.Popular, byteArrayOf()) }.problem)
+        assertFailsWith<IllegalStateException> { connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches) }
+        assertFailsWith<IllegalStateException> { connection.trial(TestCode.stream()) }
+
+        val trial = HelperWire.trial(stream.manifest)
+        val code = TestCode.stream().frames().asSequence().toList()
+        until { output.size == HelperWire.HEADER_BYTES * (code.size + 1) + trial.size + code.sumOf { it.size } }
+        val frames = output.frames()
+        assertEquals(HelperFrameType.Trial, frames.first().type)
+        assertContentEquals(trial, frames.first().payload)
+        assertTrue(frames.drop(1).all { it.type == HelperFrameType.Code })
+        assertFalse(lost.isCompleted)
+    }
+
+    @Test
+    fun aTrialsAnswerReachesItsLineAndEndsIt() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        val line = connection.trial(TestCode.stream())
+        val report = TrialReport(TrialOutcome.Started(listOf(ProvidedSource(SourceId(5), "Five", "en"))))
+        feed.send(HelperFrame(HelperFrameType.Answer, 0, framed(TrialAnswer.encode(report))), HelperFrame(HelperFrameType.AnswerEnd, 0))
+        val answer = withTimeout(5.seconds) { runInterruptible(Dispatchers.IO) { FramedInput(line.input).readAtMost(TrialAnswer.MAX_BYTES) } }
+        assertEquals(report, TrialAnswer.decode(answer))
+        until { !connection.answering(0) }
+        assertFalse(lost.isCompleted)
+    }
+
+    @Test
+    fun aFetchDuringATrialBreaksTheProtocolAndReachesNobody() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        connection.trial(TestCode.stream())
+        feed.send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.org/", emptyList(), null).toBytes()))
+        val cause = withTimeout(5.seconds) { lost.await() }
+        assertIs<HelperProtocolException>(cause)
+        assertEquals("A fetch came during a trial.", cause.message)
+        assertEquals(0, connection.usage.fetches)
     }
 
     @Test

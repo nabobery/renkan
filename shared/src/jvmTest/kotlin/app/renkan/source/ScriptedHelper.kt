@@ -1,5 +1,10 @@
 package app.renkan.source
 
+import app.renkan.activation.ProvidedSource
+import app.renkan.activation.TrialAnswer
+import app.renkan.activation.TrialOutcome
+import app.renkan.activation.TrialReport
+import app.renkan.catalog.SourceId
 import app.renkan.source.SourceWire.text
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
@@ -17,6 +22,7 @@ import kotlin.system.exitProcess
  * and confines nothing. Its first argument says how it behaves:
  *
  * - `echo` answers the open once its code came whole, each call with its argument, and an image or cover with what it fetches at the address in it.
+ *   It answers a trial once its code came whole with one source, [TRIAL_SOURCE].
  * - `code` behaves as `echo`, but answers every other call with [TestCode.summary] of the code it received.
  * - `noisy` writes a lot to its error stream first, then behaves as `echo`.
  * - `duplicate` behaves as `echo` but ends the answer to each call twice.
@@ -36,6 +42,9 @@ import kotlin.system.exitProcess
  * - `credit-overflow <address>` answers the open, fetches at the address, then gives credit for it before reading anything.
  */
 internal object ScriptedHelper {
+    /** The source every trial of an `echo` helper finds. */
+    val TRIAL_SOURCE = ProvidedSource(SourceId(77), "Echo", "en")
+
     @JvmStatic
     fun main(args: Array<String>) {
         val input = FileInputStream(FileDescriptor.`in`)
@@ -166,6 +175,7 @@ internal object ScriptedHelper {
         private val answers = HashMap<Int, FetchAnswer>()
         private var fetches = 0
         private var code: HelperCodeReader? = null
+        private var trial = false
 
         fun run() {
             while (true) {
@@ -176,9 +186,15 @@ internal object ScriptedHelper {
                         check(code == null) { "A second open." }
                         code = HelperCodeReader(HelperWire.open(frame.payload)!!.code)
                     }
+                    HelperFrameType.Trial -> {
+                        check(code == null) { "A second start." }
+                        code = HelperCodeReader(HelperWire.trial(frame.payload)!!)
+                        trial = true
+                    }
                     HelperFrameType.Code -> code!!.run {
                         take(frame.payload)
-                        if (complete) serve(0) { FramedOutput(it).run { write(byteArrayOf(1)); finish() } }
+                        val answer = if (trial) TrialAnswer.encode(TrialReport(TrialOutcome.Started(listOf(TRIAL_SOURCE)))) else byteArrayOf(1)
+                        if (complete) serve(0) { FramedOutput(it).run { write(answer); finish() } }
                     }
                     HelperFrameType.Call -> {
                         val (kind, argument) = HelperWire.call(frame.payload)!!

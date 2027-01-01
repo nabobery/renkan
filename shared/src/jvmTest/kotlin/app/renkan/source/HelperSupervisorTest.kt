@@ -1,5 +1,8 @@
 package app.renkan.source
 
+import app.renkan.activation.TrialAnswer
+import app.renkan.activation.TrialOutcome
+import app.renkan.activation.TrialReport
 import app.renkan.catalog.SourceId
 import java.io.ByteArrayInputStream
 import java.io.EOFException
@@ -500,6 +503,40 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         val cause = assertIs<HelperProtocolException>(guest.endedBecause)
         assertTrue("Call 0" in cause.message.orEmpty(), cause.message)
         assertNull(supervisor.unconfirmedHelper)
+    }
+
+    @Test
+    fun aTrialIsAnsweredWithWhatItsCodeCreatedAndItsWatchdogEndsWithTheAnswer() = test {
+        val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
+        val line = guest.trial(TestCode.jar())
+        val answer = withContext(Dispatchers.IO) { line.use { FramedInput(it.input).readAtMost(TrialAnswer.MAX_BYTES) } }
+        assertEquals(TrialReport(TrialOutcome.Started(listOf(ScriptedHelper.TRIAL_SOURCE))), TrialAnswer.decode(answer))
+        until { guest.watcher(0) == null }
+        assertFalse(guest.died)
+        guest.end()
+        assertEndedAndGone(guest)
+    }
+
+    @Test
+    fun aTrialWithoutAnAnswerIsEndedAtTheTrialLimitWellBeforeACalls() = test {
+        val supervisor = HelperSupervisor(Scripted("silent"), limits.copy(trial = 300.milliseconds))
+        val guest = supervisor.started(open = false)
+        val started = TimeSource.Monotonic.markNow()
+        guest.trial(TestCode.jar())
+        assertEndedAndGone(guest)
+        assertTrue(started.elapsedNow() < limits.call)
+        val cause = assertIs<HelperProtocolException>(guest.endedBecause)
+        assertEquals("The trial had no whole answer within 300ms.", cause.message)
+        assertNull(supervisor.unconfirmedHelper)
+    }
+
+    @Test
+    fun aTrialCodeAHelperWouldRefuseIsNeverSent() = test {
+        val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
+        val tooMany = TestCode.jar(*Array(HelperCode.MAX_ENTRIES) { "r/$it" to ByteArray(0) })
+        assertEquals(SourceProblem.TooLarge, assertFailsWith<SourceFailure> { guest.trial(tooMany) }.problem)
+        assertEquals(0, guest.usage.queuedRequestBytes)
+        assertFalse(guest.died)
     }
 
     @Test

@@ -53,6 +53,9 @@ internal class HelperConnection(
     private val fetchStreams = HashMap<Int, FetchStream>()
     private var opened = false
 
+    /** The helper tries a version rather than running a source, so it may fetch nothing and take no call. */
+    private var trying = false
+
     /** The code's frames, which the writer sends right after the open and before anything queued behind it. */
     private var code: Iterator<ByteArray>? = null
 
@@ -111,20 +114,35 @@ internal class HelperConnection(
     fun open(sourceId: SourceId, settings: Map<String, String>, code: HelperCodeStream, fetches: HelperFetches): SourceLine = synchronized(lock) {
         check(!opened) { "The source was opened already." }
         val payload = HelperWire.open(sourceId, settings, code.manifest) ?: throw SourceFailure(SourceProblem.TooLarge, "Its settings or entry classes are too large.")
+        start(HelperFrameType.Open, payload, code).also { this.fetches = fetches }
+    }
+
+    /**
+     * Tries the version whose [code] follows, as [open] sends a source's: its entry classes start without
+     * any network, so a fetch from the helper breaks the protocol, and it takes no call. What they created
+     * comes on the line returned as a [app.renkan.activation.TrialAnswer].
+     */
+    fun trial(code: HelperCodeStream): SourceLine = synchronized(lock) {
+        check(!opened) { "The source was opened already." }
+        start(HelperFrameType.Trial, HelperWire.trial(code.manifest), code).also { trying = true }
+    }
+
+    /** Called holding [lock]. Queues [type] with [payload] on stream 0, which the [code] follows. */
+    private fun start(type: HelperFrameType, payload: ByteArray, code: HelperCodeStream): SourceLine {
         usable()
         roomFor(payload)
-        this.fetches = fetches
         opened = true
         this.code = code.frames()
         sendingCode = true
-        CallStream(0).also {
+        return CallStream(0).also {
             calls[0] = it
-            queue(HelperFrame(HelperFrameType.Open, 0, payload))
+            queue(HelperFrame(type, 0, payload))
         }
     }
 
     fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine = synchronized(lock) {
         if (!opened) throw SourceFailure(SourceProblem.Failed, "The source must be opened before any call.")
+        if (trying) throw SourceFailure(SourceProblem.Failed, "A trial takes no calls.")
         if (number <= 0 || used(number)) throw SourceFailure(SourceProblem.Failed, "Call $number was made already, or came too late.")
         // Used even when refused, so no ID is left behind that [usedAbove] would have to keep.
         use(number)
@@ -191,7 +209,7 @@ internal class HelperConnection(
     /** Called holding [lock]. */
     private fun account(frame: HelperFrame, sign: Int) {
         when (frame.type) {
-            HelperFrameType.Open, HelperFrameType.Call -> queuedRequestBytes += sign * frame.payload.size
+            HelperFrameType.Open, HelperFrameType.Trial, HelperFrameType.Call -> queuedRequestBytes += sign * frame.payload.size
             HelperFrameType.FetchData -> queuedFetchBytes += sign * frame.payload.size
             else -> Unit
         }
@@ -262,6 +280,8 @@ internal class HelperConnection(
     private fun fetch(id: Int): FetchStream? = fetchStreams[id] ?: if (id <= lastFetch) null else throw HelperProtocolException("There is no fetch $id.")
 
     private fun startFetch(id: Int, request: ByteArray): (() -> Unit)? {
+        // A trial runs without any network, so its fetches never reach the relay.
+        if (trying) throw HelperProtocolException("A fetch came during a trial.")
         if (id <= lastFetch) throw HelperProtocolException("Fetch $id came again or out of order.")
         val to = fetches ?: throw HelperProtocolException("A fetch came before the source was opened.")
         lastFetch = id
@@ -289,7 +309,7 @@ internal class HelperConnection(
                     lock.notifyAll()
                 }
                 writer.write(frame)
-                if (frame.type == HelperFrameType.Open) sendCode(writer)
+                if (frame.type == HelperFrameType.Open || frame.type == HelperFrameType.Trial) sendCode(writer)
                 if (last) writer.flush()
                 if (frame.type == HelperFrameType.Close) {
                     writer.flush()

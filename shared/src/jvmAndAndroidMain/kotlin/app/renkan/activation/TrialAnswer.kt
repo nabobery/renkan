@@ -15,6 +15,9 @@ internal object TrialAnswer {
     const val MAX_NAME = 100
     private const val MAX_TEXT = 300
 
+    /** More than [encode] writes for the most sources and modules [decode] accepts. */
+    const val MAX_BYTES = 1024 * 1024
+
     private const val STARTED = 1
     private const val INCOMPATIBLE = 2
     private const val FAILED = 3
