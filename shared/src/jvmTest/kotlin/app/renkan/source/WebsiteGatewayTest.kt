@@ -15,6 +15,7 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
+import app.renkan.testing.Gate
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -32,6 +33,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
@@ -82,6 +84,24 @@ class WebsiteGatewayTest {
             ByteArraySink().also { sink -> pages.read(db.read { it.manifestRevisions(chapter).last() }.pages[index], sink) }.bytes().size
         } }
         fun cookies(value: String) = SiteCookies.signedIn(mapOf(site to "session=$value"))
+
+        /**
+         * Starts [change] in [stored] while the library's connection is busy, so that its write still waits when it first
+         * suspends and it resumes after the write through [stored]. A write that ended before would return to it directly.
+         */
+        suspend fun <T> startHeld(stored: HeldDispatcher, change: suspend () -> T): Deferred<T> {
+            val busy = Gate("the library's connection")
+            val reading = CompletableDeferred<Unit>()
+            val blocking = scope.async { db.read { reading.complete(Unit); busy.pass(10.seconds) } }
+            try {
+                withTimeout(10.seconds) { reading.await() }
+                return CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) { change() }
+            } finally {
+                busy.release()
+                blocking.await()
+                busy.open()
+            }
+        }
     }
 
     /** Holds what would go on in it until [release]. */
@@ -170,7 +190,7 @@ class WebsiteGatewayTest {
         val source = source()
         gateway.titles(source, SourceQuery.Popular, 1)
         val stored = HeldDispatcher()
-        val approving = CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) { gateway.approveSite(source, images) }
+        val approving = startHeld(stored) { gateway.approveSite(source, images) }
         withTimeout(10.seconds) { stored.holds.await() }
         assertEquals(setOf(site, images), db.read { it.remote.siteOrigins(source) })
         val sites = CoroutineScope(Dispatchers.Default).async { gateway.sites(source) }
@@ -630,7 +650,7 @@ class WebsiteGatewayTest {
         val source = source()
         gateway.titles(source, SourceQuery.Popular, 1)
         val stored = HeldDispatcher()
-        val approving = CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) { gateway.approveSite(source, images) }
+        val approving = startHeld(stored) { gateway.approveSite(source, images) }
         withTimeout(10.seconds) { stored.holds.await() }
         assertEquals(setOf(site, images), db.read { it.remote.siteOrigins(source) })
 
@@ -734,9 +754,7 @@ class WebsiteGatewayTest {
         for (approving in listOf(true, false)) {
             val counted = gateway.sourceChanges.value
             val stored = HeldDispatcher()
-            val change = CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) {
-                if (approving) gateway.approveSite(source, images) else gateway.removeSite(source, images)
-            }
+            val change = startHeld(stored) { if (approving) gateway.approveSite(source, images) else gateway.removeSite(source, images) }
             withTimeout(10.seconds) { stored.holds.await() }
             change.cancel()
             stored.release()
