@@ -99,21 +99,13 @@ jobs:
           ./gradlew --console=plain --continue :shared:jvmTest :shared:testAndroidHostTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :desktopApp:jar 2>&1 | tee "$RUNNER_TEMP/test-and-build.log"
 
       # Lint runs after failed tests too, so a lint error shows on the same run. It needs the code to compile, so
-      # it does not run when a compile task failed and would only fail on the same error again.
+      # after a failed Test and build it runs only when every failed task is a test task.
       - name: Check that the code compiled
         id: compiled
         if: ${{ !cancelled() && steps.gradle.outcome == 'success' && steps.test.outcome != 'skipped' }}
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/test-and-build.log"
-          if [ ! -s "$log" ]; then
-            echo "Test and build left no output"
-            echo "compiled=false" >> "$GITHUB_OUTPUT"
-          elif grep -E '^> Task [^ ]*:compile[^ ]* FAILED$' "$log"; then
-            echo "compiled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "compiled=true" >> "$GITHUB_OUTPUT"
-          fi
+        env:
+          OUTCOME: ${{ steps.test.outcome }}
+        run: python3 .github/scripts/check_compiled.py --outcome "$OUTCOME" "$RUNNER_TEMP/test-and-build.log" >> "$GITHUB_OUTPUT"
 
       - name: Run Android lint
         if: ${{ !cancelled() && steps.compiled.outputs.compiled == 'true' }}
