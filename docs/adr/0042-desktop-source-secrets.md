@@ -129,7 +129,7 @@ Not implemented. Nothing below changes the behaviour described above until it is
 
 `CryptUnprotectData` answers `NTE_BAD_KEY_STATE` (`0x8009000B`) for `<folder>.key` when DPAPI can't decrypt the user's master key or the file isn't this user's. Windows doesn't say which of these it is:
 
-- **Password reset.** Someone set the account's password without the old one, as an administrator can with `net user`, Computer Management or `lusrmgr.msc`. The master key stays sealed under the old password. [Microsoft documents](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program-using-cryptprotectdata) that the data may not be recoverable. Windows never deletes master keys, so setting the old password again brings the key back. On a domain, DPAPI recovers through the domain controller's backup key without the person's help. A change through the person's own old password, or through a password reset disk, re-encrypts the master keys and never causes this.
+- **Password reset.** Someone set the account's password without the old one, as an administrator can with `net user`, Computer Management or `lusrmgr.msc`. The master key stays sealed under the old password. [Microsoft warns](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program-using-cryptprotectdata) that data protected before such a reset may not be recoverable. Whether setting the old password again brings the key back hasn't been checked, so recovery is uncertain and Renkan doesn't advise it. On a domain, DPAPI is meant to recover through the domain controller's backup key without the person's help. A change through the person's own old password, or through a password reset disk, re-encrypts the master keys and never causes this.
 - **A passing failure.** Windows has logged `Master key decryption in memory failed` and then `NTE_BAD_KEY_STATE` on machines whose password never changed, a few times a day, with other calls succeeding between them ([Chromium issue 40125887](https://issues.chromium.org/issues/40125887)). Nobody has shown what causes it.
 - **Another user's file.** The folder was copied from another account, or the file was sealed by someone else or with other entropy. It never passes.
 
@@ -150,18 +150,37 @@ Everything, until the person chooses otherwise:
 
 ### Checking again
 
-Either of two things asks the store again. Neither prompts, and each is one `load`.
+A check asks the key store, not a source. Today `SourceGateway` starts one wait per source, and each wait calls `secrets.read(source)`. That has two faults. Ten affected sources make ten reads every 5 minutes, all for the same key. And a source that has no secret file answers `null` before the key is asked for, so its wait ends as if the store had answered.
 
-- **Automatic.** `SourceGateway` keeps the schedule it has for downloads: 15 seconds, 1 minute, then every 5 minutes for as long as Renkan runs. It applies the schedule to `Unreadable` and `Locked` as to `Unavailable`. Each check is one call on a file of at most 4 KiB and takes the `DesktopSourceSecrets` mutex, so checks never overlap with each other or with a read or write. Nothing retries inside the adapter.
-- **Check again.** The source screens offer Check again in place of asking the person to restart Renkan. One check runs at a time, and the control stays disabled until it ends. A second press within 2 seconds of the last check's end does nothing.
+So `SourceSecrets` gains one store-level check, `checkKeyStore()`. `DesktopSourceSecrets` answers it under its mutex, so a check never overlaps another check, a read, a write or Start over. It returns the key it holds without asking the store, or makes one `load` and keeps the key that answers `Present`. It never reads a `.secret` file and never makes a key. Android's `KeystoreSecrets` answers `Ready`, since it never throws `SourceSecretsUnavailableException`. The check can end in three answers:
 
-A check that answers `Present` counts as a change of the sources, as it does for downloads now, so the screens, refreshes and downloads go on without a restart. The instance keeps the key from then on.
+| Answer | From | What follows |
+| --- | --- | --- |
+| `Ready` | A key held, or `Present` | The wait ends and counts as one change of the sources. |
+| `NoKey` | `Missing` | The wait ends and counts as one change of the sources. Reads answer no secret, and the next sign-in makes a key, as a first one does. |
+| `Waiting(problem)` | `Unavailable(problem)`, `Unreadable` included | The wait goes on, and the screens show the problem. |
+
+Either of two things runs the check. Neither prompts, and nothing retries inside the adapter.
+
+- **Automatic.** `SourceGateway` keeps one wait for the whole store in place of one per source. The first source that fails with `SourceSecretsUnavailableException` starts it, and any other that fails while it runs joins it. It keeps the schedule it has for downloads: 15 seconds, 1 minute, then every 5 minutes for as long as Renkan runs, for `Unreadable` and `Locked` as for `Unavailable`. Each step is one `checkKeyStore()`, a single call on a file of at most 4 KiB, however many sources wait. When it ends it counts one change of the sources, so the screens, refreshes and downloads of every waiting source go on without a restart.
+- **Check again.** The source screens offer Check again in place of asking the person to restart Renkan. It runs the same `checkKeyStore()`, and an answer that ends the wait ends the automatic one too. One check runs at a time, and the control stays disabled until it ends. A second press within 2 seconds of the last check's end does nothing.
 
 ### Starting over
 
-Only the person can give up on an unreadable key, and only on Windows. Start over appears beside Check again once Check again has answered `Unreadable` at least once, so a passing failure seen only in the background never offers it. It asks for confirmation and names every source that will be signed out.
+Only the person can give up on an unreadable key, and only on Windows. Start over appears beside Check again once Check again has answered `Waiting(Unreadable)` at least once, so a passing failure seen only in the background never offers it. It asks for confirmation and names every source that will be signed out.
 
-Starting over moves `<folder>` and `<folder>.key` aside together, to `<folder>.previous` and `<folder>.previous.key`, with the same atomic move that never replaces what is there. It deletes nothing. The next sign-in then finds no key, answers `Missing`, and makes a new key as a first sign-in does. If the person later sets their old password again, they can move the pair back by hand while Renkan is closed. Renkan keeps at most one pair aside. If a pair is already there, Start over names it and asks the person to delete it first, as a separate confirmed action.
+Starting over sets `<folder>` and `<folder>.key` aside as `<folder>.previous` and `<folder>.previous.key`. It deletes nothing. The two sit side by side, and Windows moves one item at a time, so no single move takes both. A move cut short after the key alone would leave every `.secret` file beside a `Missing` key, and the next sign-in would make a new key and write over those files. A layout that puts both under one parent would move in one step, but installs already keep `<folder>.key` beside `<folder>`, and moving them under a parent is itself two moves. So the layout stays, and Start over leaves a durable record of what it does and moves the folder first:
+
+1. **One at a time with secret access.** Start over runs in `DesktopSourceSecrets` under the mutex that reads, writes, deletes and checks take, so none of them runs between its steps.
+2. **Still unreadable at confirmation.** After the person confirms, and holding the mutex, it drops any key the instance holds and makes one `load`. It goes on only if that answers `Unreadable`. A background check may have succeeded since Check again answered. `Present` keeps the key, moves nothing, and tells the person their sign-ins can be read again. Any other answer moves nothing and shows that answer.
+3. **One pair aside.** If `<folder>.previous`, `<folder>.previous.key` or the record is there already, Start over moves nothing, names what is there and asks the person to deal with it first, as a separate confirmed action.
+4. **The record.** It writes `<folder>.start-over` beside the folder as the key is written: a temporary file, synced, moved into place without replacing anything. Each move below is made with `MOVEFILE_WRITE_THROUGH`, so it is on disk before the next step starts.
+5. **The folder, then the key.** It moves `<folder>` to `<folder>.previous`, then `<folder>.key` to `<folder>.previous.key`, neither replacing what is there. Cut short between the two, the key is still in place and still unreadable, and there are no secrets beside it. Reads then answer no secret, and a sign-in fails with `Unreadable` without writing anything, so nothing is lost or overwritten.
+6. **The end.** It deletes the record, holds no key, and answers. The next sign-in finds no key, answers `Missing`, and makes a new key as a first sign-in does.
+
+**Finishing a Start over that was cut short.** While `<folder>.start-over` is there, nothing uses the store. Before any read, write, delete, check or save, still holding the mutex, `DesktopSourceSecrets` finishes the moves that are left in the same order, folder first, each without replacing anything, and then deletes the record. A `Missing` key while the record is there never leads to a new key. If a move can't be finished, as when something already has its target name, the store answers `Unavailable`, moves nothing more and makes no key, and the record stays for the next try.
+
+Renkan keeps the pair set aside and never reads it. Whether any step makes its key readable again, such as setting the old password, hasn't been checked, so the screens don't suggest moving it back.
 
 ### What the person sees
 
@@ -169,7 +188,7 @@ Starting over moves `<folder>` and `<folder>.key` aside together, to `<folder>.p
 | --- | --- | --- |
 | `Locked` | The key store is locked. Unlock it, and Renkan checks again. | Check again |
 | `Denied` | The system key store refused Renkan. Check that you're signed in to the same user account. | Check again |
-| `Unreadable` | Windows can't unlock Renkan's key to your sign-ins. This happens after a Windows password is reset instead of changed. If you know your previous password, set it again and check again. | Check again, then Start over |
+| `Unreadable` | Windows can't unlock Renkan's key to your sign-ins. This can happen after a Windows password is reset instead of changed, and it may not be recoverable. Renkan keeps your sign-ins as they are. | Check again, then Start over |
 | `Unavailable` | The key store can't be used right now. | Check again |
 
 Downloads keep waiting with `DownloadWait.SourceUnavailable`, and refreshes keep taking the failure as not started, once per source per stretch of a run, as the rules above say.
@@ -178,7 +197,8 @@ Downloads keep waiting with `DownloadWait.SourceUnavailable`, and refreshes keep
 
 - Whether `Unreadable` should also cover `ERROR_INVALID_DATA` and `NTE_BAD_DATA`, which DPAPI gives for a damaged file and which never pass.
 - Whether to keep the pair set aside forever, or to offer its deletion once every source was signed in to again.
-- None of these Windows answers has been produced on a real machine yet. Resetting a test account's password from another administrator account would show which code a real reset gives, and whether setting the old password again brings the key back.
+- None of these Windows answers has been produced on a real machine yet. Resetting a test account's password from another administrator account would show which code a real reset gives, and whether setting the old password again brings the key back. Until that is shown, the screens give no advice about the old password.
+- Whether Java's `Files.move` can pass `MOVEFILE_WRITE_THROUGH`, or Start over needs its own call through the JNA binding.
 
 ## Consequences
 
