@@ -19,8 +19,10 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
 
 internal class HelperConnectionTest {
@@ -224,8 +226,11 @@ internal class HelperConnectionTest {
             output.stalled.await()
             feed.send(HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 0))
             // Its answer came whole and ended, and the open stays unanswered while its code waits.
-            assertContentEquals(byteArrayOf(1), FramedInput(line.input).readAtMost(16))
-            assertEquals(-1, line.input.read())
+            val (answer, end) = withTimeout(5.seconds) {
+                runInterruptible(Dispatchers.IO) { FramedInput(line.input).readAtMost(16) to line.input.read() }
+            }
+            assertContentEquals(byteArrayOf(1), answer)
+            assertEquals(-1, end)
             assertTrue(connection.answering(0))
             assertFalse(answered.isCompleted)
 
