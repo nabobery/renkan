@@ -49,10 +49,21 @@ interface ScheduledBackups {
 
     /**
      * Stops the schedule. Its copies stay in the folder, and none of them is deleted later. While a copy left unfinished
-     * can't be checked yet, the schedule stays on and [ScheduleProblem.CopyUnfinished] says so, whatever the latest
-     * outcome, [CopyOutcome.FolderGone] and [CopyOutcome.KeyLost] included.
+     * can't be checked yet, the schedule stays on, whatever the latest outcome, [CopyOutcome.FolderGone] and
+     * [CopyOutcome.KeyLost] included. Then [ScheduleProblem.CopyUnfinished] says so, or, where the device lets the person
+     * forget the copy, [ScheduleState.forgetUnfinished] asks them first.
      */
     fun turnOff()
+
+    /**
+     * Turns the schedule off and forgets the unfinished copy that [copy], the question [ScheduleState.forgetUnfinished]
+     * asked, names. Every file stays in the folder. Changes nothing unless the schedule's records still name that copy,
+     * so an answer to an earlier question can't turn off a newer schedule or forget a newer attempt.
+     */
+    fun forgetUnfinished(copy: UnfinishedCopy) = Unit
+
+    /** Answers [ScheduleState.forgetUnfinished] by keeping the schedule on, which keeps checking the copy. */
+    fun keepChecking() = Unit
 
     /**
      * Stops new copies, including the catch-up copy when a window comes to the front, until [resume]. The schedule keeps
@@ -110,7 +121,8 @@ data class Moment(val epochMillis: Long, val text: String)
  * has a secret store for a recovery secret, and [recoverySecret] is the secret of a new encrypted schedule until the
  * person says they saved it. Set [manualCleanup] before folder selection and while running for destinations where
  * Renkan can remove an old copy only when the folder's storage lets it move the copy aside and check it first. A null
- * value keeps the automatic cleanup presentation.
+ * value keeps the automatic cleanup presentation. [forgetUnfinished] asks whether turning off may forget a copy left
+ * unfinished.
  */
 data class ScheduleState(
     val loaded: Boolean = false,
@@ -126,10 +138,18 @@ data class ScheduleState(
     val encryptionAvailable: Boolean = false,
     val recoverySecret: RecoverySecretText? = null,
     val manualCleanup: ManualCleanup? = null,
+    val forgetUnfinished: UnfinishedCopy? = null,
 ) {
     internal val needsFolderAccess: Boolean
         get() = manualCleanup != null && schedule?.unfinished == true && schedule.latest == CopyOutcome.LostAccess
 }
+
+/**
+ * A copy left unfinished that turning off would forget. [incomplete] holds when the copy itself was never checked, so the
+ * file may be incomplete, and is false when only removing older copies is left after a verified one. [encrypted] holds
+ * for an encrypted schedule, whose key the device forgets too. Each question is for one schedule and one attempt.
+ */
+data class UnfinishedCopy(val incomplete: Boolean, val encrypted: Boolean, internal val attempt: String)
 
 /**
  * The folder's file count relative to the limit for new backups, independent of the last verified save. [Unknown] when
@@ -253,6 +273,9 @@ enum class ScheduleProblem {
 
     /** A copy left unfinished could not be checked yet, so the schedule stays on, in its folder. */
     CopyUnfinished,
+
+    /** The unfinished copy changed, or the schedule did, before the person answered, so nothing was forgotten. */
+    UnfinishedCopyChanged,
 
     /** The folder chosen for a change is the schedule's folder already. */
     SameFolder,

@@ -2,7 +2,10 @@ package app.renkan.ui
 
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -19,6 +22,7 @@ import app.renkan.backup.ScheduleControl
 import app.renkan.backup.ScheduleProblem
 import app.renkan.backup.ScheduleState
 import app.renkan.backup.ScheduledBackups
+import app.renkan.backup.UnfinishedCopy
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertSame
@@ -37,6 +41,10 @@ class TreeScheduleScreenTest {
         override fun pause() { calls++ }
         override fun changeFolder() { calls++ }
         override fun backUpNow() { calls++ }
+        val forgotten = mutableListOf<UnfinishedCopy>()
+        override fun forgetUnfinished(copy: UnfinishedCopy) { forgotten += copy }
+        var kept = 0
+        override fun keepChecking() { kept++ }
     }
 
     private val backups = OnlyCoreControls()
@@ -95,16 +103,12 @@ class TreeScheduleScreenTest {
     }
 
     @Test
-    fun anUnfinishedCopyInAFolderOrUnderAKeyReadAsMissingNeverSaysToTurnOff() = runComposeUiTest {
-        backups.state.value = running.copy(
-            schedule = daily.copy(latest = CopyOutcome.FolderGone, unfinished = true),
-            problem = ScheduleProblem.CopyUnfinished,
-        )
+    fun anUnfinishedCopyInAFolderOrUnderAKeyReadAsMissingIsKeptUntilCheckedOrForgotten() = runComposeUiTest {
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderGone, unfinished = true))
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
-        onNodeWithText("The schedule stays on until Renkan can check the unfinished copy.").assertExists()
-        onNodeWithText("A copy is still being checked.", substring = true).assertDoesNotExist()
         onNodeWithText("Renkan can't find the backup folder", substring = true).assertExists()
         onNodeWithText("The unfinished copy there is kept", substring = true).assertExists()
+        onNodeWithText("Turning off asks before it forgets that copy.", substring = true).assertExists()
         onNodeWithText("Turn the schedule off", substring = true).assertDoesNotExist()
         onNodeWithText("An unfinished copy is checked before the next one.").assertDoesNotExist()
         onNodeWithText("Last saved and verified Monday.").assertExists()
@@ -112,23 +116,65 @@ class TreeScheduleScreenTest {
         waitForIdle()
         onNodeWithText("This schedule's key is gone from the device's secret store", substring = true).assertExists()
         onNodeWithText("The unfinished copy is kept", substring = true).assertExists()
+        onNodeWithText("Turning off asks before it forgets that copy.", substring = true).assertExists()
         onNodeWithText("Turn the schedule off", substring = true).assertDoesNotExist()
-        onNodeWithText("An unfinished copy is checked before the next one.").assertDoesNotExist()
+        // An answer refused while a copy is checked says only that.
+        backups.state.value = backups.state.value.copy(problem = ScheduleProblem.CopyUnfinished)
+        waitForIdle()
+        onNodeWithText("A copy is still being checked. Try again later.").assertExists()
+        onNodeWithText("The schedule stays on until Renkan can check the unfinished copy.").assertDoesNotExist()
     }
 
     @Test
-    fun anInterruptedCopyOffersTheSameFolderBeforeTurningOff() = runComposeUiTest {
-        backups.state.value = running.copy(
-            schedule = daily.copy(latest = CopyOutcome.LostAccess, unfinished = true),
-            problem = ScheduleProblem.CopyUnfinished,
-        )
+    fun turningOffAnUnfinishedCopyAsksAndKeepingItIsTheDefault() = runComposeUiTest {
+        val copy = UnfinishedCopy(incomplete = true, encrypted = true, attempt = "schedule/attempt")
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderGone, unfinished = true, encrypted = true), forgetUnfinished = copy)
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
-        onNodeWithText("Restore folder access before turning off the schedule.").assertExists()
-        onNodeWithText("A copy is still being checked.", substring = true).assertDoesNotExist()
-        onNodeWithText("Choose the same folder", substring = true).performScrollTo().assertIsDisplayed()
-        onNodeWithText("Turn the schedule off, then set it up again", substring = true).assertDoesNotExist()
-        onNodeWithText("Restore folder access").performScrollTo().performClick()
+        onNodeWithText(FORGET_UNFINISHED_TITLE).assertIsDisplayed()
+        onNodeWithText("Turn off backups and stop checking this copy?").assertIsDisplayed()
+        onNodeWithText(
+            "Renkan will stop scheduled backups and forget the unfinished copy. Files in the folder stay where they are. " +
+                "The unfinished file may be incomplete.",
+        ).assertIsDisplayed()
+        onNodeWithText(
+            "This device will also forget the schedule's key. Earlier copies open only with the recovery secret you saved at setup.",
+        ).assertIsDisplayed()
+        onNodeWithText("Restore folder access").assertDoesNotExist()
+        onNodeWithText("Keep checking").assertIsDisplayed().performClick()
+        assertEquals(1, backups.kept)
+        assertEquals(emptyList(), backups.forgotten)
+        onNodeWithText("Turn off and forget it").assertIsDisplayed().performClick()
+        assertEquals(listOf(copy), backups.forgotten)
+        assertEquals(0, backups.calls)
+    }
+
+    @Test
+    fun cleanupLeftAfterAVerifiedCopyAsksWithoutCallingTheCopyIncomplete() = runComposeUiTest {
+        val copy = UnfinishedCopy(incomplete = false, encrypted = false, attempt = "schedule/cleanup")
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.KeyUnavailable, unfinished = true), forgetUnfinished = copy)
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText(FORGET_CLEANUP_TITLE).assertIsDisplayed()
+        onNodeWithText(FORGET_CLEANUP).assertIsDisplayed()
+        onNodeWithText("may be incomplete", substring = true).assertDoesNotExist()
+        onNodeWithText(FORGET_UNFINISHED_TITLE).assertDoesNotExist()
+        onNodeWithText("forget the schedule's key", substring = true).assertDoesNotExist()
+        onNodeWithText("Keep checking").assertIsDisplayed()
+        onNodeWithText("Turn off and forget it").performClick()
+        assertEquals(listOf(copy), backups.forgotten)
+    }
+
+    @Test
+    fun aCopyThatLostFolderAccessOffersTheSameFolderBeforeForgettingIt() = runComposeUiTest {
+        val copy = UnfinishedCopy(incomplete = true, encrypted = false, attempt = "schedule/attempt")
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.LostAccess, unfinished = true), forgetUnfinished = copy)
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText(FORGET_UNFINISHED_TITLE).assertIsDisplayed()
+        onNodeWithText("Restore folder access before turning off the schedule.").assertDoesNotExist()
+        onAllNodesWithText("Restore folder access").assertCountEquals(2)
+        onNodeWithTag(FORGET_UNFINISHED_FIX_TAG).assertIsDisplayed().performClick()
         assertEquals(1, backups.picks)
+        assertEquals(1, backups.kept)
+        assertEquals(emptyList(), backups.forgotten)
         assertEquals(0, backups.calls)
     }
 

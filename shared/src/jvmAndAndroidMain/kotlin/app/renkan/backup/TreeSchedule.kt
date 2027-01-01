@@ -42,6 +42,18 @@ private fun Properties.treeStatus(): DailyStatus? {
     return if (retry > status.nextDue) status.copy(nextDue = retry) else status
 }
 
+/**
+ * What names the copy these records leave unfinished: the schedule with its attempt, or with the cleanup left after a
+ * verified copy. Null when they leave none.
+ */
+internal fun Properties.unfinishedAttempt(): String? {
+    val status = statusOfSchedule()?.takeIf { it.unfinished } ?: return null
+    return "${status.id}/${getProperty("attempt") ?: "cleanup"}"
+}
+
+/** The records no longer name the unfinished copy a person agreed to forget. */
+internal class UnfinishedCopyChanged : Exception()
+
 internal enum class TreeCleanup { Clear, Pending, Unknown }
 internal enum class TreeSizeLimit { Folder, Copy }
 
@@ -128,6 +140,21 @@ internal class TreeSchedule(
         access.replace(null)
     }
 
+    /**
+     * Turns the schedule off and forgets the unfinished copy [attempt] names, as [disable] does, only while the records
+     * still name it or already read as off. Every file stays in the folder. Throws [UnfinishedCopyChanged] otherwise.
+     */
+    suspend fun abandon(attempt: String) {
+        access.update { current ->
+            if (current != null && current.unfinishedAttempt() != attempt) throw UnfinishedCopyChanged()
+            null
+        }
+    }
+
+    /** Whether a copy is being made or checked, which can finish or replace an unfinished attempt. */
+    @Volatile var writing = false
+        private set
+
     /** Changes the schedule's retention target. Its folder, access, secret and run numbers stay as they are. */
     suspend fun retain(kept: Int) = access.operations.withLock {
         require(kept in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES)
@@ -175,26 +202,33 @@ internal class TreeSchedule(
      */
     suspend fun onForeground(database: LibraryDatabase, admitted: () -> Boolean = { true }) = access.operations.withLock {
         if (!admitted()) return@withLock CopyResult.NotDue
-        withContext(Dispatchers.IO) {
-            var leased = false
+        writing = true
+        try {
+            copyIfDue(database)
+        } finally {
+            writing = false
+        }
+    }
+
+    private suspend fun copyIfDue(database: LibraryDatabase) = withContext(Dispatchers.IO) {
+        var leased = false
+        try {
+            val settings = journal.read() ?: return@withContext CopyResult.NotDue
+            val schedule = checkNotNull(settings.treeStatus())
+            if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
+            capacity.reserved(memory) {
+                leased = true
+                settings.execute(schedule, database)
+            }
+        } catch (failure: Exception) {
+            val result = resultOf(failure)
+            val limit = failure.sizeLimit()
+            val byHand = result == CopyResult.Full || limit == TreeSizeLimit.Folder
             try {
-                val settings = journal.read() ?: return@withContext CopyResult.NotDue
-                val schedule = checkNotNull(settings.treeStatus())
-                if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
-                capacity.reserved(memory) {
-                    leased = true
-                    settings.execute(schedule, database)
-                }
-            } catch (failure: Exception) {
-                val result = resultOf(failure)
-                val limit = failure.sizeLimit()
-                val byHand = result == CopyResult.Full || limit == TreeSizeLimit.Folder
-                try {
-                    journal.read()?.report(result, limit, if (!leased || byHand) NextTry.Soon else NextTry.Later) ?: result
-                } catch (save: Exception) {
-                    if (save is CancellationException) throw save
-                    result
-                }
+                journal.read()?.report(result, limit, if (!leased || byHand) NextTry.Soon else NextTry.Later) ?: result
+            } catch (save: Exception) {
+                if (save is CancellationException) throw save
+                result
             }
         }
     }
