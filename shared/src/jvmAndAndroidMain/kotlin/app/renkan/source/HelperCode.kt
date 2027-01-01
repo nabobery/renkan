@@ -233,7 +233,11 @@ internal class HelperCodeReader(private val manifest: HelperCodeManifest) {
             entryName = null
             return
         }
-        val text = bytes.decodeToString()
+        val text = try {
+            bytes.decodeToString(throwOnInvalidSequence = true)
+        } catch (_: CharacterCodingException) {
+            throw HelperProtocolException("An entry has a name that is not whole UTF-8.")
+        }
         if (HelperCode.nameBytes(text) != bytes.size) throw HelperProtocolException("An entry has a name that is not whole UTF-8.")
         if (text in entries) throw HelperProtocolException("Entry $text came twice.")
         entryName = text

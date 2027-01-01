@@ -290,9 +290,12 @@ class HelperWireTest {
             assertTrue(complete)
             assertFailsWith<HelperProtocolException> { take(byteArrayOf(0)) }
         }
-        // More entries than declared, whose bytes would still fit.
+        // More entries than declared, refused at the extra entry's first length while bytes are still to come.
         val other = encoded("r".encodeToByteArray(), ByteArray(0))
-        assertFailsWith<HelperProtocolException> { reader(1, classEntry.size + other.size).take(classEntry + other) }
+        reader(1, classEntry.size + other.size + 1).run {
+            val refused = assertFailsWith<HelperProtocolException> { take(classEntry + other) }
+            assertEquals("The code has more entries than its open said.", refused.message)
+        }
         assertFailsWith<HelperProtocolException> { reader(1, 1).take(ByteArray(0)) }
     }
 
@@ -325,6 +328,8 @@ class HelperWireTest {
         // A name given twice, or one that is not whole UTF-8.
         refused(classEntry + classEntry)
         refused(classEntry + encoded(byteArrayOf(0xC3.toByte()), ByteArray(0)))
+        // A surrogate encoded as UTF-8, which lenient decoding turns into one replacement character of the same length.
+        refused(classEntry + encoded(byteArrayOf(0xED.toByte(), 0xA0.toByte(), 0x80.toByte()), ByteArray(0)))
     }
 
     @Test
