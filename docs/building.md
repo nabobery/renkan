@@ -427,6 +427,7 @@ If you choose **Use new pages**, Renkan can release the earlier copy once the ne
 - Renkan deletes everything the sign-in page stored on the device before and after each use. A web view that is too old for that shows no page: update Android System WebView or Chrome in your app store, then try again. You can go on reading without signing in.
 - If the app ends while the sign-in page is open, Renkan stores no sign-in and removes what the page kept the next time it starts.
 - A website that no longer accepts how you are signed in offers **Sign in again…**. **Sign out** deletes the cookies. Each source has its own.
+- When a website ends your sign-in by itself, Renkan says so once and shows the source signed out. What you were browsing there goes: the source lists its popular titles again as you are now, a title you had open closes, and a title you opened from a search of all sources goes back to that search, without the source's results. Renkan does not link a title it found before the sign-in ended.
 - A website you allowed can learn what you search for and read there, and can tell the extension who is signed in.
 
 ### What website sources cannot do
@@ -493,6 +494,8 @@ Each pull request and each push to `main` run these workflows:
 | CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests and an upgrade between two MSIs that differ only in version, described below | `shared`, `desktopApp`, Gradle files, the workflow or its scripts |
+
+Every Gradle job uses the enhanced cache provider of `gradle/actions/setup-gradle`, which stops the Gradle daemons before it saves, so Windows can save too. Only runs on `main` save the cache; pull requests, tags and other branches restore it without writing. Once the repository has a `GRADLE_ENCRYPTION_KEY` secret (`openssl rand -base64 16`), the cache also keeps Gradle's configuration cache, encrypted with that key. Without the secret the jobs run the same and only rebuild the configuration. The Apple job also keeps `~/.konan`, the Kotlin/Native compiler and the compiled caches of the libraries it links, under a key made of the runner's OS and architecture, the Kotlin version, the Xcode build version and a hash of `gradle/libs.versions.toml`. A push to `main` that finds no entry with that key starts from an empty `~/.konan` and saves it, so caches of older library versions are not carried forward. Pull requests only restore it, from the same key or else the newest entry for that OS, architecture, Kotlin and Xcode.
 
 The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the same commit, and writes the SHA-256 of each, the commit and the runner's Windows version and architecture to the job summary. It checks that each MSI installs for the current user: its Property table sets no `ALLUSERS`, the Word Count in its summary information says it needs no elevation, and its Manufacturer is Renkan. It then:
 

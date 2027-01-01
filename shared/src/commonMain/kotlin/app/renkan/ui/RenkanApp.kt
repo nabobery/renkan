@@ -448,18 +448,19 @@ private fun Sources(
     val state = key(sources) { sources.state.collectAsState().value }
     val browsing = state.browsing
     val opened = browsing?.opened
-    val source = browsing?.source?.value
+    // A visit that ends, also when its source asks as another account, takes what was typed and scrolled with it.
+    val visit = browsing?.let { "browse:${it.source.value}:${it.visit}" }
     var browsed by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(sources, source, saved) {
+    LaunchedEffect(sources, visit, saved) {
         // What was typed for a source ends with browsing it, however that ended, but not with opening a title or chapter.
-        if (browsed != source) browsed?.let { saved.removeState("browse:$it") }
-        browsed = source
+        if (browsed != visit) browsed?.let { saved.removeState(it) }
+        browsed = visit
     }
     val leave: () -> Unit = {
         if (isCurrent()) when {
             // The link ends where it started, so nothing it agreed to outlives the flow.
             state.linkSourceSelection != null -> navigate(HomeRoute.Library)
-            opened != null -> sources.open(null)
+            opened != null -> sources.open(null, checkNotNull(browsing).visit)
             browsing != null -> sources.browse(null)
             searching -> {
                 sources.pauseSearch()
@@ -471,7 +472,7 @@ private fun Sources(
     backHandler(true, leave)
     when {
         opened != null -> SourceTitleScreen(opened, state, sources, leave)
-        browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
+        browsing != null -> saved.SaveableStateProvider(checkNotNull(visit)) { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
         searching -> saved.SaveableStateProvider("search") { SourceSearchScreen(sources.found.collectAsState().value, state, sources, leave, prefilled, onPrefilledTaken) }
         else -> saved.SaveableStateProvider("list") {
             SourcesScreen(

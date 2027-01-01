@@ -1332,9 +1332,9 @@ class LibraryScreenTest {
                 fake.cancelLink()
             }
 
-            override fun open(title: ListedTitle?) {
+            override fun open(title: ListedTitle?, visit: Long) {
                 if (linkFromMatch) endLink()
-                fake.open(title)
+                fake.open(title, visit)
             }
 
             override fun browse(source: SourceInstanceId?) {
@@ -1361,10 +1361,10 @@ class LibraryScreenTest {
             onNodeWithContentDescription("Back to sources").assertExists()
             val started = assertNotNull(sources.state.value.link)
             assertEquals(title.id, started.editionId)
-            if (afterMatch || exit == LinkExit.Back) sources.open(ListedTitle("/first", "First"))
+            if (afterMatch || exit == LinkExit.Back) sources.open(ListedTitle("/first", "First"), sources.state.value.browsing?.visit ?: 0L)
             if (afterMatch) {
                 sources.confirmLink()
-                sources.open(ListedTitle("/next", "Next"))
+                sources.open(ListedTitle("/next", "Next"), sources.state.value.browsing?.visit ?: 0L)
                 sources.linkMatch(EditionId("matched"))
                 onNodeWithContentDescription("Back to the list").assertExists()
                 assertFalse(started.agreement.active)
