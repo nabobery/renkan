@@ -31,9 +31,10 @@ The run must be completed, failed and on its first attempt when it is first read
 again just before the rerun is asked for. A merge queue run is never rerun: no merge queue is in use.
 
 A pull request run must name exactly one pull request, through its pull_requests list and the
-refs/pull/<number>/merge refs of the workflows it calls, and is rerun only while the one open pull request
-from its branch is that pull request and still has the head the run tested, both at the start and just
-before the rerun, since a rerun keeps the old head and would cancel the newer head's run.
+refs/pull/<number>/merge refs of the workflows in this repository's .github/workflows that it calls, and is
+rerun only while the one open pull request from its branch is that pull request and still has the head the run
+tested, both at the start and just before the rerun, since a rerun keeps the old head and would cancel the
+newer head's run.
 """
 
 from __future__ import annotations
@@ -164,9 +165,14 @@ def pull_request_head(run: dict) -> tuple[str, str] | None:
     return login, branch
 
 
+def in_this_repository(reference: dict, repo: str) -> bool:
+    path = reference.get("path")
+    return isinstance(path, str) and path.startswith(f"{repo}/.github/workflows/")
+
+
 def pull_identity(run: dict, repo: str) -> int | None:
     """The one pull request a pull request run names, through its pull_requests list and the merge refs of the
-    workflows it calls, or None when it names none or more than one."""
+    workflows of this repository that it calls, or None when it names none or more than one."""
     numbers: set = set()
     pulls = run.get("pull_requests")
     for each in pulls if isinstance(pulls, list) else []:
@@ -174,7 +180,7 @@ def pull_identity(run: dict, repo: str) -> int | None:
     references = run.get("referenced_workflows")
     for each in references if isinstance(references, list) else []:
         ref = mapping(each).get("ref")
-        match = MERGE_REF.match(ref) if isinstance(ref, str) else None
+        match = MERGE_REF.match(ref) if isinstance(ref, str) and in_this_repository(mapping(each), repo) else None
         if match:
             numbers.add(int(match.group(1)))
     if len(numbers) != 1 or None in numbers:
@@ -218,8 +224,7 @@ def definition_commit(run: dict, pull: int | None, repo: str) -> str | None:
     if not isinstance(sha, str) or not COMMIT.match(sha):
         return None
     for each in references:
-        path = each.get("path")
-        if not isinstance(path, str) or not path.startswith(f"{repo}/.github/workflows/") or not path.endswith(f"@{sha}"):
+        if not in_this_repository(each, repo) or not each["path"].endswith(f"@{sha}"):
             return None
     return sha
 
@@ -373,7 +378,8 @@ def decide(github, repo: str, run_id: int, trusted_ci: bytes) -> bool:
         return True
     now = current_pull(github, current, repo)
     if now != pull:
-        say(f"The run tested pull request {pull}, and the open pull request at its head is now {neutral(now)}")
+        if now is not None:
+            say(f"The run tested pull request {pull}, and the open pull request at its head is now {neutral(now)}")
         return False
     return True
 

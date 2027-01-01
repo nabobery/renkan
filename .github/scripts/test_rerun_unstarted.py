@@ -266,7 +266,7 @@ class DefinitionCommitTest(unittest.TestCase):
     def test_a_pull_request_run_used_the_merge_commit_its_called_workflows_name(self):
         self.assertEqual(MERGE, definition_commit(ci_run(), 12, REPO))
 
-    def test_a_push_or_merge_queue_run_used_its_head(self):
+    def test_a_push_run_used_its_head(self):
         self.assertEqual(HEAD, definition_commit(ci_run("push"), None, REPO))
 
     def test_a_merge_queue_run_has_none_while_no_merge_queue_is_in_use(self):
@@ -350,6 +350,15 @@ class PullIdentityTest(unittest.TestCase):
         self.assertEqual(12, pull_identity(ci_run(), REPO))
         self.assertEqual(12, pull_identity(ci_run(referenced_workflows=[]), REPO))
         self.assertEqual(12, pull_identity(ci_run(pull_requests=[]), REPO))
+
+    def test_a_merge_ref_counts_only_from_a_workflow_of_this_repository(self):
+        foreign = {"path": f"other/repo/.github/workflows/x.yml@{OTHER}", "ref": "refs/pull/13/merge", "sha": OTHER}
+        elsewhere = {"path": f"{REPO}/tools/x.yml@{OTHER}", "ref": "refs/pull/13/merge", "sha": OTHER}
+        self.assertIsNone(pull_identity(ci_run(pull_requests=[], referenced_workflows=[foreign]), REPO))
+        self.assertIsNone(pull_identity(ci_run(pull_requests=[], referenced_workflows=[elsewhere]), REPO))
+        run = ci_run(pull_requests=[])
+        self.assertEqual(12, pull_identity(ci_run(pull_requests=[],
+                                                  referenced_workflows=run["referenced_workflows"] + [foreign]), REPO))
 
     def test_a_run_that_names_no_pull_request_or_two_has_none(self):
         run = ci_run()
@@ -515,6 +524,17 @@ class RerunUnstartedMainTest(unittest.TestCase):
         self.assertEqual((0, "rerun=false\n"), self.decide(github))
         self.assertEqual([], github.reruns)
 
+    def test_a_fork_run_named_only_by_a_foreign_workflow_is_not_rerun_for_a_local_pull_request(self):
+        fork = {"full_name": "fork/repo", "owner": {"login": "fork"}}
+        foreign = {"path": f"other/repo/.github/workflows/x.yml@{OTHER}", "ref": "refs/pull/13/merge", "sha": OTHER}
+        apple = unstarted("iOS simulator build and test")
+        run = ci_run(name="Apple", path=".github/workflows/apple.yml", pull_requests=[], head_repository=fork,
+                     referenced_workflows=[foreign])
+        local = pull(13, head={"sha": HEAD, "ref": "feature", "repo": {"full_name": "fork/repo"}})
+        github = FakeGitHub([run, copy.deepcopy(run)], [apple], took_by_no_runner(apple), pulls=[[local]])
+        self.assertEqual((0, "rerun=false\n"), self.decide(github))
+        self.assertEqual([], github.reruns)
+
     def test_a_pull_request_run_that_names_no_pull_request_is_not_rerun(self):
         apple = unstarted("iOS simulator build and test")
         run = ci_run(name="Apple", path=".github/workflows/apple.yml", pull_requests=[], referenced_workflows=[])
@@ -553,7 +573,8 @@ class RerunUnstartedMainTest(unittest.TestCase):
 
     def test_a_run_that_is_no_longer_its_failed_first_attempt_is_not_rerun(self):
         apple = unstarted()
-        for current in [ci_run(run_attempt=2), ci_run(status="in_progress"), ci_run(run_attempt=True)]:
+        for current in [ci_run("push", run_attempt=2), ci_run("push", status="in_progress"),
+                        ci_run("push", run_attempt=True)]:
             with self.subTest(current=current):
                 github = FakeGitHub([ci_run("push"), current], [job("Build and test", "success"), apple],
                                     took_by_no_runner(apple))
