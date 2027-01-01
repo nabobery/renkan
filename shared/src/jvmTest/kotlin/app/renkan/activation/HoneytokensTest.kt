@@ -8,12 +8,14 @@ import app.renkan.source.HelperFrameWriter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -98,5 +100,31 @@ class HoneytokensTest {
         assertFalse(ingress.awaitWhole(10.seconds))
         assertEquals(10, ingress.received)
         assertEquals(4, ingress.snapshot().size)
+    }
+
+    @Test
+    fun aReaderThatFallsBehindFailsWhileEveryByteIsStillKeptAndCounted() {
+        val sent = ByteArray(20) { it.toByte() }
+        val ingress = HelperIngress(handoffLimit = 8)
+        val reader = ingress.relay(Trickle(sent, 4))
+        assertTrue(ingress.awaitWhole(10.seconds))
+        assertEquals(20, ingress.received)
+        assertTrue(sent.contentEquals(ingress.snapshot()))
+        assertFailsWith<IOException> { reader.read(ByteArray(20)) }
+    }
+
+    /** [bytes], at most [step] of them per read. */
+    private class Trickle(private val bytes: ByteArray, private val step: Int) : InputStream() {
+        private var at = 0
+
+        override fun read(): Int = if (at == bytes.size) -1 else bytes[at++].toInt() and 0xFF
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (at == bytes.size) return -1
+            val count = minOf(length, step, bytes.size - at)
+            bytes.copyInto(buffer, offset, at, at + count)
+            at += count
+            return count
+        }
     }
 }

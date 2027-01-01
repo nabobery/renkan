@@ -19,9 +19,10 @@ import kotlin.time.Duration
 
 /**
  * Everything one helper sent Renkan, kept as it came and before Renkan judged any of it, so a test sees each
- * request the helper asked the broker for, admitted or refused, with its headers and body.
+ * request the helper asked the broker for, admitted or refused, with its headers and body. A reader that falls more
+ * than [handoffLimit] bytes behind fails, while every byte is still kept up to [limit] and counted.
  */
-internal class HelperIngress(private val limit: Int = 64 shl 20) {
+internal class HelperIngress(private val limit: Int = 64 shl 20, private val handoffLimit: Int = 64 shl 20) {
     private val bytes = ByteArrayOutputStream()
     private var count = 0L
     private val ended = CompletableFuture<Boolean>()
@@ -47,7 +48,7 @@ internal class HelperIngress(private val limit: Int = 64 shl 20) {
      * apart: bytes after a frame it rejected, or after it stopped, are kept as the launcher counted them.
      */
     fun relay(input: InputStream): InputStream {
-        val handoff = Handoff()
+        val handoff = Handoff(handoffLimit)
         thread(isDaemon = true, name = "Renkan test ingress") {
             val buffer = ByteArray(64 * 1024)
             try {
@@ -76,17 +77,31 @@ internal class HelperIngress(private val limit: Int = 64 shl 20) {
         false
     }
 
-    /** What the relay's thread has read and no reader took yet. A reader that closes it takes nothing more, and the thread reads on. */
-    private class Handoff : InputStream() {
+    /**
+     * What the relay's thread has read and no reader took yet, at most [limit] bytes. A reader that closes it, or
+     * that fell behind by more, takes nothing more, and the thread reads on.
+     */
+    private class Handoff(private val limit: Int) : InputStream() {
         private val lock = Object()
         private val chunks = ArrayDeque<ByteArray>()
+        private var queued = 0L
         private var offset = 0
         private var ended = false
         private var failure: IOException? = null
         private var closed = false
+        private var behind = false
 
         fun put(chunk: ByteArray) = synchronized(lock) {
-            if (!closed) chunks.addLast(chunk)
+            if (closed || behind) return@synchronized
+            if (queued + chunk.size > limit) {
+                behind = true
+                chunks.clear()
+                queued = 0
+                offset = 0
+            } else {
+                chunks.addLast(chunk)
+                queued += chunk.size
+            }
             lock.notifyAll()
         }
 
@@ -105,6 +120,7 @@ internal class HelperIngress(private val limit: Int = 64 shl 20) {
             if (length == 0) return 0
             while (chunks.isEmpty()) {
                 if (closed) throw IOException("The stream is closed.")
+                if (behind) throw IOException("The reader fell more than $limit bytes behind the helper.")
                 failure?.let { throw IOException("The helper's stream broke.", it) }
                 if (ended) return -1
                 try {
@@ -119,6 +135,7 @@ internal class HelperIngress(private val limit: Int = 64 shl 20) {
             val count = minOf(length, chunk.size - this.offset)
             chunk.copyInto(buffer, offset, this.offset, this.offset + count)
             this.offset += count
+            queued -= count
             if (this.offset == chunk.size) {
                 chunks.removeFirst()
                 this.offset = 0
@@ -129,6 +146,7 @@ internal class HelperIngress(private val limit: Int = 64 shl 20) {
         override fun close() = synchronized(lock) {
             closed = true
             chunks.clear()
+            queued = 0
             lock.notifyAll()
         }
     }
