@@ -431,7 +431,7 @@ internal class MacGuestLauncher(
             recover(ownerCommand)
             val began = time.markNow()
             val run = GuestRun(
-                "run-${UUID.randomUUID()}", clock(),
+                "run-${UUID.randomUUID()}", clock().truncatedTo(ChronoUnit.MILLIS),
                 ownersBefore = inventory(ownerCommand), vmsBefore = inventory(VZ_SERVICE),
             )
             ledger.create(run)

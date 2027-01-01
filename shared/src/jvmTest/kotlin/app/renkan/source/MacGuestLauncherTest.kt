@@ -144,6 +144,19 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
+    fun `a wall clock finer than the record's milliseconds still lets the owner be taken on`() {
+        val owner = owner(100)
+        val process = launcher(clock = { now.plusNanos(123_456) }).start()
+        val vm = vm(200).also(table::put)
+        owner.guestSays(7)
+        val read = readAsync(process)
+        owner.report(attributed(vm))
+
+        assertEquals(7, read.get(5, TimeUnit.SECONDS))
+        assertEquals(vm, record()?.vm)
+    }
+
+    @Test
     fun `an owner that cannot name its VM never opens the stream`() {
         val owner = owner(100)
         val process = launcher().start()
