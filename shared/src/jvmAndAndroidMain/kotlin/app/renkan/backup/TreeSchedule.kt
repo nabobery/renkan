@@ -25,12 +25,15 @@ internal const val FIRST_RETRY_MILLIS = 60 * 60 * 1000L
 /**
  * When a copy may be tried again after a result. [Cleared] follows a saved copy. [Soon] follows a refusal that wrote
  * nothing and that the person clears in the folder, or other work holding the heap, so the next check of the timer tries
- * again. [Later] follows every other failure and waits.
+ * again. [Later] follows every other failure, a full folder or file limit found after a document was created included,
+ * and waits [retryWait], since each such try can leave a file behind.
  */
 private enum class NextTry { Cleared, Soon, Later }
 
+private const val DAY_MILLIS = 86_400_000L
+
 /** How long the schedule waits after [failures] failures in a row. */
-internal fun retryWait(failures: Int): Long = minOf(FIRST_RETRY_MILLIS shl (failures.coerceIn(1, 6) - 1), 86_400_000L)
+internal fun retryWait(failures: Int): Long = minOf(FIRST_RETRY_MILLIS shl (failures.coerceIn(1, 6) - 1), DAY_MILLIS)
 
 /** The schedule as its records say, due no earlier than a wait after a failure allows. */
 private fun Properties.treeStatus(): DailyStatus? {
@@ -76,11 +79,13 @@ internal class TreeSchedule(
         }
     }
 
+    /** A folder that can't take copies reads as [TreeRoom.Unsupported] without the heap, which other work may hold. */
     private suspend fun inspect(tree: String, settings: Properties? = null, keep: Int? = null): Pair<TreeRoom, TreeCleanup> = try {
         if (settings != null) access.requireAccess(tree)
-        capacity.reserved(memory) {
+        if (!folder(tree, null) { supportsCopies }) {
+            TreeRoom.Unsupported to TreeCleanup.Unknown
+        } else capacity.reserved(memory) {
             folder(tree, null) {
-                if (!supportsCopies) return@folder TreeRoom.Unsupported to TreeCleanup.Unknown
                 val listing = listing()
                 val cleanup = when {
                     settings == null || keep == null -> TreeCleanup.Unknown
@@ -231,6 +236,7 @@ internal class TreeSchedule(
         val number = Math.incrementExact(getProperty("number").toLong())
         val header = CopyHeader(Uuid.random(), time, ScheduledRun(schedule.id, number))
         var attemptRecorded = false
+        var documentCreated = false
         fun begin() {
             setProperty("number", number.toString())
             setProperty("attempt", header.id.toString())
@@ -240,7 +246,7 @@ internal class TreeSchedule(
         }
         val checked = try {
             folder(tree, key) {
-                write(RenkanCopy(header, rows), ::begin) {
+                write(RenkanCopy(header, rows), ::begin, creating = { documentCreated = true }) {
                     setProperty("document", it.id)
                     setProperty("expected", it.digest)
                     journal.save(this@execute)
@@ -248,17 +254,20 @@ internal class TreeSchedule(
             }
         } catch (failure: Exception) {
             if (!attemptRecorded) throw failure
-            return finish(resultOf(failure), sizeLimit = failure.sizeLimit())
+            val result = resultOf(failure)
+            val limit = failure.sizeLimit()
+            val byHand = !documentCreated && (result == CopyResult.Full || limit == TreeSizeLimit.Folder)
+            return finish(result, sizeLimit = limit, next = if (byHand) NextTry.Soon else NextTry.Later)
         }
         remember(checked)
         finish(CopyResult.Saved, pruning = true)
         return finish(folder(tree, key) { prune(this, schedule) })
     }
 
-    /** Records [copy] as verified, which makes the next copy due a day on. */
+    /** Records [copy] as verified, which makes the next copy due a day after [copy] was made. */
     private fun Properties.remember(copy: TreeCopy) {
         val number = checkNotNull(copy.header.run).number
-        setProperty("next", nextDaily(copy.header.createdAtMillis, getProperty("next").toLong()).toString())
+        setProperty("next", Math.addExact(copy.header.createdAtMillis, DAY_MILLIS).toString())
         setProperty("success", copy.header.createdAtMillis.toString())
         setProperty("owned.$number", copy.id)
         setProperty("id.$number", copy.header.id.toString())

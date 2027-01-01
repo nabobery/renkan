@@ -387,7 +387,11 @@ internal class TreeScheduledBackups(
             access.update { settings ->
                 requireNotNull(settings)
                 require(settings.getProperty("tree") == tree && owner(settings)?.unfinished == true)
-                settings
+                // Renewed access is the person's answer to a failure, so the check it wakes needn't wait.
+                settings.apply {
+                    remove("retry")
+                    remove("failures")
+                }
             }
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure

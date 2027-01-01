@@ -64,11 +64,13 @@ internal class TreeFolder(
 
     fun listing() = TreeListing(documents.children(capacity.maxFiles), capacity.maxFiles)
 
-    fun write(copy: RenkanCopy, begin: () -> Unit, record: (TreeCopy) -> Unit): TreeCopy {
+    /** Calls [begin] before the last checks and [creating] just before the document is created, which may leave it behind. */
+    fun write(copy: RenkanCopy, begin: () -> Unit, creating: () -> Unit = {}, record: (TreeCopy) -> Unit): TreeCopy {
         val existing = listing().requireRoom()
         begin()
         requireSpace()
         calls.checkpoint()
+        creating()
         val id = documents.create("renkan-${copy.header.id}.rkn")
         valid(id.isNotBlank() && id !in existing)
         val digest = MessageDigest.getInstance("SHA-256")

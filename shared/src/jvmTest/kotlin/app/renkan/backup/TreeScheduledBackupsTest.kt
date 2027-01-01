@@ -34,6 +34,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -65,7 +66,14 @@ class TreeScheduledBackupsTest {
         var created = 0
         @Volatile var supported = true
         @Volatile var gone = false
-        override val supportsCopies get() = supported
+
+        /** How many times a folder's eligibility was asked. */
+        val checks = MutableStateFlow(0)
+        override val supportsCopies: Boolean
+            get() {
+                checks.update { it + 1 }
+                return supported
+            }
         override fun available(): Long? = Long.MAX_VALUE
         override fun children(limit: Int): Map<String, String> {
             if (gone) throw FolderGone()
@@ -239,7 +247,7 @@ class TreeScheduledBackupsTest {
             backups.foreground()
             backups.foreground()
             val caughtUp = settled(backups) { it.schedule?.lastSuccess?.epochMillis == now }
-            assertEquals(6 * day, caughtUp.schedule!!.nextDue.epochMillis)
+            assertEquals(now + day, caughtUp.schedule!!.nextDue.epochMillis)
             quiet()
             assertEquals(2, documents.created)
         } finally {
@@ -831,26 +839,74 @@ class TreeScheduledBackupsTest {
     }
 
     @Test
+    fun renewedAccessStartsTheWaitAfterAFailedCheckAfresh() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        val journal = TreeJournal(Path.of("$path.backup-tree"))
+        try {
+            opened.setUp()
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            visible.value = false
+            opened.leaveRunOneUnfinished(path)
+            grants.reads.clear()
+            grants.writes.clear()
+            now += day
+            visible.value = true
+            val lost = settled(backups) { it.needsFolderAccess }
+            assertEquals(now + FIRST_RETRY_MILLIS, lost.schedule!!.nextDue.epochMillis)
+            assertEquals("1", journal.read()?.getProperty("failures"))
+            synchronized(documents) { documents.bytes["1"] = byteArrayOf(1) }
+            backups.chooseFolder()
+            trees.answer(1, tree)
+            val checked = settled(backups) { it.schedule?.latest == CopyOutcome.Interrupted }
+            assertEquals(now + retryWait(1), checked.schedule!!.nextDue.epochMillis)
+            assertEquals("1", journal.read()?.getProperty("failures"))
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
     fun aFolderWhoseStorageCantReportSpaceIsRefusedWhenChosenAndAtSetup() = libraryTest { path ->
         val opened = open(path)
         val backups = opened.backups
         try {
             documents.supported = false
-            backups.chooseFolder()
-            trees.answer(0, tree)
-            val chosen = settled(backups) { it.folder == "backups" && !it.working }
-            assertEquals(ScheduleProblem.FolderUnsupported, chosen.problem)
-            assertEquals(ManualCleanup.Unknown, chosen.manualCleanup)
-            backups.turnOn(2, notes = false, searches = false, acknowledged = true)
-            settled(backups) { !it.working }
-            assertEquals(ScheduleProblem.FolderUnsupported, backups.state.value.problem)
-            assertFalse(backups.state.value.scheduled)
-            assertTrue(grants.writes.isEmpty())
-            assertNull(checkNotNull(opened.library.backupTrees).journal.read())
-            assertEquals(0, documents.created)
+            opened.refusesTheUnsupportedFolder()
         } finally {
             opened.close()
         }
+    }
+
+    @Test
+    fun aFolderWhoseStorageCantReportSpaceIsRefusedWhileAPreviewHoldsTheHeap() = libraryTest { path ->
+        val opened = open(path)
+        val busy = memory.reserve(1)
+        try {
+            documents.supported = false
+            opened.refusesTheUnsupportedFolder()
+        } finally {
+            busy.release()
+            opened.close()
+        }
+    }
+
+    private suspend fun Opened.refusesTheUnsupportedFolder() {
+        backups.chooseFolder()
+        trees.answer(0, tree)
+        val chosen = settled(backups) { it.folder == "backups" && !it.working }
+        assertEquals(ScheduleProblem.FolderUnsupported, chosen.problem)
+        assertEquals(ManualCleanup.Unknown, chosen.manualCleanup)
+        val asked = documents.checks.value
+        backups.turnOn(2, notes = false, searches = false, acknowledged = true)
+        withTimeout(10_000) { documents.checks.first { it > asked } }
+        val refused = settled(backups) { !it.working }
+        assertEquals(ScheduleProblem.FolderUnsupported, refused.problem)
+        assertFalse(refused.scheduled)
+        assertTrue(grants.writes.isEmpty())
+        assertNull(checkNotNull(library.backupTrees).journal.read())
+        assertEquals(0, documents.created)
     }
 
     /** Turns the saved copy of run 1 back into an attempt that was never checked, keeping the last success. */
