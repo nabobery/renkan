@@ -172,15 +172,69 @@ Only the person can give up on an unreadable key, and only on Windows. Start ove
 Starting over sets `<folder>` and `<folder>.key` aside as `<folder>.previous` and `<folder>.previous.key`. It deletes nothing. The two sit side by side, and Windows moves one item at a time, so no single move takes both. A move cut short after the key alone would leave every `.secret` file beside a `Missing` key, and the next sign-in would make a new key and write over those files. A layout that puts both under one parent would move in one step, but installs already keep `<folder>.key` beside `<folder>`, and moving them under a parent is itself two moves. So the layout stays, and Start over leaves a durable record of what it does and moves the folder first:
 
 1. **One at a time with secret access.** Start over runs in `DesktopSourceSecrets` under the mutex that reads, writes, deletes and checks take, so none of them runs between its steps.
-2. **Still unreadable at confirmation.** After the person confirms, and holding the mutex, it drops any key the instance holds and makes one `load`. It goes on only if that answers `Unreadable`. A background check may have succeeded since Check again answered. `Present` keeps the key, moves nothing, and tells the person their sign-ins can be read again. Any other answer moves nothing and shows that answer.
-3. **One pair aside.** If `<folder>.previous`, `<folder>.previous.key` or the record is there already, Start over moves nothing, names what is there and asks the person to deal with it first, as a separate confirmed action.
-4. **The record.** It writes `<folder>.start-over` beside the folder as the key is written: a temporary file, synced, moved into place without replacing anything. Each move below is made with `MOVEFILE_WRITE_THROUGH`, so it is on disk before the next step starts.
-5. **The folder, then the key.** It moves `<folder>` to `<folder>.previous`, then `<folder>.key` to `<folder>.previous.key`, neither replacing what is there. Cut short between the two, the key is still in place and still unreadable, and there are no secrets beside it. Reads then answer no secret, and a sign-in fails with `Unreadable` without writing anything, so nothing is lost or overwritten.
+2. **No key held in this run, and still unreadable at confirmation.** After the person confirms, and holding the mutex, it first looks at the key the instance holds. If it holds one, it moves nothing, asks the store nothing, and tells the person their sign-ins can be read again. Otherwise it makes one `load` and goes on only if that answers `Unreadable`. `Present` keeps the key, moves nothing, and tells the person the same. Any other answer moves nothing and shows that answer. The next section says why a key once held rules Start over out for the rest of the run.
+3. **One pair aside.** If `<folder>.previous`, `<folder>.previous.key` or the record is there already, Start over moves nothing, names what is there and asks the person to deal with it first, as a separate confirmed action. `<folder>` may be there or not: a first sign-in saves the key before it makes the folder, so one cut short between the two leaves `<folder>.key` alone.
+4. **The record.** It writes `<folder>.start-over` beside the folder as the key is written: a temporary file, synced, moved into place without replacing anything. A temporary file left by a write cut short is not a record. Each move below is made with `MOVEFILE_WRITE_THROUGH`, so it is on disk before the next step starts.
+5. **The folder, then the key.** It sets each aside by the rule below, the folder first, then the key. The key never moves while `<folder>` is there, so no `.secret` file ever sits beside a `Missing` key.
 6. **The end.** It deletes the record, holds no key, and answers. The next sign-in finds no key, answers `Missing`, and makes a new key as a first sign-in does.
 
-**Finishing a Start over that was cut short.** While `<folder>.start-over` is there, nothing uses the store. Before any read, write, delete, check or save, still holding the mutex, `DesktopSourceSecrets` finishes the moves that are left in the same order, folder first, each without replacing anything, and then deletes the record. A `Missing` key while the record is there never leads to a new key. If a move can't be finished, as when something already has its target name, the store answers `Unavailable`, moves nothing more and makes no key, and the record stays for the next try.
+**Setting an item aside.** Each of the two items, `<folder>` and then `<folder>.key`, is set aside by what is at its name and at its destination, `<folder>.previous` or `<folder>.previous.key`, as a lookup that doesn't follow links sees them:
+
+| At its name | At its destination | What Start over does |
+| --- | --- | --- |
+| Something | Nothing | Moves it to the destination, without replacing anything |
+| Nothing | Something | Nothing: it was moved |
+| Nothing | Nothing | Nothing: there is nothing to set aside |
+| Something | Something | Moves nothing of either item, and stops |
+
+Both items are looked up before either moves. If either is in the last row, Start over moves nothing, leaves the record, and the store answers `Unavailable`. The source screens name the item in the way and ask the person to move it; Renkan deletes neither. Only something outside Renkan can put an item at a destination while the record is there, since step 3 found both destinations empty before it wrote the record, and nothing Renkan does adds one. Each automatic check asks again on its schedule, a few lookups and no call to the key store, and the first after the item is gone finishes.
+
+**Every state while the record is there.** With the record there, these are the 16 states of `<folder>` (F), `<folder>.previous` (F′), `<folder>.key` (K) and `<folder>.previous.key` (K′), where 1 means something is at that name. Start over's own steps, cut short anywhere, leave only the states marked as reached; every other state needs something outside Renkan to add or remove an item after the record was written.
+
+| F | F′ | K | K′ | How it arises | What finishing does |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 1 | 0 | Reached: cut short before the first move | Moves the folder, then the key, then deletes the record |
+| 1 | 0 | 1 | 1 | Outside: an item at the key's destination | Stops in the way of K′ |
+| 1 | 0 | 0 | 0 | Outside: the key was removed | Moves the folder, then deletes the record |
+| 1 | 0 | 0 | 1 | Outside: the key was moved aside by hand | Moves the folder, then deletes the record |
+| 1 | 1 | 1 | 0 | Outside: an item at the folder's destination | Stops in the way of F′ |
+| 1 | 1 | 1 | 1 | Outside | Stops in the way of F′ and K′ |
+| 1 | 1 | 0 | 0 | Outside | Stops in the way of F′ |
+| 1 | 1 | 0 | 1 | Outside | Stops in the way of F′ |
+| 0 | 1 | 1 | 0 | Reached: cut short between the two moves | Moves the key, then deletes the record |
+| 0 | 1 | 1 | 1 | Outside: an item at the key's destination | Stops in the way of K′ |
+| 0 | 1 | 0 | 0 | Outside: the key was removed | Deletes the record |
+| 0 | 1 | 0 | 1 | Reached: cut short after both moves | Deletes the record |
+| 0 | 0 | 1 | 0 | Reached: there was no folder at confirmation, cut short before the key's move | Moves the key, then deletes the record |
+| 0 | 0 | 1 | 1 | Outside: an item at the key's destination | Stops in the way of K′ |
+| 0 | 0 | 0 | 0 | Outside: both were removed | Deletes the record |
+| 0 | 0 | 0 | 1 | Reached: there was no folder at confirmation, cut short after the key's move | Deletes the record |
+
+No access ever sees `.secret` files at `<folder>` beside a `Missing` key: while the record is there nothing uses the store, and finishing moves the key only once nothing is at `<folder>`. Where finishing stops, it has moved nothing, so the person only has to move the item in the way.
+
+Without the record, Renkan never looks at `<folder>.previous` or `<folder>.previous.key`. `<folder>.key` without `<folder>` is what a first write leaves when it is cut short or fails after the key was saved and before the folder was made: reads answer no secret before the key is asked, and the next write makes the folder.
+
+**Finishing a Start over that was cut short.** While `<folder>.start-over` is there, nothing uses the store. Before any read, write, delete, check or save, still holding the mutex, `DesktopSourceSecrets` finishes by the rule above and then deletes the record. Only then does the access go on, so a sign-in after a Start over cut short between the moves finishes the key's move, finds no key, and makes a new one; no access ever answers from a state part way through. A `Missing` key while the record is there never leads to a new key. If finishing stops, the access answers `Unavailable`, as above.
 
 Renkan keeps the pair set aside and never reads it. Whether any step makes its key readable again, such as setting the old password, hasn't been checked, so the screens don't suggest moving it back.
+
+### Sessions and accounts held in memory
+
+Start over changes files, but secrets also live in memory once read: `SiteSessions` keeps each website session it opened and gives it back without reading again, `SourceGateway` keeps each server source's account token, and a running source makes requests with them. A cookie renewal is stored later through `SiteSessions.save`, and after a reset that write would find no key, make a new one and store the old account's cookies under it. So would a server key kept again as a new account.
+
+A reset could end every affected source, drop the cached sessions and tokens, and refuse a renewal from an earlier generation of the store. That needs a generation threaded from `DesktopSourceSecrets` through `SiteSessions`, `SourceGateway` and each running source, across source sets, and it must also catch a renewal already waiting on the mutex. Start over instead runs only while nothing in memory can hold a secret, which one rule in `DesktopSourceSecrets` decides:
+
+- **A key held is never dropped.** Once a `load` answers `Present`, or a save makes a key, the instance keeps it for the rest of the run. No read, check or Start over lets it go. So a check answers `Ready` from then on, and Start over, at step 2, moves nothing.
+- **Nothing is decrypted or encrypted without that key.** A website session, a server token or a renewal holds an account's cookies or key only after a read or a write that had the key. Without one, a read of a source that has a file fails, a sign-in fails, and what is cached holds no secret: a session after signing out is empty, and a server source without a file has the token `None`.
+
+So any recovery in a run, from an automatic check, Check again or any access, cancels a pending confirmation for the rest of that run, and the store refuses Start over even when the screens still show it. A fresh `Unreadable` can only come from a new run, which starts with nothing cached, and Start over must be offered again from a Check again in that run. The screens take the offer down, and close an open confirmation, when any check answers `Ready` or `NoKey`, but the store doesn't rely on them.
+
+### Tests this needs
+
+- **A renewal queued across a reset.** A fake key store answers `Unreadable`, Check again answers `Waiting(Unreadable)`, then a background check answers `Present`. A website session opens with stored cookies, and a renewal of one of them waits on the mutex. The store is set to answer `Unreadable` again, and the person confirms Start over. Start over moves nothing, asks the store nothing, and answers that the sign-ins can be read again. The renewal is stored under the old key, and a new instance over the same folder and key reads it. The same runs for a server source whose key is kept again as a new account.
+- **A run that never held a key.** Start over confirmed in a run whose store always answered `Unreadable` sets the pair aside, and a sign-out before it leaves no session that writes afterwards.
+- **Every state while the record is there.** For each row of the table above, over a temporary folder, the first access makes exactly the moves the row names, keeps or deletes the record as it says, and answers `Unavailable` where it stops. A new key is made only after the record is gone.
+- **A key without its folder.** A first sign-in whose save of the key succeeds and whose write of the secret fails, then `Unreadable`, then Start over: the key is set aside and the next sign-in makes a new key.
 
 ### What the person sees
 
@@ -190,6 +244,7 @@ Renkan keeps the pair set aside and never reads it. Whether any step makes its k
 | `Denied` | The system key store refused Renkan. Check that you're signed in to the same user account. | Check again |
 | `Unreadable` | Windows can't unlock Renkan's key to your sign-ins. This can happen after a Windows password is reset instead of changed, and it may not be recoverable. Renkan keeps your sign-ins as they are. | Check again, then Start over |
 | `Unavailable` | The key store can't be used right now. | Check again |
+| `Unavailable`, with a Start over unfinished | Renkan couldn't finish starting over, because something is at `<name>`. Move it elsewhere, and Renkan finishes. | Check again |
 
 Downloads keep waiting with `DownloadWait.SourceUnavailable`, and refreshes keep taking the failure as not started, once per source per stretch of a run, as the rules above say.
 
