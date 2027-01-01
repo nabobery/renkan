@@ -137,6 +137,12 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         assertTrue(bench.helpers.isNotEmpty())
         val looked = bench.helpers.flatMapIndexed { index, helper ->
             assertFalse(helper.sent.overflowed, "Helper $index sent more than the test kept.")
+            // Every byte the launcher read from the helper reached Renkan, and the test kept each one.
+            assertTrue(helper.sent.awaitWhole(30.seconds), "What helper $index sent did not end whole.")
+            val job = (helper.process as WindowsHelper).launcherLines.single { it.startsWith("helper job ") }
+            val counts = SCAN_FIELD.findAll(job).associate { it.groupValues[1] to it.groupValues[2].toLong() }
+            assertEquals(counts["relayed"], helper.sent.received, "Helper $index: $job")
+            assertEquals(counts["relayed"], counts["delivered"], "Helper $index: $job")
             helper.sent.pieces().map { (what, data) -> "helper $index $what" to data }
         } + seen.map { "fixture server ${it.path}" to (it.path + it.headers + it.body.decodeToString()).encodeToByteArray() } +
             sinks.received.map { "control listener" to it } + brokered.map { "broker" to it.encodeToByteArray() }
@@ -228,8 +234,8 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         launcherExe.toString(), *arguments,
     ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
 
-    /** Kills a stand-in for Renkan once it started a helper, and requires the helper gone within five seconds and its profile removed. */
-    private suspend fun assertHelperEndsWhenRenkanDies(vararg arguments: String) {
+    /** Kills a stand-in for Renkan once it started a helper, and requires the helper gone [within] that and its profile removed. */
+    private suspend fun assertHelperEndsWhenRenkanDies(vararg arguments: String, within: Duration = 5.seconds) {
         val parent = standIn(*arguments)
         try {
             val said = withContext(Dispatchers.IO) { parent.inputStream.bufferedReader().readLine() }
@@ -240,8 +246,9 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
             val launcherGone = launcherProcess.onExit()
             val killed = TimeSource.Monotonic.markNow()
             parent.destroyForcibly()
-            withContext(Dispatchers.IO) { helperGone.get(5, TimeUnit.SECONDS) }
-            assertTrue(killed.elapsedNow() < 5.seconds)
+            withContext(Dispatchers.IO) { helperGone.get(within.inWholeMilliseconds, TimeUnit.MILLISECONDS) }
+            val took = killed.elapsedNow()
+            assertTrue(took < within, "The helper ended $took after Renkan died.")
             withContext(Dispatchers.IO) { launcherGone.get(30, TimeUnit.SECONDS) }
             assertTrue(!Path(System.getenv("LOCALAPPDATA"), "Packages", fields.getValue("session")).exists())
         } finally {
@@ -257,6 +264,12 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
     @Test
     fun aHelperEndsWhenRenkanDiesWhileTheHelperIsSilentAndTheLaunchersInputIsBlocked() = libraryTest {
         assertHelperEndsWhenRenkanDies("blocked")
+    }
+
+    @Test
+    fun aHelperEndsAtOnceWhenRenkanDiesWhileTheLauncherWaitsForAScan() = libraryTest {
+        // Each scan may take five seconds, so only a launcher that waits on Renkan's process beside the scan ends it sooner.
+        assertHelperEndsWhenRenkanDies("stalled-scan", within = 3.seconds)
     }
 
     @Test

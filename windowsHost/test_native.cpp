@@ -145,6 +145,11 @@ bool relayChecks() {
     expect(relay::settle(1000, 1000) == relay::Accounting::Exact, "relayed bytes must not count as stored");
     expect(relay::settle(1001, 1000) == relay::Accounting::Stored, "one byte beyond the relayed ones must count as stored");
     expect(relay::settle(999, 1000) == relay::Accounting::Inconclusive, "fewer written than relayed must not pass");
+    expect(relay::deliveredAll(1000, 1000), "bytes that all reached Renkan must count as delivered");
+    expect(!relay::deliveredAll(1000, 999), "a byte that never reached Renkan must not count as delivered");
+    expect(relay::startedBefore(999, 1000), "a parent that started first must be taken");
+    expect(!relay::startedBefore(1000, 1000), "a parent that started in the launcher's tick must be refused");
+    expect(!relay::startedBefore(1001, 1000), "a parent that started after the launcher must be refused");
     expect(relay::verdict("", "") == "pass" && relay::verdictStatus("", "") == 0, "a helper every check passed must pass");
     expect(relay::verdict("", "storage accounting") == "inconclusive storage accounting" &&
            relay::verdictStatus("", "storage accounting") == 4, "an undecided check must not pass");

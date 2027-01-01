@@ -43,6 +43,20 @@ inline Accounting settle(unsigned long long jobWrites, unsigned long long relaye
     return jobWrites > relayed ? Accounting::Stored : Accounting::Inconclusive;
 }
 
+// Whether every byte the launcher read from the helper reached Renkan. A write to Renkan that failed, once Renkan's
+// end was gone, leaves bytes the launcher counted as relayed that Renkan never saw, so nothing it read can vouch for
+// them. That is inconclusive, never a pass.
+inline bool deliveredAll(unsigned long long relayed, unsigned long long delivered) {
+    return delivered == relayed;
+}
+
+// Whether the process that started the launcher started strictly before it, by their creation times. A process that
+// took Renkan's ID after Renkan ended started after the launcher did, and one that started in the same tick cannot be
+// told apart from it, so both are refused.
+inline bool startedBefore(unsigned long long parent, unsigned long long self) {
+    return parent < self;
+}
+
 // The launcher's verdict on one helper: fail names the first check that failed, inconclusive what could not be
 // decided, and pass means every check held. Its exit status is 0 only for pass.
 inline std::string verdict(const std::string& refused, const std::string& inconclusive) {

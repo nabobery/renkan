@@ -2,6 +2,8 @@
 #include "relay.h"
 #include "probe/lower.h"
 #include <atomic>
+#include <cstdio>
+#include <cwchar>
 #include <fstream>
 #include <future>
 #include <thread>
@@ -538,13 +540,14 @@ Handle manualEvent(const char* what) {
     return own(CreateEventW(nullptr, TRUE, FALSE, nullptr), what);
 }
 
-// Copies Renkan's input to the helper's input pipe and the helper's output pipe to Renkan's output, counting both.
+// Copies Renkan's input to the helper's input pipe and the helper's output pipe to Renkan's output, counting both, and
+// counting apart what of the helper's output reached Renkan.
 struct Link {
     HANDLE control, data;
     Handle stopForward = manualEvent("relay stop"), stopBackward = manualEvent("relay stop");
     Handle inputEnded = manualEvent("input ended"), outputEnded = manualEvent("output ended");
     Handle drained = manualEvent("output drained");
-    std::atomic<unsigned long long> toHelper{0}, fromHelper{0};
+    std::atomic<unsigned long long> toHelper{0}, fromHelper{0}, delivered{0};
     std::thread forward, backward;
 
     Link(HANDLE controlPipe, HANDLE dataPipe) : control(controlPipe), data(dataPipe) {}
@@ -593,6 +596,7 @@ struct Link {
                         SetEvent(outputEnded.get());
                     }
                     at += written;
+                    delivered += written;
                 }
             }
         } catch (...) {
@@ -616,7 +620,8 @@ struct Link {
 };
 
 // A handle to the process that started the launcher, which is Renkan, taken before anything else. It must have
-// started before the launcher and still run, so a process that later got Renkan's ID is never taken for it.
+// started strictly before the launcher and still run, so a process that later got Renkan's ID is never taken for it.
+// One that started in the same tick as the launcher cannot be told apart from such a process, so it is refused too.
 Handle openParent() {
     auto snapshot = own(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0), "process snapshot");
     PROCESSENTRY32W entry{sizeof(entry)};
@@ -632,7 +637,8 @@ Handle openParent() {
     FILETIME parentStart, selfStart, exited, kernel, user;
     check(GetProcessTimes(parent.get(), &parentStart, &exited, &kernel, &user), "Renkan's start time");
     check(GetProcessTimes(GetCurrentProcess(), &selfStart, &exited, &kernel, &user), "launcher start time");
-    require(CompareFileTime(&parentStart, &selfStart) <= 0, "Renkan is gone");
+    auto ticks = [](const FILETIME& time) { return (ULONGLONG(time.dwHighDateTime) << 32) | time.dwLowDateTime; };
+    require(relay::startedBefore(ticks(parentStart), ticks(selfStart)), "Renkan did not start before the launcher");
     require(WaitForSingleObject(parent.get(), 0) == WAIT_TIMEOUT, "Renkan is gone");
     return parent;
 }
@@ -708,10 +714,11 @@ Types ownTypes() {
 }
 
 // What one look at the running helper found. refused names the first failure, if any. A look that could not see
-// everything it looks at is refused too.
+// everything it looks at is refused too, and so is one Renkan's process ended during, which parentGone marks.
 struct Scan {
     unsigned threads = 0, impersonating = 0, handles = 0, keys = 0, tokens = 0, capable = 0, pipes = 0, otherPipes = 0;
     unsigned canaries = 0, denied = 0;
+    bool parentGone = false;
     string refused;
 };
 
@@ -720,7 +727,10 @@ struct Scan {
 // pipe's end then keeps that pipe open, so the launcher drains it for drainMillis and no longer.
 struct ScanInput {
     Handle process, controlEnd, dataEnd;
+    // Set once the scan's result is ready, so the launcher can wait on it and on Renkan's process together.
+    Handle done = manualEvent("scan done");
     DWORD pid = 0;
+    DWORD stallMillis = 0;
     std::vector<BYTE> sid;
     Types types;
     std::vector<relay::Target> targets;
@@ -785,6 +795,7 @@ CanaryResult canaryCheck(HANDLE process, const std::vector<relay::Target>& targe
 // outside. The scan's pipe ends are duplicates of the launcher's own handles to the helper's ends of its pipes, the
 // only pipes it may hold.
 Scan scan(const ScanInput& input) {
+    if (input.stallMillis) Sleep(input.stallMillis);
     Scan found;
     auto refuse = [&](const string& why) {
         if (found.refused.empty()) found.refused = why;
@@ -891,9 +902,11 @@ Scan scan(const ScanInput& input) {
 }
 
 // Runs scan on a thread of its own, within scanLimit, so a query that blocks cannot hold up the launcher. What the
-// scan uses it owns, so one left behind after its deadline touches nothing the launcher closes or frees.
+// scan uses it owns, so one left behind after its deadline touches nothing the launcher closes or frees. It waits on
+// parent, Renkan's process, and on the scan together, so Renkan's death ends the wait at once, however long the scan
+// would still take. Only tests set stallMillis, through RENKAN_HELPER_SCAN_STALL_MILLIS, to hold a scan back.
 Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd,
-                const std::vector<relay::Target>& targets) {
+                const std::vector<relay::Target>& targets, HANDLE parent, DWORD stallMillis) {
     Scan found;
     std::shared_ptr<ScanInput> input;
     try {
@@ -902,6 +915,7 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
         input->controlEnd = duplicated(controlEnd);
         input->dataEnd = duplicated(dataEnd);
         input->pid = pid;
+        input->stallMillis = stallMillis;
         input->sid = copiedSid(sid);
         input->types = types;
         input->targets = targets;
@@ -911,9 +925,20 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
     }
     std::packaged_task<Scan()> task([input] { return scan(*input); });
     auto result = task.get_future();
-    std::thread(std::move(task)).detach();
-    if (result.wait_for(scanLimit) != std::future_status::ready) {
-        found.refused = "scan timeout";
+    if (stallMillis) std::cerr << "helper scan stalling" << std::endl;
+    std::thread([task = std::move(task), input]() mutable {
+        task();
+        SetEvent(input->done.get());
+    }).detach();
+    HANDLE waits[] = {input->done.get(), parent};
+    DWORD which = WaitForMultipleObjects(2, waits, FALSE, DWORD(std::chrono::milliseconds(scanLimit).count()));
+    if (which == WAIT_OBJECT_0 + 1) {
+        found.parentGone = true;
+        found.refused = "scan interrupted";
+        return found;
+    }
+    if (which != WAIT_OBJECT_0) {
+        found.refused = which == WAIT_TIMEOUT ? "scan timeout" : "scan wait " + std::to_string(GetLastError());
         return found;
     }
     try {
@@ -922,6 +947,22 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
         found.refused = string("scan ") + error.what();
         return found;
     }
+}
+
+// How long tests ask each scan to wait before it looks, at most a minute. Renkan never sets it.
+DWORD scanStall() {
+    wchar_t text[16];
+    SetLastError(ERROR_SUCCESS);
+    DWORD size = GetEnvironmentVariableW(L"RENKAN_HELPER_SCAN_STALL_MILLIS", text, 16);
+    if (!size) {
+        require(GetLastError() == ERROR_ENVVAR_NOT_FOUND, "scan stall");
+        return 0;
+    }
+    require(size < 16, "scan stall length");
+    wchar_t* end = nullptr;
+    auto millis = wcstoul(text, &end, 10);
+    require(end == text + size && millis <= 60000, "scan stall");
+    return DWORD(millis);
 }
 
 std::vector<relay::Target> canaryTargets() {
@@ -1052,6 +1093,7 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
     folders.enforce = true;
     require(protectProfileStorage(storage, name, sid, folders), "protect AC", ERROR_ACCESS_DENIED);
     auto targets = canaryTargets();
+    auto stall = scanStall();
     std::unique_ptr<RegistryCanary> registryCanary;
     if (!targets.empty()) {
         registryCanary = std::make_unique<RegistryCanary>(name, registrySid.get());
@@ -1115,7 +1157,12 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
             }
             if (inputClosed && now >= inputDeadline) break;
             if (refused.empty() && link.fromHelper.load() > 0 && now >= nextScan) {
-                auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get(), targets);
+                auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get(),
+                                        targets, parent, stall);
+                if (found.parentGone) {
+                    std::cerr << "helper parent gone" << std::endl;
+                    break;
+                }
                 ++scans;
                 std::cerr << "helper scan " << scans << " threads=" << found.threads << " impersonating="
                           << found.impersonating << " handles=" << found.handles << " keys=" << found.keys
@@ -1143,11 +1190,16 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
     control.child.reset();
     data.child.reset();
     link.finish();
+    // Renkan's reader then sees its input end between frames, or not, before the launcher checks and cleans up.
+    std::fflush(stdout);
+    std::fclose(stdout);
     auto io = query<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>(owner, JobObjectBasicAndIoAccountingInformation);
     unsigned long long writes = io.IoInfo.WriteTransferCount, relayed = link.fromHelper.load();
+    unsigned long long delivered = link.delivered.load();
     std::cerr << "helper exit=" << status << "\nhelper job total=" << io.BasicInfo.TotalProcesses
               << " active=" << io.BasicInfo.ActiveProcesses << " writes=" << writes << " relayed=" << relayed
-              << " exact=" << (writes == relayed) << " toHelper=" << link.toHelper.load() << "\n";
+              << " delivered=" << delivered << " exact=" << (writes == relayed) << " toHelper=" << link.toHelper.load()
+              << "\n";
     if (io.BasicInfo.TotalProcesses != 1) refuse("processes");
     switch (relay::settle(writes, relayed)) {
     case relay::Accounting::Exact:
@@ -1159,6 +1211,7 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
         inconclusive = "storage accounting";
         break;
     }
+    if (!relay::deliveredAll(relayed, delivered) && inconclusive.empty()) inconclusive = "output delivery";
     auto scratchChanges = relay::changes(scratchBefore, tree(cwd));
     auto storageChanges = relay::changes(storageBefore, tree(storage));
     std::cerr << "helper folders scratch=" << scratchChanges.size() << " AC=" << storageChanges.size() << "\n";

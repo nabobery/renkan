@@ -22,13 +22,23 @@ import kotlin.time.TimeSource
  * With `blocked` as its second argument it first makes both of the launcher's relays wait on the helper: it
  * suspends the helper, so it writes nothing and reads nothing, then writes to the launcher's input until the
  * launcher stops taking it. Only the launcher's own watch of this process can then see it die.
+ *
+ * With `stalled-scan` it asks the launcher to hold each scan back for half a minute and waits until the launcher began
+ * the first, so this process dies while the launcher waits for a scan.
  */
 internal object ParentStandIn {
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
-        val launcher = WindowsHelperLauncher(Path(args.first()))
+        val stalled = args.getOrNull(1) == "stalled-scan"
+        val launcher = WindowsHelperLauncher(Path(args.first()), environment = if (stalled) mapOf("RENKAN_HELPER_SCAN_STALL_MILLIS" to "30000") else emptyMap())
         HelperSupervisor(launcher).start()
         val helper = launcher.started.single()
+        if (stalled) {
+            // The launcher's lines carry no signal of their own.
+            withTimeout(60.seconds) {
+                while ("helper scan stalling" !in helper.launcherLines) delay(20)
+            }
+        }
         if (args.getOrNull(1) == "blocked") {
             freeze(helper.pid)
             val written = AtomicLong()
