@@ -94,8 +94,9 @@ class ScheduledCopyInterruptionDeviceTest {
                             output.flush()
                             partialId.writeText(id)
                             report("Paused writing after one byte. Stop the app now.")
-                            CountDownLatch(1).await(2, TimeUnit.MINUTES)
-                            error("The test process was not stopped in time.")
+                            // Only `am force-stop` from outside ends this wait; nothing in this process can signal it.
+                            val stoppedInTime = CountDownLatch(1).await(2, TimeUnit.MINUTES)
+                            check(stoppedInTime) { "The test process was not stopped in time." }
                         }
 
                         override fun flush() = output.flush()
