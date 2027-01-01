@@ -442,19 +442,22 @@ and PSS, and say nothing about the phone's cache. The earlier phone runs have no
 On a designated test phone, compare separate ordinary and diagnostic batches at 1,000 and
 20,000 chapters. Check which statement groups, commit and residual costs repeat across shapes
 before choosing a change. If preparation dominates there, test statement reuse while retaining
-row checks, receipts and the single atomic write. A decision on the 2 s target and a measured
-native reserve are both still pending. Android restore and merge remain unavailable.
+row checks, receipts and the single atomic write. A decision on the 2 s target is still pending.
+The native reserve of 32 MiB is proposed, not measured against a defined gate. Android restore
+and merge remain unavailable.
 
 ## Still needed from a physical device
 
-[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS. No native reserve has been set. Native heap and PSS overlap, and neither isolates the bundled SQLite page cache, so keep the native gate undefined until the cache is measured from the library's own SQLite connections during the write and listing.
+[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS. The figures that [the Android limits](#android-limits-encoded-but-off) cite from the same phone beyond these, the SQLite page cache samples on the library's connection, the merge on a nearly full data volume and the proposed 32 MiB native reserve, come from the phone measurements in PR #225. That PR isn't merged, so this guide doesn't record those runs yet. Until it does, they are the only source for those figures.
+
+The reserve is proposed, not validated. Nothing on a device has checked the Android admission reading, and the capacity harness's `nativeHeadroom` gate still reads `undefined`: no document or code defines it yet. Native heap and PSS overlap, and a sampled page cache can miss a peak between samples.
 
 Record the device model, Android version, regular memory class, build revision, test conditions, outcomes and failed attempts alongside each set of results. Still needed, most of it on a disposable test device:
 
 - A low-memory phone below 192 MiB, and a second device of any class.
-- SQLite's page cache, measured on its own, and a native budget so that the native headroom gate can be judged.
+- A definition of the harness's `nativeHeadroom` gate, and a device check of the Android admission reading against it.
 - A cold launch of a release-like build of the app, not only reopening the library in the test process.
-- A full disk on the device's own file system. The harness fills the database by capping its page count, not by running out of space.
+- A full disk on the device's own file system with the free-space check in force. The harness fills the database by capping its page count, and the nearly full phone run in PR #225 recorded free space without refusing on it.
 - The system picker and file grants on the restore path. The harness hands the backup over directly.
 - An older Android version, a second preview, and a run under thermal throttling.
 - Sizes between 20,000 and 200,000 chapters, if the cap is to rise.
