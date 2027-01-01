@@ -81,10 +81,13 @@ internal class MacGuestLauncherTest {
         ledger: GuestLedger = GuestLedger(guest.state),
     ) = MacGuestLauncher(guest, verified, table, ::spawn, limits, host, architecture, clock, time, ledger)
 
-    /** The ledger, with each lock taking [lockTakes] and each removal [removeTakes] of [time]. */
+    /** The ledger, with each lock taking [lockTakes], each read of its records [readTakes] and each removal [removeTakes] of [time]. */
     private inner class SlowLedger(private val time: TestTimeSource) : GuestLedger(guest.state) {
         @Volatile
         var lockTakes = Duration.ZERO
+
+        @Volatile
+        var readTakes = Duration.ZERO
 
         @Volatile
         var removeTakes = Duration.ZERO
@@ -93,6 +96,8 @@ internal class MacGuestLauncherTest {
             time += lockTakes
             return super.locked(deadline, block)
         }
+
+        override fun records(): List<GuestRun> = super.records().also { time += readTakes }
 
         override fun remove(run: GuestRun) {
             super.remove(run)
@@ -678,6 +683,15 @@ internal class MacGuestLauncherTest {
         owner(101)
 
         assertFailsWith<IOException> { launcher(time = time, ledger = SlowLedger(time).apply { lockTakes = 1.seconds }).start() }
+        assertTrue(spawned.isEmpty())
+    }
+
+    @Test
+    fun anEmptyLedgerReadAfterTheStartsDeadlineRefuses() {
+        val time = TestTimeSource()
+        owner(101)
+
+        assertFailsWith<IOException> { launcher(time = time, ledger = SlowLedger(time).apply { readTakes = 1.seconds }).start() }
         assertTrue(spawned.isEmpty())
     }
 

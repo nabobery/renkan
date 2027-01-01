@@ -175,7 +175,7 @@ internal open class GuestLedger(private val configured: Path) {
     }
 
     /** Every run left in the ledger, after checking that the state holds nothing else. */
-    fun records(): List<GuestRun> {
+    open fun records(): List<GuestRun> {
         val root = root()
         val runs = mutableListOf<GuestRun>()
         Files.newDirectoryStream(root).use { entries ->
@@ -453,11 +453,12 @@ internal class MacGuestLauncher(
     private fun ownerCommand(): String = ownerCommand ?: guest.owner.toRealPath().toString().also { ownerCommand = it }
 
     override fun start(): HelperProcess {
+        val deadline = time.markNow() + limits.exitConfirm
         if (architecture != "aarch64" || host !in verified) throw IOException("The guest has not been verified on macOS $host ($architecture).")
         val ownerCommand = ownerCommand()
-        val deadline = time.markNow() + limits.exitConfirm
         return ledger.locked(deadline) {
             recover(ownerCommand, deadline)
+            if (deadline.hasPassedNow()) throw IOException("The ledger was accounted for after the start's deadline.")
             val began = time.markNow()
             val run = GuestRun(
                 "run-${UUID.randomUUID()}", clock().truncatedTo(ChronoUnit.MILLIS),
@@ -508,8 +509,8 @@ internal class MacGuestLauncher(
     }
 
     /**
-     * Accounts for every run the ledger holds by [deadline], signalling none of them. Call it while the ledger is
-     * locked.
+     * Accounts for every run the ledger holds, signalling none of them and waiting no later than [deadline] for them
+     * to be gone. Call it while the ledger is locked, and check [deadline] once it returns.
      */
     private fun recover(ownerCommand: String, deadline: TimeMark) {
         val earlier = ledger.records()
@@ -522,7 +523,6 @@ internal class MacGuestLauncher(
         }
         if (!gone) throw IOException("A guest from an earlier run may still be running.")
         earlier.forEach(ledger::remove)
-        if (deadline.hasPassedNow()) throw IOException("Earlier guest runs were accounted for after the deadline.")
     }
 
     /**
