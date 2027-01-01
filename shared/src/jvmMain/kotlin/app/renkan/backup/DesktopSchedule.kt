@@ -94,7 +94,11 @@ internal class DesktopSchedule(
      * a failure. An unfinished copy is checked instead. [report] is called as in [onForeground]. Nothing is done while
      * [selected] says the saved settings no longer name this schedule, as when another window moved or turned it off.
      */
-    suspend fun backUpNow(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
+    suspend fun backUpNow(
+        database: LibraryDatabase,
+        selected: () -> Boolean = this.selected,
+        report: (CopyResult) -> Unit = {},
+    ): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
         if (!withContext(Dispatchers.IO) { selected() }) return CopyResult.NotDue
         val result = withContext(Dispatchers.IO) {
@@ -104,7 +108,7 @@ internal class DesktopSchedule(
                 return@withContext writer.resultOf(failure)
             }
             if (closed.isCompleted) return@withContext CopyResult.NotDue
-            copy(database, schedule, scheduled = false)
+            copy(database, schedule, scheduled = false, selected)
         }
         if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
         result
@@ -114,7 +118,13 @@ internal class DesktopSchedule(
      * Writes and checks one copy of [schedule], within the heap and free space a copy needs. A copy that fails before
      * writing is reported only while [selected] says the saved settings still name this schedule, paused or not.
      */
-    private suspend fun copy(database: LibraryDatabase, schedule: DailyStatus, scheduled: Boolean, leased: () -> Unit = {}): CopyResult = try {
+    private suspend fun copy(
+        database: LibraryDatabase,
+        schedule: DailyStatus,
+        scheduled: Boolean,
+        selected: () -> Boolean = this.selected,
+        leased: () -> Unit = {},
+    ): CopyResult = try {
         capacity.reserved(memory) {
             leased()
             if (schedule.unfinished) return@reserved writer.reconcile(secret())

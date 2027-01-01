@@ -389,6 +389,32 @@ class IsolatedSourcesTest {
         assertTrue(source.ended)
     }
 
+    @Test
+    fun bindTheSystemRefusesIsPermissionDeniedAndLeavesNothingBound(): Unit = runBlocking {
+        for (registeredFirst in listOf(false, true)) {
+            val refusing = Binds(context) { service, connection, flags ->
+                if (registeredFirst) bindService(service, connection, flags)
+                throw SecurityException("refused by the test")
+            }
+            val failure = assertFailsWith<SourceFailure> { IsolatedSources(refusing, allowLoopbackHttp = true).start(start()) }
+            assertEquals(SourceProblem.PermissionDenied, failure.problem, "registered first: $registeredFirst")
+            assertTrue(refusing.held.isEmpty(), "registered first: $registeredFirst")
+        }
+        running { source -> assertEquals("ok", source.say("/plain")) }
+    }
+
+    @Test
+    fun bindTheSystemDeclinesIsUnavailableAndLeavesNothingBound(): Unit = runBlocking {
+        val declining = Binds(context) { service, connection, flags ->
+            bindService(Intent(service).setComponent(ComponentName(context, "$packageName.NoSuchService")), connection, flags)
+        }
+        val failure = assertFailsWith<SourceFailure> { IsolatedSources(declining, allowLoopbackHttp = true).start(start()) }
+        assertEquals(SourceProblem.Unavailable, failure.problem)
+        assertEquals(1, declining.released)
+        assertTrue(declining.held.isEmpty())
+        running { source -> assertEquals("ok", source.say("/plain")) }
+    }
+
     private suspend fun assertPrompt(block: suspend () -> Unit) {
         val started = TimeSource.Monotonic.markNow()
         block()
@@ -417,6 +443,34 @@ class IsolatedSourcesTest {
         }
 
         override fun unbindService(connection: ServiceConnection) = super.unbindService(connections.remove(connection) ?: connection)
+    }
+
+    /** Binds through [bind] on the real context, and keeps the connections the system registered and has not released. */
+    private class Binds(
+        base: Context,
+        private val bind: Context.(Intent, ServiceConnection, Int) -> Boolean,
+    ) : ContextWrapper(base) {
+        val held: MutableSet<ServiceConnection> = ConcurrentHashMap.newKeySet()
+
+        @Volatile
+        var released = 0
+            private set
+
+        override fun bindService(service: Intent, connection: ServiceConnection, flags: Int): Boolean {
+            val registering = object : ContextWrapper(baseContext) {
+                override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+                    held += conn
+                    return super.bindService(service, conn, flags)
+                }
+            }
+            return registering.bind(service, connection, flags)
+        }
+
+        override fun unbindService(connection: ServiceConnection) {
+            super.unbindService(connection)
+            held -= connection
+            released++
+        }
     }
 
     private companion object {
