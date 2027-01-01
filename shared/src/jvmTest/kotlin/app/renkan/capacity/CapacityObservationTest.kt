@@ -1,15 +1,20 @@
 package app.renkan.capacity
 
 import androidx.sqlite.SQLiteConnection
+import app.renkan.testing.Gate
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class CapacityObservationTest {
     @Test
@@ -49,6 +54,121 @@ class CapacityObservationTest {
             sampler.stop()
             dir.toFile().deleteRecursively()
         }
+    }
+
+    /** Answers the thread that stops the sampler with [stopping], and the sampling threads with [sampling]. */
+    private class ByThread(private val stopping: Long, private val sampling: () -> Long?) : Probe {
+        private val stopper = Thread.currentThread()
+        override val platform = "test"
+        override fun sample() = MemorySample(if (Thread.currentThread() === stopper) stopping else sampling() ?: throw IllegalStateException("withheld"))
+    }
+
+    @Test
+    fun aRunWhoseSamplerReadNoHeapGetsOneReadingForItsOverallPeakOnly() {
+        val dir = Files.createTempDirectory("capacity-no-reading")
+        val asked = CountDownLatch(1)
+        val sampler = Sampler(ByThread(stopping = 123L) { asked.countDown(); null }, dir.resolve("library.db"), dir)
+        try {
+            sampler.at("reopen")
+            sampler.start()
+            assertTrue(asked.await(5, SECONDS))
+            sampler.stop()
+            assertEquals(123L, sampler.peaks().getValue("all").javaBytes)
+            assertEquals(null, sampler.peaks()["reopen"])
+        } finally {
+            sampler.stop()
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stoppingLeavesWhatTheSamplerReadAsItWas() {
+        val dir = Files.createTempDirectory("capacity-read")
+        val read = CountDownLatch(1)
+        val sampler = Sampler(ByThread(stopping = 500L) { 123L.also { read.countDown() } }, dir.resolve("library.db"), dir)
+        try {
+            sampler.at("reopen")
+            sampler.start()
+            assertTrue(read.await(5, SECONDS))
+            sampler.stop()
+            assertEquals(123L, sampler.peaks().getValue("all").javaBytes)
+            assertEquals(123L, sampler.peaks().getValue("reopen").javaBytes)
+        } finally {
+            sampler.stop()
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stoppingWaitsForAReadingUnderWayAndKeepsIt() = stopWhileTheSamplerReads(interruptTheStop = false)
+
+    @Test
+    fun anInterruptedStopStillWaitsForTheReadingAndKeepsTheInterrupt() = stopWhileTheSamplerReads(interruptTheStop = true)
+
+    @Test
+    fun aSetupWaitThatFailsStillStopsTheSampler() {
+        assertFailsWith<InterruptedException> { stopWhileTheSamplerReads(interruptTheStop = false, interruptTheSetup = true) }
+        val left = Thread.getAllStackTraces().keys.filter { it.isAlive && it.name in setOf("capacity-sampler", "capacity-pages") }
+        assertTrue(left.isEmpty(), "sampler threads left running: ${left.map { it.name }}")
+    }
+
+    /**
+     * Stops the sampler on another thread while its reading is held, then lets the reading end. [interruptTheSetup]
+     * makes the wait for the reading fail, as an interrupt of the test does.
+     */
+    private fun stopWhileTheSamplerReads(interruptTheStop: Boolean, interruptTheSetup: Boolean = false) {
+        val dir = Files.createTempDirectory("capacity-slow-reading")
+        val reading = CountDownLatch(1)
+        val release = Gate("the sampler's reading")
+        val stopper = AtomicReference<Thread>()
+        val probe = object : Probe {
+            override val platform = "test"
+            override fun sample(): MemorySample {
+                if (Thread.currentThread() === stopper.get()) return MemorySample(500L)
+                reading.countDown()
+                release.pass(20.seconds)
+                return MemorySample(123L)
+            }
+        }
+        val sampler = Sampler(probe, dir.resolve("library.db"), dir)
+        val keptInterrupt = AtomicBoolean()
+        val stopped = CountDownLatch(1)
+        val stopping = Thread {
+            sampler.stop()
+            keptInterrupt.set(Thread.currentThread().isInterrupted)
+            stopped.countDown()
+        }
+        stopper.set(stopping)
+        var failure: Throwable? = null
+        var stopStarted = false
+        try {
+            sampler.at("reopen")
+            sampler.start()
+            if (interruptTheSetup) Thread.currentThread().interrupt()
+            assertTrue(reading.await(5, SECONDS))
+            stopping.start()
+            stopStarted = true
+            assertTrue(sampler.stopBegun.await(5, SECONDS))
+            if (interruptTheStop) stopping.interrupt()
+            // Nothing signals that stop() waits for the reading; one that gave up would count down `stopped` meanwhile.
+            assertFalse(stopped.await(300, MILLISECONDS), "stop() returned while the reading was under way")
+        } catch (thrown: Throwable) {
+            failure = thrown
+        }
+        // Each step runs whatever failed before, and its own failure comes after the first one.
+        fun cleanUp(step: () -> Unit) = try {
+            step()
+        } catch (thrown: Throwable) {
+            failure?.addSuppressed(thrown) ?: run { failure = thrown }
+        }
+        cleanUp { release.release() }
+        cleanUp { if (stopStarted) assertTrue(stopped.await(20, SECONDS), "stop() did not return once the reading ended") else sampler.stop() }
+        cleanUp { release.open() }
+        dir.toFile().deleteRecursively()
+        failure?.let { throw it }
+        assertEquals(123L, sampler.peaks().getValue("all").javaBytes)
+        assertEquals(123L, sampler.peaks().getValue("reopen").javaBytes)
+        assertEquals(interruptTheStop, keptInterrupt.get())
     }
 
     @Test
