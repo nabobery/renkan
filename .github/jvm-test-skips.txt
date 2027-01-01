@@ -1,6 +1,9 @@
 # JVM tests that skip themselves through their own assumptions, per operating system of CI's JVM test runs.
 # Required checks fails when a run skips a test this list lacks, or runs a test it lists, so the list can only
 # shrink. Each line is `<os> <class>.<test as JUnit names it> <why it skips there>`.
+linux app.renkan.source.MacGuestLiveTest.freshStartAfterTheAppWasKilledAccountsForTheEarlierGuest[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
+linux app.renkan.source.MacGuestLiveTest.realGuestIsNamedBeforeItsHelloAndItsEndIsConfirmed[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
+linux app.renkan.source.MacGuestLiveTest.restartWhileTheEarlierOwnerStillRunsEndsThatOwnerAndConfirmsItsVm[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
 linux app.renkan.source.MacKeychainKeyStoreRealTest.keyIsMissingThenKeptAndNeverReplaced[jvm] Needs macOS and -Prenkan.realKeychain=true.
 linux app.renkan.source.MacKeychainKeyStoreRealTest.lockedKeychainIsLockedWithoutAPromptAndKeepsTheKey[jvm] Needs macOS and -Prenkan.realKeychain=true.
 linux app.renkan.source.MacKeychainKeyStoreRealTest.pathWithNoKeychainIsUnavailable[jvm] Needs macOS and -Prenkan.realKeychain=true.
@@ -9,6 +12,10 @@ windows app.renkan.library.access.ChapterDropsTest.aLinkIsFollowedToWhatItLeadsT
 windows app.renkan.library.access.ChapterDropsTest.aLinkToAFileOfAnotherFormatIsRefused[jvm] NTFS has no POSIX links, permissions or named pipes.
 windows app.renkan.library.access.ChapterDropsTest.aSpecialFileIsRefused[jvm] NTFS has no POSIX links, permissions or named pipes.
 windows app.renkan.library.access.ChapterDropsTest.anUnreadableFileShowsWhatThePickerShows[jvm] NTFS has no POSIX links, permissions or named pipes.
+windows app.renkan.source.MacGuestLiveTest.freshStartAfterTheAppWasKilledAccountsForTheEarlierGuest[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
+windows app.renkan.source.MacGuestLiveTest.realGuestIsNamedBeforeItsHelloAndItsEndIsConfirmed[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
+windows app.renkan.source.MacGuestLiveTest.restartWhileTheEarlierOwnerStillRunsEndsThatOwnerAndConfirmsItsVm[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
 windows app.renkan.source.MacKeychainKeyStoreRealTest.keyIsMissingThenKeptAndNeverReplaced[jvm] Needs macOS and -Prenkan.realKeychain=true.
 windows app.renkan.source.MacKeychainKeyStoreRealTest.lockedKeychainIsLockedWithoutAPromptAndKeepsTheKey[jvm] Needs macOS and -Prenkan.realKeychain=true.
 windows app.renkan.source.MacKeychainKeyStoreRealTest.pathWithNoKeychainIsUnavailable[jvm] Needs macOS and -Prenkan.realKeychain=true.
+windows app.renkan.source.SystemProcessTableTest.processThatIsThereButCannotBeReadIsNotReportedGone[jvm] Needs fork and a POSIX zombie.

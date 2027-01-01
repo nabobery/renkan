@@ -18,7 +18,6 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -50,31 +49,45 @@ class MacGuestLiveTest {
 
     private fun launcher() = MacGuestLauncher(guest, setOf(System.getProperty("os.version")))
 
-    private fun ledger() = GuestLedger(guest.record).read()
+    private fun records() = GuestLedger(guest.state).records()
 
+    private fun gone(facts: ProcessFacts) = SystemProcessTable.observe(facts.pid).presenceOf(facts) == Presence.Gone
+
+    /**
+     * Writes one case's trials with what they ran on: the owner, kernel and root, the adapter's and this test's
+     * sources, the host, and the ID of the `run.py --live adapter` invocation that started this Gradle run.
+     */
     private fun record(name: String, trials: List<Map<String, Any?>>) {
         val out = System.getProperty("renkan.macGuestOut")?.let(::Path) ?: return
-        val hashes = mapOf("owner" to guest.owner, "kernel" to guest.kernel, "root" to guest.root)
-            .mapValues { (_, path) -> MessageDigest.getInstance("SHA-256").digest(path.readBytes()).joinToString("") { "%02x".format(it) } }
+        val invocation = requireNotNull(System.getProperty("renkan.macGuestRun")) { "Pass -Prenkan.macGuestRun with -Prenkan.macGuestOut" }
+        val hashes = mapOf("owner" to guest.owner, "kernel" to guest.kernel, "root" to guest.root).mapValues { (_, path) -> sha256(path) }
+        val sources = SOURCES.associateWith { sha256(Path(it.removePrefix("shared/"))) }
         out.createDirectories()
-        out.resolve("$name.json").writeText(json(mapOf("case" to name, "hashes" to hashes, "macOS" to System.getProperty("os.version"), "trials" to trials)))
+        out.resolve("$name.json").writeText(
+            json(
+                mapOf(
+                    "case" to name, "hashes" to hashes, "sources" to sources, "invocation" to invocation,
+                    "macOS" to System.getProperty("os.version"), "arch" to System.getProperty("os.arch"), "trials" to trials,
+                ),
+            ),
+        )
     }
 
     @Test
-    fun `a real guest is named before its hello and its end is confirmed`() = runBlocking {
+    fun realGuestIsNamedBeforeItsHelloAndItsEndIsConfirmed() = runBlocking {
         val trials = (1..5).map {
             val supervisor = HelperSupervisor(launcher())
             val started = TimeSource.Monotonic.markNow()
             val desktop = supervisor.start()
             val hello = started.elapsedNow()
-            val named = assertNotNull(ledger()?.vm)
+            val named = assertNotNull(records().single().vm)
             assertEquals(VZ_SERVICE, named.command)
             val ending = TimeSource.Monotonic.markNow()
             desktop.end()
             val confirmed = desktop.awaitExit()
             assertTrue(confirmed)
-            assertNull(SystemProcessTable.find(named.pid)?.takeIf { it == named })
-            assertNull(ledger())
+            assertTrue(gone(named))
+            assertTrue(records().isEmpty())
             assertTrue(guest.runs.listDirectoryEntries().isEmpty())
             mapOf("helloMs" to hello.inWholeMilliseconds, "endConfirmedMs" to ending.elapsedNow().inWholeMilliseconds, "confirmed" to confirmed)
         }
@@ -82,27 +95,32 @@ class MacGuestLiveTest {
     }
 
     @Test
-    fun `a fresh start after the app was killed accounts for the earlier guest`() {
+    fun freshStartAfterTheAppWasKilledAccountsForTheEarlierGuest() {
         record("appKilled", (1..5).map { crashAndRecover(killOwnerToo = false) })
         record("appAndOwnerKilled", (1..5).map { crashAndRecover(killOwnerToo = true) })
     }
 
     @Test
-    fun `a restart while the earlier owner still runs ends that owner and confirms its VM`() = runBlocking {
+    fun restartWhileTheEarlierOwnerStillRunsEndsThatOwnerAndConfirmsItsVm() = runBlocking {
         val trials = (1..5).map {
             val first = launcher().start()
             assertTrue(first.input.read() >= 0)
-            val earlier = assertNotNull(ledger())
+            val earlier = records().single()
             val started = TimeSource.Monotonic.markNow()
             val second = launcher().start()
             val recovered = started.elapsedNow()
-            val ownerGone = SystemProcessTable.find(earlier.owner!!.pid) != earlier.owner
-            val vmGone = SystemProcessTable.find(earlier.vm!!.pid) != earlier.vm
+            val ownerGone = gone(earlier.owner!!)
+            val vmGone = gone(earlier.vm!!)
             assertTrue(ownerGone && vmGone)
+            // Once the second owner has named its VM, its record changes no more.
+            assertTrue(second.input.read() >= 0)
+            val secondRecord = records().single()
             assertTrue(first.awaitExit(1.seconds))
+            val secondRecordKept = records() == listOf(secondRecord)
+            assertTrue(secondRecordKept, "The first run's end removed the second run's record")
             second.killTree()
             assertTrue(second.awaitExit(5.seconds))
-            mapOf("recoveredMs" to recovered.inWholeMilliseconds, "ownerGone" to ownerGone, "vmGone" to vmGone)
+            mapOf("recoveredMs" to recovered.inWholeMilliseconds, "ownerGone" to ownerGone, "vmGone" to vmGone, "secondRecordKept" to secondRecordKept)
         }
         record("ownerSurvivedRestart", trials)
     }
@@ -114,7 +132,7 @@ class MacGuestLiveTest {
         try {
             val ready = app.inputStream.bufferedReader().readLine()
             assertEquals("named", ready, "The app's guest was not named")
-            val earlier = assertNotNull(ledger())
+            val earlier = records().single()
             val scratch = guest.runs.resolve(earlier.directory)
             val killed = TimeSource.Monotonic.markNow()
             if (killOwnerToo) SystemProcessTable.kill(earlier.owner!!)
@@ -123,7 +141,7 @@ class MacGuestLiveTest {
             val leftScratch = scratch.resolve("scratch.img").exists()
             val next = launcher().start()
             val recovered = killed.elapsedNow()
-            assertTrue(SystemProcessTable.find(earlier.vm!!.pid) != earlier.vm)
+            assertTrue(gone(earlier.vm!!))
             assertTrue(!scratch.exists())
             next.killTree()
             assertTrue(next.awaitExit(5.seconds))
@@ -134,6 +152,17 @@ class MacGuestLiveTest {
     }
 
     companion object {
+        /** The adapter's sources and this test's, from the repository root. */
+        private val SOURCES = listOf(
+            "shared/src/jvmMain/kotlin/app/renkan/source/MacGuestLauncher.kt",
+            "shared/src/jvmMain/kotlin/app/renkan/source/ProcessTable.kt",
+            "shared/src/jvmMain/kotlin/app/renkan/source/HelperProcess.kt",
+            "shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt",
+            "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt",
+        )
+
+        private fun sha256(path: Path) = MessageDigest.getInstance("SHA-256").digest(path.readBytes()).joinToString("") { "%02x".format(it) }
+
         internal fun guestIn(build: Path, state: Path) =
             MacGuest(build.resolve("bin/owner"), build.resolve("assets/Image"), build.resolve("assets/root.img"), state)
 
@@ -148,7 +177,10 @@ class MacGuestLiveTest {
     }
 }
 
-/** Plays the app for [MacGuestLiveTest]: starts one guest, says "named" once its VM is named, then waits to be killed. */
+/**
+ * Plays the app for [MacGuestLiveTest]: starts one guest, says "named" once its VM is named, then blocks reading its
+ * input, which the test holds open until it kills this process.
+ */
 object MacGuestCrashApp {
     @JvmStatic
     fun main(args: Array<String>) {
@@ -162,6 +194,6 @@ object MacGuestCrashApp {
         if (process.input.read() < 0) exitProcess(3)
         println("named")
         System.out.flush()
-        Thread.sleep(Long.MAX_VALUE)
+        while (System.`in`.read() >= 0) continue
     }
 }

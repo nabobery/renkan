@@ -274,6 +274,7 @@ providers.gradleProperty("renkan.macGuest").orNull?.let { build ->
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
         systemProperty("renkan.macGuest", build)
         providers.gradleProperty("renkan.macGuestOut").orNull?.let { systemProperty("renkan.macGuestOut", it) }
+        providers.gradleProperty("renkan.macGuestRun").orNull?.let { systemProperty("renkan.macGuestRun", it) }
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }
