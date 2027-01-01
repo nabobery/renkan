@@ -103,14 +103,18 @@ class AidokuExportSampleTest {
         }
 
         val chapters = snapshot.chapters!!
-        assertEquals(listOf("/c/extra", "/c/2", "/c/1.5", "/c/1", "/h/1", "/o/1"), chapters.map { it.key })
+        val favourite = key("/series/favourite")
+        val chapterSeries = listOf(favourite, favourite, favourite, favourite, key("/series/hiatus"), key("/series/history-only"))
+        assertEquals(chapterSeries.zip(listOf("/c/extra", "/c/2", "/c/1.5", "/c/1", "/h/1", "/o/1")), chapters.map { it.series to it.key })
         assertEquals(listOf(0L, 1L, 2L, 3L, 0L, 0L), chapters.map { it.order })
         assertEquals(listOf(null, 2f, 1.5f, 1f, null, null), chapters.map { it.number })
         assertEquals(listOf("Extra", "Chapter 2", "Chapter 1.5", "Chapter 1", "One", "Seen"), chapters.map { it.title })
         assertTrue(chapters.all { it.language == "" && it.volume == null && it.uploadedAt == null && it.address == null })
 
-        val history = snapshot.history!!.associateBy { it.chapterKey }
-        assertEquals(setOf("/c/extra", "/c/2", "/c/1", "/o/1"), history.keys)
+        val histories = snapshot.history!!
+        val historySeries = listOf(favourite, favourite, favourite, key("/series/history-only"))
+        assertEquals(historySeries.zip(listOf("/c/extra", "/c/2", "/c/1", "/o/1")), histories.map { it.series to it.chapterKey })
+        val history = histories.associateBy { it.chapterKey }
         val first = history.getValue("/c/1")
         assertTrue(first.isCompleted)
         assertEquals(ImportedPage(20, PageBase.Unknown), first.progress)
@@ -122,6 +126,7 @@ class AidokuExportSampleTest {
         val beyond = history.getValue("/c/extra")
         assertFalse(beyond.isCompleted)
         assertNull(beyond.progress)
+        assertNull(beyond.lastReadAt.epochMilliseconds)
         val outside = history.getValue("/o/1")
         assertTrue(outside.isCompleted)
         assertEquals(ImportedPage(1, PageBase.Unknown), outside.progress)
