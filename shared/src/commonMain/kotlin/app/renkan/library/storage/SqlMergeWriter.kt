@@ -30,13 +30,14 @@ internal class SqlMergeWriter(
         // Once the transaction may write, it runs to its end.
         val budget = MergeBudget(reviewed.limits) {}
         val facts = library.merges(budget).use { reviewed.recheck(it, budget) } ?: throw MergeStaleException()
-        val rows = SqlImportRows(connection, requireActive, library, attempt.collection)
-        if (reviewed.isSeparate) rows.storeCollection(attempt.format)
-        MergeApplication(rows, attempt.collection, facts, reviewed.effects).run {
-            store()
-            verify(reviewed.counts)
+        SqlImportRows(connection, requireActive, library, attempt.collection).use { rows ->
+            if (reviewed.isSeparate) rows.storeCollection(attempt.format)
+            MergeApplication(rows, attempt.collection, facts, reviewed.effects).run {
+                store()
+                verify(reviewed.counts)
+            }
+            rows.storeReceipt(attempt, reviewed.counts, at)
         }
-        rows.storeReceipt(attempt, reviewed.counts, at)
         val stored = checkNotNull(library.imports.receipt(attempt.id))
         check(stored == ImportReceipt(attempt, Instant.fromEpochMilliseconds(at.toEpochMilliseconds()), reviewed.counts)) { "The library didn't keep the receipt of the merge." }
         stored

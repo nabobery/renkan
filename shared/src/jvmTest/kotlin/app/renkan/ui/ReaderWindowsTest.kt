@@ -3,6 +3,7 @@ package app.renkan.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +42,11 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.ReaderHandle
+import app.renkan.library.NotificationStatus
 import app.renkan.library.SettingsController
+import app.renkan.library.SetupController
+import app.renkan.library.SetupState
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
@@ -979,6 +984,55 @@ class ReaderWindowsTest {
             assertEquals(listOf(handle), library.readers.value)
             onAllNodes(hasTestTag(id)).fetchSemanticsNodes().let { assertEquals(1, it.size) }
         }
+    }
+
+    @Test
+    fun minimizingAReaderWindowGivesBackItsPixelsUntilItIsRestored() = windowedLibrary { library, windows, chapter ->
+        runComposeUiTest {
+            setContent { ReaderWindows(library, windows, onQuit = {}) { window, content -> Box(Modifier.size(400.dp, 600.dp).testTag(window.id)) { content() } } }
+            library.openChapter(chapter)
+            waitUntil(timeoutMillis = 10_000) { library.readers.value.singleOrNull()?.reader?.value != null }
+            val handle = library.readers.value.single()
+            val reader = assertNotNull(handle.reader.value)
+            val id = windows.idOf(handle)
+            fun tiles() = (reader.view.value as? ReaderView.Showing)?.pages?.sumOf { it.tiles.size } ?: 0
+            waitUntil(timeoutMillis = 10_000) { tiles() > 0 }
+            windows.minimized(id, true)
+            waitUntil(timeoutMillis = 10_000) { tiles() == 0 }
+            windows.minimized(id, false)
+            waitUntil(timeoutMillis = 10_000) { tiles() > 0 }
+        }
+    }
+
+    @Test
+    fun aReaderWindowKeepsTheWelcomeFromCoveringTheLibraryWindow() = windowedLibrary { library, windows, chapter ->
+        val setup = SetupController(library::openDatabase, CoroutineScope(Dispatchers.Default))
+        val notifications = SetupNotifications(
+            setup, NotificationStatus.NotApplicable, permissionMissing = false,
+            canRequest = { false }, launch = {}, onOpenNotificationSettings = {},
+        )
+        runComposeUiTest {
+            setContent {
+                Column {
+                    CompositionLocalProvider(LocalSetupNotifications provides notifications) {
+                        Box(Modifier.size(600.dp, 600.dp)) { RenkanApp(library, libraryQuestions = false, readerWindowOpen = windows.readerWindowOpen()) }
+                    }
+                    ReaderWindows(library, windows, onQuit = {}) { window, content -> Box(Modifier.size(400.dp, 600.dp).testTag(window.id)) { content() } }
+                }
+            }
+            waitUntil(timeoutMillis = 10_000) { onAllNodes(hasText("Welcome to Renkan")).fetchSemanticsNodes().isNotEmpty() }
+            library.openChapter(chapter)
+            waitUntil(timeoutMillis = 10_000) { library.readers.value.isNotEmpty() }
+            waitForIdle()
+            onAllNodes(hasText("Welcome to Renkan")).assertCountEquals(0)
+            assertNull(library.reader.value, "The chapter opened in the library window instead of its own.")
+            assertEquals(SetupState.Bypassed, setup.state.value)
+            library.readers.value.single().close()
+            waitUntil(timeoutMillis = 10_000) { library.readers.value.isEmpty() }
+            waitForIdle()
+            onAllNodes(hasText("Welcome to Renkan")).assertCountEquals(0)
+        }
+        assertFalse(library.openDatabase().read { it.settings[DeviceSetting.SetupCompleted] }, "Setting the welcome aside for a reader window finished setup.")
     }
 
     private suspend fun progressAfterClosing(library: LibraryController, chapter: ChapterId) = run {

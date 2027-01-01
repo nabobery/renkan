@@ -1,9 +1,5 @@
 package app.renkan.library.storage
 
-import androidx.sqlite.SQLiteConnection
-import androidx.sqlite.SQLiteDriver
-import androidx.sqlite.SQLiteStatement
-import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.backup.K
 import app.renkan.backup.MergeCheck
 import app.renkan.backup.MergeItem
@@ -19,82 +15,17 @@ import app.renkan.backup.float
 import app.renkan.backup.komikku
 import app.renkan.backup.series
 import app.renkan.backup.source
-import app.renkan.catalog.PackageFormat
 import app.renkan.source.SourceFixture.addSource
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 
 /** Which statements a merge runs, in what order, and what cancelling its caller does. */
 class MergeStatementTest {
-    /** Calls [after] when a statement has made a step. */
-    private class WatchingDriver : SQLiteDriver {
-        val prepared = ArrayList<String>()
-
-        /** Every execution in order, also when one statement runs more than once. Further rows of one execution don't count. */
-        val executed = ArrayList<String>()
-        var open = 0
-
-        @Volatile var after: (sql: String) -> Unit = {}
-
-        override fun open(fileName: String): SQLiteConnection {
-            val db = BundledSQLiteDriver().open(fileName)
-            return object : SQLiteConnection by db {
-                override fun prepare(sql: String): SQLiteStatement {
-                    val statement = db.prepare(sql)
-                    // Every write of the library settles source connections before its commit.
-                    if (!sql.trim().startsWith(SETTLEMENT)) prepared.add(sql.trim())
-                    open++
-                    return object : SQLiteStatement by statement {
-                        private var hasMoreRows = false
-
-                        override fun step(): Boolean {
-                            if (!hasMoreRows) executed.add(sql.trim())
-                            hasMoreRows = false
-                            hasMoreRows = statement.step()
-                            after(sql)
-                            return hasMoreRows
-                        }
-
-                        override fun reset() {
-                            hasMoreRows = false
-                            statement.reset()
-                        }
-
-                        override fun close() {
-                            open--
-                            statement.close()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun watching(path: String, body: suspend (WatchingDriver, LibraryDatabase) -> Unit) {
-        val driver = WatchingDriver()
-        val db = LibraryDatabase.open(path, driver, PackageFormat.Apk)
-        try {
-            driver.prepared.clear()
-            body(driver, db)
-            driver.after = {}
-            assertEquals(0, driver.open)
-        } finally {
-            db.close()
-        }
-    }
-
     /** Requires exactly one execution for each of [starts], in that order. */
     private fun assertExecuted(starts: List<String>, executed: List<String>) {
         assertEquals(starts.size, executed.size, "$executed")
@@ -152,17 +83,26 @@ class MergeStatementTest {
         }
     }
 
-    /** Runs [work] and cancels it once a statement with [query] has made a step. */
-    private suspend fun <T> cancelledAt(driver: WatchingDriver, query: String, work: suspend () -> T) = coroutineScope {
-        lateinit var job: Job
-        var isMet = false
-        driver.after = { if (query in it && !isMet) { isMet = true; job.cancel() } }
-        val working = async(Dispatchers.IO, start = CoroutineStart.LAZY) { work() }
-        job = working
-        assertFailsWith<CancellationException> { working.await() }
-        working.join()
-        assertTrue(isMet, query)
-        driver.after = {}
+    @Test
+    fun eachChangeOfAMergeIsPreparedOnceHoweverManyRowsItWrites() = libraryTest { path ->
+        seed(path) { series(7, "s") { chapter("a") }; series(8, "t") { chapter("a") } }
+        val contents = komikku {
+            series(7, "s") { for (i in 1..20) chapter("s$i"); chapter("a") }
+            series(8, "t") { for (i in 1..20) chapter("t$i"); chapter("a") }
+            series(9, "u") { text(7, "g"); text(7, "h"); for (i in 1..20) chapter("u$i") }
+        }
+        val merge = reviewed(path, contents, consenting(T))
+        watching(path) { driver, db ->
+            db.writeMerge(merge, mergedAt)
+            assertEquals(60, driver.executed.count { it.startsWith(CHAPTER_INSERT) })
+            assertEquals(60, driver.executed.count { it.startsWith(IMPORTED_CHAPTER_INSERT) })
+            val changes = driver.prepared.filter { it.endsWith(" RETURNING 1") }
+            assertEquals(1, changes.count { it.startsWith(CHAPTER_INSERT) })
+            assertEquals(1, changes.count { it.startsWith(IMPORTED_CHAPTER_INSERT) })
+            assertEquals(changes.distinct(), changes)
+        }
+        val stored = "SELECT e.series_key, count(*) FROM imported_chapter c JOIN imported_edition e ON e.edition_id = c.edition_id GROUP BY 1 ORDER BY 1"
+        assertEquals(listOf("s|21", "t|21", "u|20"), query(path, stored))
     }
 
     @Test
@@ -247,7 +187,6 @@ class MergeStatementTest {
     }
 
     private companion object {
-        const val SETTLEMENT = "UPDATE source_instance AS i SET"
         const val CHAPTERS_OF_A_TITLE = "i.generation, p.generation, "
     }
 }

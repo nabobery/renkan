@@ -185,9 +185,10 @@ class SourcesScreenTest {
             calls += "delete ${search.name}"
         }
 
-        override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
+        override suspend fun cover(source: SourceInstanceId, address: String, from: Long?, visit: Long): ImageBitmap? {
             covers += address
             coversFrom += from
+            coversVisit += visit
             if (!coverAvailable(source, address)) return null
             return ImageBitmap(2, 3).also { cover -> coverColors[address]?.let { color -> Canvas(cover).drawRect(0f, 0f, 2f, 3f, Paint().apply { this.color = color }) } }
         }
@@ -196,17 +197,18 @@ class SourcesScreenTest {
         val coverColors = mutableMapOf<String, Color>()
         val covers = mutableListOf<String>()
         val coversFrom = mutableListOf<Long?>()
+        val coversVisit = mutableListOf<Long>()
 
         override fun more() {
             calls += "more"
         }
 
-        override fun open(title: ListedTitle?) {
+        override fun open(title: ListedTitle?, visit: Long) {
             calls += "open ${title?.key}"
             state.update { it.copy(browsing = it.browsing?.copy(opened = title?.let(::OpenedTitle))?.takeUnless { browsing -> browsing.titleOnly && title == null }) }
         }
 
-        override fun retry() {
+        override fun retry(visit: Long) {
             calls += "retry"
         }
 
@@ -1410,6 +1412,32 @@ class SourcesScreenTest {
         onNodeWithText("Seed").assertIsDisplayed()
         assertFalse(showsCover(Color.Magenta))
         assertEquals(listOf(ready.id, work.id), asked)
+    }
+
+    @Test
+    fun anotherVisitAsksForTheCoverAtTheSameAddressAgain() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
+        val listing = Browsing(ready.id, connection = ready.connection, titles = listOf(seed.copy(cover = "/same")), visit = 1)
+        sources.coverColors["/same"] = Color.Magenta
+        sources.state.update { it.copy(browsing = listing) }
+        onNodeWithText("Seed").assertIsDisplayed()
+        assertTrue(showsCover(Color.Magenta))
+        // The source asks as another account now, whose image at the same address may be another.
+        sources.coverColors["/same"] = Color.Cyan
+        sources.state.update { it.copy(browsing = listing.copy(visit = 2)) }
+        onNodeWithText("Seed").assertIsDisplayed()
+        assertTrue(showsCover(Color.Cyan))
+        assertFalse(showsCover(Color.Magenta))
+        assertEquals(listOf(1L, 2L), sources.coversVisit)
+    }
+
+    @Test
+    fun anotherVisitOfTheSameSourceStartsWithNothingTyped() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
+        sources.state.update { it.copy(browsing = Browsing(ready.id, connection = ready.connection, visit = 1)) }
+        onNodeWithText("Search this source").performTextInput("secret")
+        onNodeWithText("secret").assertIsDisplayed()
+        sources.state.update { it.copy(browsing = Browsing(ready.id, connection = ready.connection, visit = 2)) }
+        onNodeWithText("Search this source").assertIsDisplayed()
+        onNodeWithText("secret").assertDoesNotExist()
     }
 
     @Test

@@ -154,6 +154,9 @@ class DesktopWindows internal constructor(
         onForeground()
     }
 
+    /** Whether the window [id] is minimized, now and whenever that changes. */
+    internal fun minimizedNow(id: String): Flow<Boolean> = minimizedWindows.map { it[id] == true }.distinctUntilChanged()
+
     internal fun minimized(id: String, minimized: Boolean) {
         minimizedWindows.update { if (id == LIBRARY || id in it) it + (id to minimized) else it }
     }
@@ -243,6 +246,10 @@ class DesktopWindows internal constructor(
     }
 }
 
+/** Whether any reader window is open, or opening, which [RenkanApp] counts as an open chapter in the library window. */
+@Composable
+fun DesktopWindows.readerWindowOpen(): Boolean = readers.collectAsState().value.isNotEmpty()
+
 /** A reader's window: its [id], which stays the same while it reads, the [title] it shows and what its window controls do. */
 internal class ReaderWindow(val id: String, val title: String, val onCloseRequest: () -> Unit, val onShowLibrary: () -> Unit)
 
@@ -256,7 +263,7 @@ internal fun readerWindowTitle(edition: LibraryEdition?, reader: ChapterReader):
 
 /**
  * A window for each open reader of [windows], each in [frame] and with its own saved state, which
- * closes with its reader. Closing the window closes its reader as the library does, keeping only its
+ * closes with its reader. A minimized window's reader keeps no decoded pixels until it is restored. Closing the window closes its reader as the library does, keeping only its
  * settled place, and Back also shows the library. A question the library asks during a rescan or
  * relink started from an open reader window shows in that window. Any other question belongs to the
  * library window, which shows again for it while hidden. [onQuit] runs once nothing is left open:
@@ -308,6 +315,8 @@ internal fun ReaderWindows(library: LocalLibrary, windows: DesktopWindows, onQui
             val unlisted = handle.unlisted.collectAsState().value
             val again = handle.downloadAgain.collectAsState().value
             if (reader != null) {
+                // A minimized window shows nothing, so its reader gives back its pixels until the window is restored.
+                LaunchedEffect(reader, id) { windows.minimizedNow(id).collect(reader::setHidden) }
                 val rows = remember(state, unlisted) { state.copy(unlisted = unlisted) }
                 val window = ReaderWindow(
                     id = id,

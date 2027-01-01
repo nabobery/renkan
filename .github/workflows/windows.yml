@@ -1,53 +1,44 @@
 name: Windows
 
+# CI calls this workflow when a change needs it, and it can be started by hand from the Actions tab.
 on:
-  pull_request:
-    paths:
-      - .github/scripts/RenkanWindows.psm1
-      - .github/scripts/check_library_upgrade.py
-      - .github/workflows/windows.yml
-      - desktopApp/**
-      - gradle/**
-      - gradle.properties
-      - gradlew.bat
-      - '*.gradle.kts'
-      - shared/**
-  push:
-    branches: [main]
-    paths:
-      - .github/scripts/RenkanWindows.psm1
-      - .github/scripts/check_library_upgrade.py
-      - .github/workflows/windows.yml
-      - desktopApp/**
-      - gradle/**
-      - gradle.properties
-      - gradlew.bat
-      - '*.gradle.kts'
-      - shared/**
+  workflow_call:
+    secrets:
+      GRADLE_ENCRYPTION_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  desktop:
-    name: Windows package and launch
+  tests:
+    name: JVM tests (${{ matrix.shard }})
     runs-on: windows-2025
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first shard runs the classes the file lists, the second every other class, new ones included.
+        include:
+          - shard: 1 of 2
+            classes: -Prenkan.jvmTestOnly=.github/windows-jvm-test-shard.txt
+            results: jvm-test-results-windows-1
+          - shard: 2 of 2
+            classes: -Prenkan.jvmTestExcept=.github/windows-jvm-test-shard.txt
+            results: jvm-test-results-windows-2
     env:
-      # The first MSI, then the upgrade. They differ only in version.
-      FIRST_VERSION: 1.0.0
-      UPGRADE_VERSION: 1.0.1
-      PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 20
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Note the start time
+        run: '"JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -61,14 +52,80 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-provider: basic
+          cache-provider: enhanced
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
           validate-wrappers: true
 
-      - name: Test, package the first MSI and write a library to upgrade
+      - name: Run the shared JVM tests
+        env:
+          # Temporary files, the tests' included, go on the runner's D: drive with the workspace instead of C:.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          CLASSES: ${{ matrix.classes }}
+        run: |
+          ./gradlew.bat --console=plain $env:CLASSES :shared:jvmTest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.results }}
+          overwrite: true
+          path: shared/build/test-results/jvmTest/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Report failed tests and time
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          $started = if ($env:JOB_STARTED) { @('--started', $env:JOB_STARTED) } else { @() }
+          python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES @started shared/build/test-results/jvmTest
+
+  desktop:
+    name: Windows package and launch
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      # The first MSI, then the upgrade. They differ only in version.
+      FIRST_VERSION: 1.0.0
+      UPGRADE_VERSION: 1.0.1
+      PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Note the start time
+        run: '"JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+
+      - name: Check out
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: enhanced
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          validate-wrappers: true
+
+      - name: Package the first MSI and write a library to upgrade
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'renkan'
           ./gradlew.bat --console=plain "-Prenkan.packageVersion=$env:FIRST_VERSION" "-Prenkan.upgradeFixture=$work\library-v23.db" `
-            :shared:jvmTest :desktopApp:packageMsi :shared:writeLibraryUpgradeFixture
+            :desktopApp:packageMsi :shared:writeLibraryUpgradeFixture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $msi = @(Get-ChildItem desktopApp/build/compose/binaries/main/msi -Filter *.msi)
           if ($msi.Count -ne 1) { throw "Packaging produced $($msi.Count) MSIs, not 1" }
@@ -192,19 +249,12 @@ jobs:
             "Installed $env:FIRST_VERSION for the current user in ``$(Get-RenkanInstallDirectory)`` with a Start menu shortcut, opened a new library, then a version 23 library, installed $env:UPGRADE_VERSION over it as the only Renkan installed, opened the library again from the Start menu and uninstalled, which removed the app and its shortcut and left the library unchanged."
           ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Upload test reports
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-reports
-          path: shared/build/test-results/**/*.xml
-          retention-days: 7
-
       - name: Upload packaging logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packaging-logs
+          overwrite: true
           path: desktopApp/build/compose/logs/**
           if-no-files-found: ignore
           retention-days: 7
@@ -214,9 +264,16 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-upgrade
+          overwrite: true
           path: |
             ${{ runner.temp }}/renkan/*.log
             ${{ runner.temp }}/renkan/*.png
             ${{ runner.temp }}/renkan/*.json
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Report the time
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          $started = if ($env:JOB_STARTED) { @('--started', $env:JOB_STARTED) } else { @() }
+          python .github/scripts/report_tests.py --budget-minutes $env:TIME_BUDGET_MINUTES @started

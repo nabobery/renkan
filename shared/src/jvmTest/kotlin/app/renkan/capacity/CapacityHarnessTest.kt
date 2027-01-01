@@ -17,6 +17,8 @@ import app.renkan.backup.RestoreFrame
 import app.renkan.backup.RestoreStatus
 import app.renkan.backup.RestoreStep
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.ReadingStateResetException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -25,6 +27,7 @@ import kotlin.io.path.createDirectories
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.awaitCancellation
@@ -146,8 +149,9 @@ class CapacityHarnessTest {
         val result = runCapacity(config(Scenario.Restore, database), DesktopProbe(), documents)
         assertReported(
             result,
-            TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.PostCommitPublication, TimingNames.FirstListing,
-            TimingNames.BookmarkRelist, TimingNames.Rescan, TimingNames.Reopen, TimingNames.Integrity, TimingNames.ForeignKeys,
+            TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.ReadingPlaceSave, TimingNames.PostCommitPublication,
+            TimingNames.FirstListing, TimingNames.BookmarkRelist, TimingNames.Rescan, TimingNames.Reopen, TimingNames.Integrity,
+            TimingNames.ForeignKeys,
         )
         assertFalse("sqliteProfile" in topLevelKeys(result.toJsonLine()))
         assertEquals("imported", result.outcome)
@@ -160,8 +164,20 @@ class CapacityHarnessTest {
         // Both requests asked for during the write began inside it, before its commit.
         assertEquals(true, result.checks["saveStartedInWrite"], "the save began outside the write")
         assertEquals(true, result.checks["listingStartedInWrite"], "the listing began outside the write")
+        // The reader's own save waits behind the restore too, and then finds no chapter in the empty library.
+        assertEquals(true, result.checks["placeStartedInWrite"], "the reading-place save began outside the write")
+        assertEquals(true, result.checks["placeFoundNoChapter"], "the reading-place save found a chapter to save")
         assertTrue(result.timings.getValue(TimingNames.PostCommitPublication) > 0, "the listing waited for nothing")
         assertTrue(!result.toJsonLine().contains(database.parent.toString()), "The result names a path")
+    }
+
+    @Test
+    fun onlyTheLibrarysRefusalOfAPlaceWithNoChapterCountsAsExpected() = runBlocking {
+        assertEquals(true, placeSaveOutcome {})
+        assertEquals(false, placeSaveOutcome { throw LibraryStaleStateException("The chapter has no pages.") })
+        assertNull(placeSaveOutcome { throw ReadingStateResetException("The chapter's reading state was started over.") })
+        assertNull(placeSaveOutcome { throw IOException() })
+        assertNull(placeSaveOutcome { throw IllegalStateException() })
     }
 
     @Test
@@ -195,10 +211,12 @@ class CapacityHarnessTest {
         val result = runCapacity(config(Scenario.Merge, directory("merge").resolve("library.db")), DesktopProbe(), documents, localChapters)
         assertReported(
             result,
-            TimingNames.ImportWrite, TimingNames.FirstListing, TimingNames.MixedRescan, TimingNames.ControlRescan,
-            TimingNames.ControlSetup, TimingNames.LocalChapters, TimingNames.Reopen, TimingNames.Integrity,
+            TimingNames.ImportWrite, TimingNames.ReadingPlaceSave, TimingNames.FirstListing, TimingNames.MixedRescan,
+            TimingNames.ControlRescan, TimingNames.ControlSetup, TimingNames.LocalChapters, TimingNames.Reopen, TimingNames.Integrity,
         )
         assertEquals("merged", result.outcome)
+        assertEquals(true, result.checks["placeStartedInWrite"], "the reading-place save began outside the merge's write")
+        assertEquals(true, result.checks["placeSaved"], "the reading-place save didn't store the place")
         assertEquals(100, result.found.localChapters)
         assertEquals(20, result.found.searches)
         assertEquals(result.expected, result.found)
