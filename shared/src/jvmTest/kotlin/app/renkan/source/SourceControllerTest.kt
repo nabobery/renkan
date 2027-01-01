@@ -63,6 +63,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -73,6 +75,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -2498,16 +2501,44 @@ class SourceControllerTest {
         return edition
     }
 
+    /**
+     * Counts the controller's tasks that run now. A read that ends while its caller still runs hands its result back
+     * without a dispatch, so a test that holds that dispatch waits on the library's thread until none runs.
+     */
+    private class RunningTasks {
+        private val lock = ReentrantLock()
+        private val none = lock.newCondition()
+        private var running = 0
+
+        fun counted(block: Runnable) = Runnable {
+            lock.withLock { running++ }
+            try {
+                block.run()
+            } finally {
+                lock.withLock { if (--running == 0) none.signalAll() }
+            }
+        }
+
+        fun awaitNone() = lock.withLock {
+            var left = 20.seconds.inWholeNanoseconds
+            while (running > 0) {
+                check(left > 0) { "The controller's tasks kept running." }
+                left = none.awaitNanos(left)
+            }
+        }
+    }
+
     @Test
     fun decliningWhileAddingCannotRestoreMatchesAfterTheAdd() {
         val driver = RestoreDriver()
         val held = CountingDispatcher()
+        val tasks = RunningTasks()
         val dispatcher = object : CoroutineDispatcher() {
             @Volatile var restoring: Job? = null
 
             override fun dispatch(context: CoroutineContext, block: Runnable) {
                 val target = if (context[Job] === restoring) held else Dispatchers.Default
-                target.dispatch(context, block)
+                target.dispatch(context, tasks.counted(block))
             }
         }
         sourcesTest(driver = driver, dispatcher = dispatcher) {
@@ -2524,6 +2555,8 @@ class SourceControllerTest {
             // Pause only the restore after reading the match and its collection, so Add can commit first.
             driver.beforeReceipt = {
                 if (reads.incrementAndGet() == 2) {
+                    // The restore suspended for this read, so it comes back to the controller through `held`.
+                    tasks.awaitNone()
                     dispatcher.restoring = sources.privateField("opening") as Job
                 }
             }
@@ -2874,10 +2907,11 @@ class SourceControllerTest {
         // The library's thread once the read committed: what it hands back to the controller next waits here.
         val committedOn = AtomicReference<Thread?>()
         val heldBack = CompletableDeferred<Pair<CoroutineContext, Runnable>>()
+        val tasks = RunningTasks()
         val dispatcher = object : CoroutineDispatcher() {
             override fun dispatch(context: CoroutineContext, block: Runnable) {
                 val holding = committedOn.compareAndSet(Thread.currentThread(), null) && heldBack.complete(context to block)
-                if (!holding) Dispatchers.Default.dispatch(context, block)
+                if (!holding) Dispatchers.Default.dispatch(context, tasks.counted(block))
             }
         }
         val driver = object : SQLiteDriver {
@@ -2893,6 +2927,8 @@ class SourceControllerTest {
                         readingChapters = false
                         return object : SQLiteStatement by statement {
                             override fun step() = statement.step().also {
+                                // The caller suspended for this read, so its result comes back through a dispatch.
+                                tasks.awaitNone()
                                 committedOn.set(Thread.currentThread())
                                 counted.complete(Unit)
                             }

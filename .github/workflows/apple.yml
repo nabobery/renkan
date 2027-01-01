@@ -1,57 +1,33 @@
 name: Apple
 
+# CI calls this workflow when a change needs it, and it can be started by hand from the Actions tab.
 on:
-  pull_request:
-    paths:
-      - .github/workflows/apple.yml
-      - gradle/**
-      - gradle.properties
-      - gradlew
-      - '*.gradle.kts'
-      - iosApp/**
-      - shared/**
-      - '!shared/src/androidDeviceTest/**'
-      - '!shared/src/androidHostTest/**'
-      - '!shared/src/androidMain/**'
-      - '!shared/src/capacityTest/**'
-      - '!shared/src/jvmAndAndroidMain/**'
-      - '!shared/src/jvmAndAndroidTest/**'
-      - '!shared/src/jvmMain/**'
-      - '!shared/src/jvmTest/**'
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/apple.yml
-      - gradle/**
-      - gradle.properties
-      - gradlew
-      - '*.gradle.kts'
-      - iosApp/**
-      - shared/**
-      - '!shared/src/androidDeviceTest/**'
-      - '!shared/src/androidHostTest/**'
-      - '!shared/src/androidMain/**'
-      - '!shared/src/capacityTest/**'
-      - '!shared/src/jvmAndAndroidMain/**'
-      - '!shared/src/jvmAndAndroidTest/**'
-      - '!shared/src/jvmMain/**'
-      - '!shared/src/jvmTest/**'
+  workflow_call:
+    secrets:
+      GRADLE_ENCRYPTION_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ios:
     name: iOS simulator build and test
     runs-on: macos-26
     timeout-minutes: 45
+    env:
+      # A fixed name, rather than the simulator's new UDID, keeps the Gradle properties the same from run to run,
+      # so the configuration cache can be reused.
+      SIMULATOR: renkan-ci
+      # Reported in the job summary, never enforced.
+      TIME_BUDGET_MINUTES: 20
     steps:
+      - name: Note the start time
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -113,11 +89,21 @@ jobs:
           print(runtime["identifier"], iphone["identifier"])
           ')
           echo "Creating $device_type on $runtime"
-          udid=$(xcrun simctl create renkan-ci "$device_type" "$runtime")
+          if xcrun simctl list devices | grep -q "^ *$SIMULATOR ("; then
+            echo "::error::A simulator named $SIMULATOR exists already"
+            exit 1
+          fi
+          udid=$(xcrun simctl create "$SIMULATOR" "$device_type" "$runtime")
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
 
+      # Kotlin/Native links with 4 threads by default, more than the runner's processors.
+      - name: Give Kotlin/Native one thread per processor
+        run: |
+          mkdir -p ~/.gradle
+          echo "kotlin.native.parallelThreads=$(sysctl -n hw.ncpu)" >> ~/.gradle/gradle.properties
+
       - name: Run the shared tests on Kotlin/Native
-        run: ./gradlew --console=plain :shared:iosSimulatorArm64Test -Prenkan.iosSimulator=${{ steps.simulator.outputs.udid }}
+        run: ./gradlew --console=plain :shared:iosSimulatorArm64Test "-Prenkan.iosSimulator=$SIMULATOR"
 
       - name: Build the iOS app
         run: >-
@@ -151,3 +137,19 @@ jobs:
             exit 1
           fi
           echo "Renkan is still running 15 seconds after launch"
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-apple
+          overwrite: true
+          path: shared/build/test-results/iosSimulatorArm64Test/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Report failed tests and time
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: >-
+          python3 .github/scripts/report_tests.py --budget-minutes "$TIME_BUDGET_MINUTES" ${JOB_STARTED:+--started "$JOB_STARTED"}
+          shared/build/test-results/iosSimulatorArm64Test

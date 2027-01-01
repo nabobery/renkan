@@ -28,7 +28,8 @@ for what to write instead.
   check_test_waits.py --base-ref REF      Also checks that the baseline lists nothing the baseline at REF does not.
   check_test_waits.py --github-event      As --base-ref, with the base chosen from the GitHub Actions event:
                                           a pull request's merge commit is compared with its first parent, the
-                                          base branch; a push with the commit the branch held before it. When
+                                          base branch; a merge queue group with the commit of the branch it
+                                          merges into; a push with the commit the branch held before it. When
                                           that commit cannot be read, as after a force push or for a new branch,
                                           the push is compared with where it left the default branch, and the
                                           check fails when the push is on the default branch itself, since
@@ -597,6 +598,12 @@ def base_ref_for_event(root, event_name, event):
     """The commit whose baseline the tree's may only lose lines from, for a GitHub Actions [event_name] and [event]."""
     if event_name in ("pull_request", "pull_request_target"):
         return "HEAD^1"
+    if event_name == "merge_group":
+        # A queued group holds every pull request ahead of it in the queue, on top of the branch it merges into.
+        base = (event.get("merge_group") or {}).get("base_sha") or ""
+        if not base or git(root, "cat-file", "-e", f"{base}^{{commit}}").returncode != 0:
+            raise SystemExit(f"The merge group's base commit ({base or 'none'}) cannot be read.")
+        return base
     if event_name != "push":
         raise SystemExit(f"No commit to compare the waits baseline with for a {event_name} event.")
     before = event.get("before") or ""

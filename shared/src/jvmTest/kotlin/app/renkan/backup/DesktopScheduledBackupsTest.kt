@@ -14,11 +14,14 @@ import app.renkan.library.storage.singleChapterEdition
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ResourceBudget
+import app.renkan.testing.Gate
 import app.renkan.ui.text
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.util.Properties
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,6 +34,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -45,6 +49,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 
 private const val DAY = 86_400_000L
@@ -84,6 +90,8 @@ class DesktopScheduledBackupsTest {
         retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
         documents: LocalDocuments = PathDocuments(),
         sleep: suspend (Long) -> Unit = { delay(it) },
+        val channels: LockChannels = LockChannels(),
+        openSettings: (Path) -> java.io.InputStream = { Files.newInputStream(it) },
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -98,9 +106,15 @@ class DesktopScheduledBackupsTest {
 
         @Volatile var picked: Path? = null
         val backups = if (free == null) {
-            DesktopScheduledBackups(library, data, memory, backupScope, { picked }, capacity, clock, format = { "at $it" }, retryAfter = retryAfter, sleep = sleep)
+            DesktopScheduledBackups(
+                library, data, memory, backupScope, { picked }, capacity, clock, format = { "at $it" }, retryAfter = retryAfter, sleep = sleep,
+                openSettingsLock = channels::open, openSettings = openSettings,
+            )
         } else {
-            DesktopScheduledBackups(library, data, memory, backupScope, { picked }, capacity, clock, { free() }, { "at $it" }, retryAfter, sleep)
+            DesktopScheduledBackups(
+                library, data, memory, backupScope, { picked }, capacity, clock, { free() }, { "at $it" }, retryAfter, sleep,
+                openSettingsLock = channels::open, openSettings = openSettings,
+            )
         }
 
         suspend fun await(condition: (ScheduleState) -> Boolean): ScheduleState = withTimeout(20_000) { backups.state.first(condition) }
@@ -737,16 +751,162 @@ class DesktopScheduledBackupsTest {
                 val moved = copies(other)
                 secondScope.settle { second.backUpNow() }
                 assertEquals(2, copies(folder), "A copy made now goes nowhere once another window moved the schedule.")
+                assertNull(second.state.value.problem, "A change another window made is no failure.")
                 first.backups.turnOff()
                 first.await { !it.scheduled && !it.working }
                 secondScope.settle { second.backUpNow() }
                 assertEquals(2, copies(folder), "Or once another window turned it off.")
+                assertNull(second.state.value.problem, "Turning it off elsewhere is no failure either.")
                 assertEquals(moved, copies(other))
             } finally {
                 second.close()
             }
         } finally {
             first.close()
+        }
+    }
+
+    /**
+     * Saves the settings with [paused] by replacing the file, as another process does while it holds the lock. Windows
+     * can't replace a file another handle has open, so every read of the settings must wait until this has ended.
+     */
+    private fun saveSettingsElsewhere(root: Path, paused: Boolean) {
+        val data = root.resolve("data")
+        val stored = savedSettings(root).apply { setProperty("paused", paused.toString()) }
+        val pending = Files.createTempFile(data, "elsewhere-", ".tmp")
+        Files.newOutputStream(pending).use { stored.store(it, null) }
+        Files.move(pending, data.resolve("scheduled-backups.properties"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    /** Another process in the middle of a change, holding the schedule's lock and then the settings' lock, as a change takes them. */
+    private fun changingElsewhere(root: Path) = holdLocks(root.resolve("data/scheduled-backups.lock"), root.resolve("data/scheduled-backups-settings.lock"))
+
+    /** Completes once a settings lock [channels] opened is about to wait for its lock. */
+    private fun waitingOnTheSettings(channels: LockChannels) = CompletableDeferred<Unit>().also { waiting -> channels.beforeLock = { waiting.complete(Unit) } }
+
+    @Test
+    fun aWindowStartingWhileAnotherProcessChangesTheSettingsReadsThemOnceSaved() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val first = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            first.scheduleTo(folder)
+        } finally {
+            first.close()
+        }
+        val channels = LockChannels()
+        val waiting = waitingOnTheSettings(channels)
+        val holder = changingElsewhere(root)
+        var starting: Desktop? = null
+        endingAfter(
+            {
+                holder.awaitLocked()
+                val window = Desktop(path, root.resolve("data"), { 0L }, channels = channels).also { starting = it }
+                val loadedFirst = withTimeout(20_000) {
+                    val loaded = async { window.backups.state.first { it.loaded } }
+                    select { waiting.onAwait { false }; loaded.onAwait { true } }.also { loaded.cancel() }
+                }
+                assertFalse(loadedFirst, "The settings were read while another process held the lock")
+                saveSettingsElsewhere(root, paused = true)
+                holder.outputStream.close()
+                withTimeout(20_000) { holder.onExit().await() }
+                assertTrue(window.await { it.loaded }.paused, "The window shows the settings saved while it waited")
+            },
+            { holder.reaped() },
+            { starting?.close() },
+        )
+    }
+
+    @Test
+    fun aCopyChecksTheSettingsOnceAnotherProcessHasSavedThem() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { now }, channels = channels)
+        var holder: Process? = null
+        endingAfter(
+            {
+                desktop.scheduleTo(folder)
+                val waiting = waitingOnTheSettings(channels)
+                val changing = changingElsewhere(root).also { holder = it }
+                changing.awaitLocked()
+                now = DAY
+                val checking = desktop.scope.async { desktop.settle { foreground() } }
+                val checkedFirst = withTimeout(20_000) { select { waiting.onAwait { false }; checking.onJoin { true } } }
+                assertFalse(checkedFirst, "The copy checked the settings while another process held the lock")
+                saveSettingsElsewhere(root, paused = true)
+                changing.outputStream.close()
+                withTimeout(20_000) { changing.onExit().await() }
+                withTimeout(20_000) { checking.await() }
+                assertEquals(1, copies(folder), "No copy is made once another process paused the schedule")
+            },
+            { holder?.reaped() },
+            { desktop.close() },
+        )
+    }
+
+    @Test
+    fun aMoveWaitingToSaveTheSettingsLeavesTheWindowTakingWork() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, channels = channels)
+        val held = Gate("the move's save of the settings")
+        val saving = CompletableDeferred<Unit>()
+        try {
+            desktop.scheduleTo(first)
+            // Only a save has its new settings written beside them while it waits for the lock.
+            fun saveWaiting() = Files.list(root.resolve("data")).use { files ->
+                files.anyMatch { it.fileName.toString().let { name -> name.startsWith("scheduled-backups-") && name.endsWith(".tmp") } }
+            }
+            channels.beforeLock = {
+                if (saveWaiting()) {
+                    saving.complete(Unit)
+                    held.pass(30.seconds)
+                }
+            }
+            desktop.picked = second
+            desktop.backups.changeFolder()
+            withTimeout(20_000) { saving.await() }
+            // A window's focus handler asks from the UI thread, which must not wait for another process's lock.
+            val asked = CompletableFuture.runAsync { desktop.backups.foreground() }
+            withTimeout(20_000) { asked.await() }
+            held.open()
+            desktop.await { it.folder == second.toString() && !it.working }
+        } finally {
+            held.release()
+            desktop.close()
+        }
+        held.open()
+    }
+
+    @Test
+    fun aSettingsLockThatCannotBeTakenFailsInsteadOfReadingTheSettingsUnlocked() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { now }, channels = channels)
+        try {
+            desktop.scheduleTo(folder)
+            channels.refusal = denied
+            now = DAY
+            desktop.settle { foreground() }
+            assertEquals(1, copies(folder), "No copy is made while the settings can't be read under their lock")
+        } finally {
+            desktop.close()
+        }
+        val settings = savedSettings(root)
+        val restarted = Desktop(path, root.resolve("data"), { now }, channels = LockChannels(refusal = denied))
+        try {
+            val shown = restarted.await { it.loaded }
+            assertEquals(ScheduleProblem.SettingsFailed, shown.problem, "Starting says the settings can't be read")
+            assertFalse(shown.scheduled)
+            assertEquals(settings, savedSettings(root))
+        } finally {
+            restarted.close()
         }
     }
 
@@ -861,6 +1021,240 @@ class DesktopScheduledBackupsTest {
             desktop.backups.foreground()
             desktop.await { it.schedule?.nextDue?.epochMillis == 2 * DAY }
             assertEquals(3, copies(folder))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    /** The schedule's records of its runs, as saved. */
+    private fun runRecords(root: Path): Properties {
+        val journal = Files.list(root.resolve("data/schedules")).use { it.toList() }.single().resolve("runs.properties")
+        return Properties().apply { Files.newInputStream(journal).use(::load) }
+    }
+
+    /**
+     * Presses Back up now, holding its first read of the settings until the window has shown that it is backing up,
+     * and returns the first state shown once it is done, which must show [problem].
+     */
+    private suspend fun Desktop.backUpNowShowing(problem: ScheduleProblem?): ScheduleState {
+        val reading = CompletableDeferred<Unit>()
+        val held = Gate("Back up now's first read of the settings")
+        val sawBackingUp = CompletableDeferred<Unit>()
+        val sawDone = CompletableDeferred<ScheduleState>()
+        val opening = channels.beforeOpen
+        channels.beforeOpen = {
+            if (reading.complete(Unit)) held.pass(30.seconds)
+            opening()
+        }
+        val recording = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            backups.state.collect { shown ->
+                if (shown.backingUp) sawBackingUp.complete(Unit) else if (sawBackingUp.isCompleted) sawDone.complete(shown)
+            }
+        }
+        val pressing = scope.async { this@backUpNowShowing.settle { backUpNow() } }
+        try {
+            withTimeout(20_000) { reading.await() }
+            // The press can't end while its read is held, so the window is still backing up and the recorder sees it.
+            withTimeout(20_000) { sawBackingUp.await() }
+            held.open()
+            val done = withTimeout(20_000) { sawDone.await() }
+            assertEquals(problem, done.problem, "The first state shown once backing up ended")
+            pressing.await()
+            return done
+        } finally {
+            held.release()
+            channels.beforeOpen = opening
+            recording.cancel()
+        }
+    }
+
+    /** Whether a copy is staged in the schedules' private folder. */
+    private fun staged(root: Path): Boolean {
+        val staging = root.resolve("data/staging")
+        return Files.exists(staging) && Files.list(staging).use { files -> files.anyMatch { it.fileName.toString().startsWith(StagedSnapshot.SNAPSHOT) } }
+    }
+
+    @Test
+    fun backUpNowThatCannotTakeTheSettingsLockMakesNothingAndSaysTheSettingsFailed() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, channels = channels)
+        try {
+            desktop.scheduleTo(folder)
+            val before = desktop.backups.state.value
+            val records = runRecords(root)
+            channels.refusal = denied
+            val done = desktop.backUpNowShowing(ScheduleProblem.SettingsFailed)
+            assertEquals(1, copies(folder))
+            assertEquals(records, runRecords(root), "The schedule's records don't change")
+            assertEquals(before.schedule, done.schedule)
+            assertNull(done.notice)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun backUpNowThatCannotCheckTheSettingsOnceTheCopyIsStagedDiscardsIt() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, channels = channels)
+        try {
+            desktop.scheduleTo(folder)
+            val before = desktop.backups.state.value
+            val records = runRecords(root)
+            val refused = AtomicInteger()
+            channels.refusal = { file -> if (staged(root)) denied(file).also { refused.incrementAndGet() } else null }
+            val done = desktop.backUpNowShowing(ScheduleProblem.SettingsFailed)
+            assertTrue(refused.get() > 0, "The check after staging was refused")
+            assertFalse(staged(root), "The staged copy is discarded")
+            assertEquals(1, copies(folder))
+            assertEquals(records, runRecords(root), "The schedule's records keep no attempt")
+            assertEquals(before.schedule, done.schedule)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun backUpNowThatCannotReadTheSettingsMakesNothingAndSaysTheSettingsFailed() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val unreadable = AtomicBoolean(false)
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, openSettings = { file ->
+            if (unreadable.get()) throw java.nio.file.AccessDeniedException(file.toString())
+            Files.newInputStream(file)
+        })
+        try {
+            desktop.scheduleTo(folder)
+            val records = runRecords(root)
+            unreadable.set(true)
+            desktop.backUpNowShowing(ScheduleProblem.SettingsFailed)
+            assertEquals(1, copies(folder))
+            assertEquals(records, runRecords(root))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun backUpNowThatCannotReadTheSettingsOrTheRecordsLeavesTheShownScheduleAlone() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val unreadable = AtomicBoolean(false)
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, openSettings = { file ->
+            if (unreadable.get()) throw java.nio.file.AccessDeniedException(file.toString())
+            Files.newInputStream(file)
+        })
+        try {
+            desktop.scheduleTo(folder)
+            desktop.backups.pause()
+            desktop.await { it.paused && !it.working }
+            val before = desktop.backups.state.value
+            val journal = Files.list(root.resolve("data/schedules")).use { it.toList() }.single().resolve("runs.properties")
+            val aside = journal.resolveSibling("runs.aside")
+            // The records can't be read either, as while the data folder is out of reach.
+            Files.move(journal, aside)
+            Files.createDirectory(journal)
+            unreadable.set(true)
+            try {
+                val done = desktop.backUpNowShowing(ScheduleProblem.SettingsFailed)
+                assertEquals(before.schedule, done.schedule, "The last copy shown stays as it was")
+                assertNull(done.notice)
+            } finally {
+                Files.delete(journal)
+                Files.move(aside, journal)
+            }
+            assertEquals(1, copies(folder))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun backUpNowThatCouldNotCheckTheSettingsReportsNothingWhenItsAttemptCannotBeCleared() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val armed = AtomicBoolean(false)
+        val refused = AtomicBoolean(false)
+        lateinit var writerLock: Path
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, openSettings = { file ->
+            // Once the copy is staged, its check can't read the settings and then the records can't be taken, just once.
+            if (armed.get() && staged(root) && refused.compareAndSet(false, true)) {
+                Files.delete(writerLock)
+                Files.createDirectory(writerLock)
+                throw java.nio.file.AccessDeniedException(file.toString())
+            }
+            Files.newInputStream(file)
+        })
+        try {
+            desktop.scheduleTo(folder)
+            writerLock = Files.list(root.resolve("data/schedules")).use { it.toList() }.single().resolve("writer.lock")
+            val before = desktop.backups.state.value
+            armed.set(true)
+            val done = desktop.backUpNowShowing(ScheduleProblem.SettingsFailed)
+            assertTrue(refused.get(), "The check after staging was refused")
+            assertEquals(before.schedule, done.schedule, "Clearing the attempt failed without reporting a copy")
+            assertNull(done.notice)
+            assertEquals(1, copies(folder))
+            Files.delete(writerLock)
+            desktop.backUpNowShowing(null)
+            assertFalse(runRecords(root).containsKey("attempt"), "The next press checks the attempt left behind")
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun backUpNowOnceTheSettingsCanBeReadAgainMakesTheCopyAndClearsTheFailure() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, channels = channels)
+        try {
+            desktop.scheduleTo(folder)
+            channels.refusal = denied
+            desktop.backUpNowShowing(ScheduleProblem.SettingsFailed)
+            channels.refusal = { null }
+            desktop.backUpNowShowing(null)
+            assertEquals(2, copies(folder))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun scheduledCopiesThatCannotReadTheSettingsStayQuiet() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val full = AtomicBoolean(false)
+        val checkedSpace = AtomicBoolean(false)
+        val channels = LockChannels()
+        val desktop = Desktop(path, root.resolve("data"), { now }, channels = channels, free = {
+            if (full.get()) 0L.also { checkedSpace.set(true) } else Long.MAX_VALUE
+        })
+        try {
+            desktop.scheduleTo(folder)
+            val before = desktop.backups.state.value
+            val records = runRecords(root)
+            now = DAY
+            channels.refusal = denied
+            desktop.settle { foreground() }
+            assertNull(desktop.backups.state.value.problem, "A scheduled copy says nothing")
+            assertEquals(1, copies(folder))
+            // The copy starts, fails for want of space, and then can't read whether the settings still name it.
+            full.set(true)
+            channels.refusal = { file -> if (checkedSpace.get()) denied(file) else null }
+            desktop.settle { foreground() }
+            assertTrue(checkedSpace.get(), "The copy started")
+            val shown = desktop.backups.state.value
+            assertNull(shown.problem, "A scheduled copy that failed says nothing either")
+            assertEquals(before.schedule?.latest, shown.schedule?.latest, "The failure isn't reported")
+            assertEquals(records, runRecords(root))
+            assertEquals(1, copies(folder))
         } finally {
             desktop.close()
         }

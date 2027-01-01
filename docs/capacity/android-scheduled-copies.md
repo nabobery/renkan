@@ -56,6 +56,8 @@ The [integration test](../../shared/src/androidDeviceTest/kotlin/app/renkan/back
 
 `unsupportedStorageUnknownSpaceMissingKeyAndLostAccessStayDistinct` runs in every device suite. It uses only the test's own provider, a key under a random test alias and private scratch data, and removes all three. That provider can't report free space, so it reads as unsupported storage. Wrapped to claim support, it stands for a supported folder whose space is unknown. Unsupported storage, unknown free space, a missing key and lost write access each give their own result, with no recorded success, attempt or run. The missing key reads as `KeyLost` from Android 12 and as `KeyUnavailable` on Android 11. Each result saves a retry, and the test moves its clock to that retry before the next attempt.
 
+On the primary user of the test phone, folders created by the shell were missing from the media index. The commands below ask Android to index just the new trial folder before opening the picker. The production space check still has to succeed.
+
 ### Run the opt-in stages
 
 The opt-in trial has three stages, each in its own instrumentation process, so the second stage starts from what a restarted app would find. Use the device and checks from [Run one trial](#run-one-trial) with the default test APK. Its package and instrumentation target are `app.renkan.shared.test`, so check that package list instead, and it has `largeHeap` set to true, which is fine because this trial records no memory. Don't reinstall between stages. Use a new suffix of 1–32 ASCII letters or digits for every trial. The `RenkanIntegration-` prefix keeps it apart from the capacity trial's folders and the other device tests.
@@ -68,6 +70,7 @@ trial=RenkanIntegration-A01
 out=shared/build/capacity/integration
 mkdir -p "$out" && mkdir "$out/$trial" || exit 1
 adb -s "$serial" shell mkdir "/sdcard/Documents/$trial" || exit 1
+adb -s "$serial" shell content call --uri content://media --method scan_file --arg "/storage/emulated/0/Documents/$trial" || exit 1
 stage() {
   adb -s "$serial" shell am instrument -w -r \
     -e class app.renkan.backup.ScheduledCopyIntegrationDeviceTest#scheduledCopiesWhenRequested \
@@ -95,6 +98,41 @@ stage abandon || exit 1
 ```
 
 Accept a trial only with `OK (1 test)` and the final status of both stages. Each stage has a ten-minute deadline, which can't interrupt every provider call. Stop on a hang, crash or partial output and record the failure. All SAF files stay in place. Retire the folder with the environment.
+
+### Stop during a write
+
+[ScheduledCopyInterruptionDeviceTest](../../shared/src/androidDeviceTest/kotlin/app/renkan/backup/ScheduledCopyInterruptionDeviceTest.kt) uses the default test APK and the same device checks as the integration trial. Use an empty, exclusive primary Documents folder. Both stages need the same installation. The test uses synthetic reading data, a simulated daily clock and a two-copy retention target.
+
+```sh
+trial=RenkanInterrupt-A01
+adb -s "${serial:?}" shell mkdir "/sdcard/Documents/$trial" || exit 1
+adb -s "$serial" shell content call --uri content://media --method scan_file --arg "/storage/emulated/0/Documents/$trial" || exit 1
+interrupt_stage() {
+  adb -s "$serial" shell am instrument -w -r \
+    -e class app.renkan.backup.ScheduledCopyInterruptionDeviceTest \
+    -e renkan.scheduledInterruption "$1:$trial" \
+    app.renkan.shared.test/androidx.test.runner.AndroidJUnitRunner
+}
+interrupt_stage stop
+```
+
+Choose only that folder. After saving run 1 the test reports zero available bytes for one space check. It expects `Full`, an unchanged last success and the same verified copy. The volume stays writable. This checks refusal before writing and leaves an actual out-of-space write untested.
+
+Wait for `Paused writing after one byte`. Within two minutes, run this in a second terminal with the same device selected.
+
+```sh
+adb -s "${serial:?}" shell am force-stop app.renkan.shared.test
+```
+
+The first instrumentation process must terminate at that point. If the stop is missed, the stage fails and reports the copy result. Start over with a new folder in that case.
+
+After a successful stop, run `interrupt_stage resume` in the original terminal. Require `Interrupted`, recovery of run 1, a successful run 3 and `OK (1 test)`. Before each recovery, the test checks that the only problem is `Damaged` for the document whose ID it saved after writing one byte. Recovery into a separate empty database must match every portable row each time. The second stage releases the grant, removes the private test data and deletes the private parent directory if empty. Retire the disposable folder and test installation after the trial, including if the process stops before cleanup.
+
+### Phone results
+
+On a Nothing Phone (A142), Android 17 (API 37), the system picker granted access to separate test folders on primary storage. The unindexed folder gave no space estimate. After indexing, the integration trial saved five encrypted copies. With retention set to two the adapter left the extra files in place and reported `CleanupIncomplete`. The five-file test limit blocked the next copy. Removing only the oldest file allowed run 6 on the same schedule. Recovery into an empty library matched all 16 portable rows. Releasing write access gave `LostAccess` and preserved the last success. The separate space and encrypted recovery tests also passed with their folder arguments.
+
+The interruption trial reported `Full` when the test supplied zero available bytes. A real force-stop left one complete copy and one byte of run 2. On restart the journal reported `Interrupted`, the scan marked the partial file `Damaged` and run 1 restored all 16 rows. Run 3 then saved and restored all 16 rows with the partial file still present. Neither trial filled the volume or exercised a provider write failing with `ENOSPC`.
 
 ### Still to verify in the app
 
