@@ -119,6 +119,8 @@ tools/gradle.sh :shared:jvmTest --tests 'app.renkan.reader.ReaderSessionTest'
 tools/gradle.sh --online -- :androidApp:assembleDebug
 ```
 
+Test tasks run their classes in parallel JVMs, one per processor, but never more than Gradle's workers, so two through `tools/gradle.sh`. Pass `-Prenkan.testForks=<count>` to choose the number, and `-Prenkan.testForks=1` to run one class at a time.
+
 To set up your own shell the same way, source `tools/device/env.sh`. It sets `JAVA_HOME` to a JDK 21 that is not from Homebrew, keeping the one you have if it already is, and sets `ANDROID_HOME` with `platform-tools` and `emulator` first on `PATH` when it finds the SDK.
 
 ### Driving an emulator
