@@ -146,7 +146,7 @@ internal fun SourcesScreen(
             item(key = "search") { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
             item(key = "configured") { SourceHeading("Your sources") }
             items(ready, key = { "source:${it.id.value}" }) { source ->
-                SourceCard(source, sources, onChangeKey = { changingKey = source })
+                SourceCard(source, sources, onChangeKey = { changingKey = source }, checkingKeyStore = state.checkingKeyStore)
             }
         }
         val groups = blocked.groupBy { if (state.available) it.standing.status else SourceStatus.Unavailable }
@@ -163,7 +163,7 @@ internal fun SourcesScreen(
                 }
             }
             items(group, key = { "source:${it.id.value}" }) { source ->
-                SourceCard(source, sources, onChangeKey = { changingKey = source }, available = state.available)
+                SourceCard(source, sources, onChangeKey = { changingKey = source }, available = state.available, checkingKeyStore = state.checkingKeyStore)
             }
         }
         if (!state.available) return@SourceList
@@ -267,7 +267,7 @@ private fun SourceRow(name: String, detail: String, action: String, onClick: (()
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: () -> Unit, available: Boolean = true) {
+private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: () -> Unit, available: Boolean = true, checkingKeyStore: Boolean = false) {
     var reconnecting by remember(sources, source, available) { mutableStateOf(false) }
     val standing = source.standing
     val ready = available && standing == SourceStanding.Ready
@@ -282,6 +282,7 @@ private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: 
             Text(it, Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (standing is SourceStanding.KeyStoreUnavailable) TextButton(onClick = sources::checkKeyStore, enabled = !checkingKeyStore) { Text("Check again") }
             if (available && standing is SourceStanding.OtherExtension) TextButton(onClick = { reconnecting = true }) { Text("Use the installed extension…") }
             if (source.website != null) {
                 SitesButton(source, sources)
@@ -327,9 +328,11 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.Off -> "Off. Renkan doesn't ask it for anything. What you added from it stays."
     SourceStanding.KeyMissing -> "Renkan needs this source's key. Choose Change key to enter it again."
     is SourceStanding.KeyStoreUnavailable -> when (problem) {
-        KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't read how you sign in to it. Unlock it, then restart Renkan. Nothing it kept was removed."
-        KeyStoreProblem.Denied -> "The system key store refused Renkan, so Renkan can't read how you sign in to it. Check that you're signed in to the same user account as before, then restart Renkan. Nothing it kept was removed."
-        KeyStoreProblem.Unavailable -> "This device's key store can't be used, so Renkan can't read how you sign in to it. Nothing it kept was removed."
+        KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't read how you sign in to it. Unlock it, and Renkan checks again. Nothing it kept was removed."
+        KeyStoreProblem.Denied -> "The system key store refused Renkan, so Renkan can't read how you sign in to it. Check that you're signed in to the same user account as before, then choose Check again. Nothing it kept was removed."
+        KeyStoreProblem.Unavailable -> "This device's key store can't be used right now, so Renkan can't read how you sign in to it. Nothing it kept was removed."
+        KeyStoreProblem.Unreadable ->
+            "Windows can't unlock Renkan's key to your sign-ins. This can happen after a Windows password is reset instead of changed, and it may not be recoverable. Renkan keeps your sign-ins as they are."
     }
     SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again."
     SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again. What you added from it stays."
@@ -347,9 +350,10 @@ internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
     SourceStanding.OffWithoutExtension -> "$name is off, and its extension isn't installed or its repository is off or removed. See what to do under Sources."
     SourceStanding.KeyMissing -> "Renkan needs the key for $name. Enter it again under Sources."
     is SourceStanding.KeyStoreUnavailable -> when (problem) {
-        KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't ask $name. Unlock it, then restart Renkan."
+        KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't ask $name. Unlock it, and Renkan checks again."
         KeyStoreProblem.Denied -> "The system key store refused Renkan, so Renkan can't ask $name."
         KeyStoreProblem.Unavailable -> "This device's key store can't be used, so Renkan can't ask $name."
+        KeyStoreProblem.Unreadable -> "Windows can't unlock Renkan's key to your sign-ins, so Renkan can't ask $name. See what to do under Sources."
     }
     SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."
     SourceStanding.ExtensionDamaged -> "The extension for $name is damaged or missing. See what to do under Sources."

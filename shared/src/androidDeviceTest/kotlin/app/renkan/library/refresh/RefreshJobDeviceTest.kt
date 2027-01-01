@@ -31,6 +31,7 @@ import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLabels
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.source.FixtureSource
+import app.renkan.source.KeyStoreCheck
 import app.renkan.source.ListedTitle
 import app.renkan.source.SignInTestApplication
 import app.renkan.source.SourceGateway
@@ -77,6 +78,7 @@ class RefreshJobDeviceTest {
         override suspend fun read(id: SourceInstanceId): String? = null
         override suspend fun write(id: SourceInstanceId, secret: String) = Unit
         override suspend fun delete(id: SourceInstanceId) = Unit
+        override suspend fun checkKeyStore() = KeyStoreCheck.Ready
     }
 
     private class Notices : RefreshNotices {

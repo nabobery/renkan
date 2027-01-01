@@ -61,6 +61,9 @@ class KeystoreSecrets(private val directory: File) : SourceSecrets {
         Unit
     }
 
+    /** The Android Keystore never answers that it can't give the key now, so there is nothing to wait for. */
+    override suspend fun checkKeyStore(): KeyStoreCheck = KeyStoreCheck.Ready
+
     private fun fileOf(id: SourceInstanceId) = File(directory, id.value)
 
     private inline fun cipher(id: SourceInstanceId, init: Cipher.() -> Unit): Cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {

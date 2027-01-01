@@ -88,11 +88,24 @@ internal class FakeSecrets : SourceSecrets {
     @Volatile var deleting: suspend () -> Unit = {}
     @Volatile var deletedOne: suspend () -> Unit = {}
 
-    /** How many reads asked the store, which reads of a source with nothing kept never do. */
+    /** How many calls asked the store: checks, and reads of a source with something kept. */
     val storeReads = java.util.concurrent.atomic.AtomicInteger()
 
     /** Runs on the reading thread before each read, without suspending, so what reads cannot be cancelled meanwhile. */
     @Volatile var reading: () -> Unit = {}
+
+    /** How many checks asked the store. */
+    val checks = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Run at the start of each check, before it reads [locked]. */
+    @Volatile var checking: suspend () -> Unit = {}
+
+    override suspend fun checkKeyStore(): KeyStoreCheck {
+        checks.incrementAndGet()
+        storeReads.incrementAndGet()
+        checking()
+        return locked?.let(KeyStoreCheck::Waiting) ?: KeyStoreCheck.Ready
+    }
 
     override suspend fun read(id: SourceInstanceId): String? {
         reading()

@@ -1383,6 +1383,30 @@ class SourceControllerTest {
     }
 
     @Test
+    fun checkAgainShowsASourceOnceTheStoreAnswersWithoutARestart() = sourcesTest {
+        val source = setUp()
+        val store = MemoryWrappingKeyStore()
+        val folder = root.resolve("source-secrets")
+        DesktopSourceSecrets(folder, store).write(source.id, secrets.kept.getValue(source.id))
+        val file = Files.list(folder).use { files -> files.toList().single() }
+        val before = Files.readAllBytes(file)
+        store.problem = KeyStoreProblem.Unreadable
+        restart(DesktopSourceSecrets(folder, store))
+        until { it.sources.singleOrNull()?.standing == SourceStanding.KeyStoreUnavailable(KeyStoreProblem.Unreadable) }
+        val loads = store.loads.get()
+
+        store.problem = null
+        sources.checkKeyStore()
+        until { !it.checkingKeyStore && it.sources.singleOrNull()?.standing == SourceStanding.Ready }
+        assertTrue(store.loads.get() > loads)
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        assertEquals("the-key", runner.started.last().start.access.secret)
+        assertContentEquals(before, Files.readAllBytes(file))
+        assertEquals(1, store.saves.get())
+    }
+
+    @Test
     fun keyKeptBehindAStoreThatCannotAnswerSaysWhyAfterAStartAndIsKept() = sourcesTest {
         val source = setUp()
         // What the source kept, in the real store's folder, read by an instance that starts with the store locked.

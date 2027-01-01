@@ -103,13 +103,16 @@ internal class WindowsDpapiKeyStore(internal val file: Path, private val dpapi: 
 
         private const val ERROR_ACCESS_DENIED = 5
         private const val ERROR_CANCELLED = 1223
+        private const val NTE_BAD_KEY_STATE = 0x8009000B.toInt()
 
         /**
-         * Why DPAPI could not answer. A file it calls damaged, and any code such as `NTE_BAD_KEY_STATE` after the
-         * password was reset from outside the account, can't be told from a failing store and never counts as a lost key.
+         * Why DPAPI could not answer. `NTE_BAD_KEY_STATE` says it can't unlock the user's master key, as after the
+         * password was reset from outside the account, or that the file isn't this user's. A file it calls damaged,
+         * and any other code, can't be told from a failing store. None of them counts as a lost key.
          */
         fun problemOf(code: Int): KeyStoreProblem = when (code) {
             ERROR_ACCESS_DENIED, ERROR_CANCELLED -> KeyStoreProblem.Denied
+            NTE_BAD_KEY_STATE -> KeyStoreProblem.Unreadable
             else -> KeyStoreProblem.Unavailable
         }
     }

@@ -47,6 +47,12 @@ interface Sources {
 
     fun changeKey(source: SourceInstanceId, key: String)
 
+    /**
+     * Asks the key store again whether it can give the key, for every source it keeps from starting. Nothing it keeps
+     * is changed. Does nothing while a check runs or just after one ended.
+     */
+    fun checkKeyStore()
+
     fun setEnabled(source: SourceInstanceId, enabled: Boolean)
 
     /** Uses the extension that [source]'s standing names from now on, if that is still what it was when shown. */
@@ -166,6 +172,8 @@ data class SourcesState(
     /** The link being set up from the library, or null when there is none. */
     val link: PendingSourceLink? = null,
     val linkSourceSelection: LinkSourceSelection? = null,
+    /** Whether the key store is being checked, so Check again waits for that check. */
+    val checkingKeyStore: Boolean = false,
 )
 
 /** A choice is available only once the collection is known to follow no source. */

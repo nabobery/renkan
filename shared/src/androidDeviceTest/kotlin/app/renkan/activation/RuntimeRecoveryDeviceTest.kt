@@ -38,6 +38,7 @@ import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.source.FixtureSource
+import app.renkan.source.KeyStoreCheck
 import app.renkan.source.SourceController
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceGateway
@@ -313,6 +314,7 @@ class RuntimeRecoveryDeviceTest {
             override suspend fun read(id: SourceInstanceId): String? = null
             override suspend fun write(id: SourceInstanceId, secret: String) = Unit
             override suspend fun delete(id: SourceInstanceId) = Unit
+            override suspend fun checkKeyStore() = KeyStoreCheck.Ready
         }
         val sessions = SourceSessions({ starts.incrementAndGet(); throw SourceFailure(SourceProblem.Unreachable) }, scope)
         val gateway = SourceGateway({ db }, sessions, { extensions }, secrets)

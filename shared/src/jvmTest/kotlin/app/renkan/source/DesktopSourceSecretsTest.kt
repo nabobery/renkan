@@ -223,6 +223,45 @@ class DesktopSourceSecretsTest {
     }
 
     @Test
+    fun aCheckAsksTheStoreEvenWithNoSecretFileAndTellsItsAnswersApart() = runBlocking {
+        val secrets = secrets()
+        store.problem = KeyStoreProblem.Unreadable
+        assertNull(secrets.read(one), "A source with no file reads as none without asking the store.")
+        assertEquals(0, store.loads.get())
+        for (problem in KeyStoreProblem.entries) {
+            store.problem = problem
+            assertEquals(KeyStoreCheck.Waiting(problem), secrets.checkKeyStore())
+        }
+        assertEquals(KeyStoreProblem.entries.size, store.loads.get(), "Each check asks the store once.")
+
+        store.problem = null
+        assertEquals(KeyStoreCheck.NoKey, secrets.checkKeyStore())
+        assertEquals(0, store.saves.get(), "A check never makes a key.")
+        assertEquals(emptyList(), files())
+    }
+
+    @Test
+    fun aCheckKeepsTheKeyItFindsAndChangesNoFile() = runBlocking {
+        val file = fileWritten { secrets().write(one, "secret") }
+        val kept = file.readBytes()
+        val secrets = secrets()
+        store.problem = KeyStoreProblem.Unreadable
+        assertEquals(KeyStoreCheck.Waiting(KeyStoreProblem.Unreadable), secrets.checkKeyStore())
+        assertEquals(KeyStoreProblem.Unreadable, assertFailsWith<SourceSecretsUnavailableException> { secrets.read(one) }.problem)
+
+        store.problem = null
+        val loads = store.loads.get()
+        assertEquals(KeyStoreCheck.Ready, secrets.checkKeyStore())
+        store.problem = KeyStoreProblem.Unreadable
+        assertEquals(KeyStoreCheck.Ready, secrets.checkKeyStore(), "A key once held is not asked for again.")
+        assertEquals("secret", secrets.read(one))
+        assertEquals(loads + 1, store.loads.get())
+        assertEquals(1, store.saves.get())
+        assertContentEquals(kept, file.readBytes())
+        assertEquals(listOf(file), files())
+    }
+
+    @Test
     fun aSignOutNeedsNoKey() = runBlocking {
         secrets().write(one, "secret")
         store.problem = KeyStoreProblem.Locked

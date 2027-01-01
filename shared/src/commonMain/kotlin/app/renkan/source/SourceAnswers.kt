@@ -106,12 +106,15 @@ enum class SourceProblem {
 
     /** The host cannot start this source at all, regardless of the operation requested. */
     HostUnsupported,
+
+    /** The key store can't unlock the key Renkan keeps in it, as after a Windows password reset. Renkan says so itself, as for [KeyStoreLocked]. */
+    KeyStoreUnreadable,
 }
 
 internal val SourceProblem.status: SourceStatus
     get() = when (this) {
         SourceProblem.Unsupported, SourceProblem.HostUnsupported, SourceProblem.RuntimeUnsupported -> SourceStatus.Unsupported
-        SourceProblem.Unavailable, SourceProblem.KeyStoreUnavailable, SourceProblem.KeyStoreLocked -> SourceStatus.Unavailable
+        SourceProblem.Unavailable, SourceProblem.KeyStoreUnavailable, SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreUnreadable -> SourceStatus.Unavailable
         SourceProblem.NotPermitted, SourceProblem.AddressRefused, SourceProblem.OriginNotApproved, SourceProblem.SignInNeeded,
         SourceProblem.PermissionDenied, SourceProblem.KeyStoreDenied -> SourceStatus.Denied
         SourceProblem.TimedOut -> SourceStatus.TimedOut
@@ -140,6 +143,12 @@ enum class KeyStoreProblem(internal val reason: String) {
 
     /** The store is not running or failed. */
     Unavailable("cannot be reached"),
+
+    /**
+     * The store holds Renkan's key but can't unlock it, as Windows answers after the account's password was reset
+     * instead of changed. It may never pass, yet nothing says it won't, so it means no more than the others.
+     */
+    Unreadable("cannot unlock its key"),
 }
 
 /** What a source whose secret the key store could not give fails with. */
@@ -148,6 +157,7 @@ val KeyStoreProblem.sourceProblem: SourceProblem
         KeyStoreProblem.Locked -> SourceProblem.KeyStoreLocked
         KeyStoreProblem.Denied -> SourceProblem.KeyStoreDenied
         KeyStoreProblem.Unavailable -> SourceProblem.KeyStoreUnavailable
+        KeyStoreProblem.Unreadable -> SourceProblem.KeyStoreUnreadable
     }
 
 /** Why the key store could not answer, when that is what kept a source from answering, or null. */
@@ -191,4 +201,6 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.KeyStoreLocked -> "This device's key store is locked, so Renkan can't read how you sign in to this source. Unlock it, then try again."
     SourceProblem.KeyStoreDenied -> "The system key store refused Renkan, so Renkan can't read how you sign in to this source. Try again, or check that you're signed in to the same user account as before."
     SourceProblem.KeyStoreUnavailable -> "This device's key store can't be used, so Renkan can't read how you sign in to this source."
+    SourceProblem.KeyStoreUnreadable ->
+        "Windows can't unlock the key that Renkan keeps in this device's key store, so Renkan can't read how you sign in to this source. This can happen after a Windows password was reset instead of changed."
 }

@@ -203,6 +203,13 @@ class SourceController(
                 endVisit()
             }
         }
+        scope.launch(work) { gateway.keyStoreChecking.collect { checking -> synchronized(lock) { mutableState.update { it.copy(checkingKeyStore = checking) } } } }
+        // Whatever a check answered, what the sources show may have changed.
+        scope.launch(work) { gateway.keyStoreChecked.drop(1).collect { publish() } }
+    }
+
+    override fun checkKeyStore() {
+        scope.launch(work) { gateway.checkKeyStore() }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -1334,6 +1341,7 @@ class SourceController(
                 if (source.configuration.server == null) gateway.isSignedIn(source.id) else secrets.read(source.id) != null
             } catch (failure: SourceSecretsUnavailableException) {
                 unanswered[source.id] = failure.problem
+                gateway.awaitKeyStore()
                 false
             } catch (_: IOException) {
                 false
@@ -1470,6 +1478,7 @@ class SourceController(
             KeyStoreProblem.Locked -> "this device's key store is locked. Unlock it, then $then."
             KeyStoreProblem.Denied -> "the system key store refused Renkan. Check that you're signed in to the same user account as before, then $then."
             KeyStoreProblem.Unavailable -> "this device's key store can't be used."
+            KeyStoreProblem.Unreadable -> "Windows can't unlock the key Renkan keeps in this device's key store. What you signed in with is kept."
         }
 
         /** Said once for the sign-ins that the sites of the sources [names] ended by themselves. */

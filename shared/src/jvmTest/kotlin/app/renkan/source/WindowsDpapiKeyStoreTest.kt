@@ -62,14 +62,15 @@ class WindowsDpapiKeyStoreTest {
     }
 
     @Test
-    fun errorsMapToTheThreeAnswers() {
+    fun errorsMapToTheirAnswers() {
         store.save(key)
         val expected = mapOf(
             13 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable),
             0x80090005.toInt() to WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable),
             5 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
             1223 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Denied),
-            0x8009000B.toInt() to WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable),
+            // NTE_BAD_KEY_STATE: DPAPI can't unlock the user's master key, as after a password reset.
+            0x8009000B.toInt() to WrappingKeyLookup.Unavailable(KeyStoreProblem.Unreadable),
             87 to WrappingKeyLookup.Unavailable(KeyStoreProblem.Unavailable),
         )
         for ((code, answer) in expected) {
@@ -132,7 +133,7 @@ class WindowsDpapiKeyStoreTest {
 
         val sealed = SEAL + ByteArray(WrappingKeyLookup.KEY_BYTES) { 9 }
         file.writeBytes(sealed)
-        for ((code, problem) in mapOf(13 to KeyStoreProblem.Unavailable, 5 to KeyStoreProblem.Denied, 87 to KeyStoreProblem.Unavailable)) {
+        for ((code, problem) in mapOf(13 to KeyStoreProblem.Unavailable, 5 to KeyStoreProblem.Denied, 87 to KeyStoreProblem.Unavailable, 0x8009000B.toInt() to KeyStoreProblem.Unreadable)) {
             dpapi.unprotectFailure = code
             assertEquals(problem, assertFailsWith<SourceSecretsUnavailableException>("code $code") { store.save(key) }.problem, "code $code")
             assertContentEquals(sealed, file.readBytes(), "code $code")

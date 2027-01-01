@@ -203,7 +203,7 @@ class ChapterDownloader(
         SourceProblem.OriginNotApproved -> DownloadWait.SiteNotApproved
         SourceProblem.Unavailable, SourceProblem.PermissionDenied, SourceProblem.HostUnsupported -> DownloadWait.SourceUnavailable
         SourceProblem.RuntimeUnsupported -> DownloadWait.RuntimeUnsupported
-        SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable -> DownloadWait.SourceUnavailable
+        SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable, SourceProblem.KeyStoreUnreadable -> DownloadWait.SourceUnavailable
         else -> null
     }
 }
