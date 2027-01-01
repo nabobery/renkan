@@ -107,6 +107,7 @@ class AndroidSecretStoreTest {
     fun aLostKeyIsNeverRecreatedForAnExistingEntry() = runBlocking {
         store().save(name, RecoverySecret.generate())
         keys.entries.clear()
+        assertNull(store().load(name))
         assertNull(store().supplier(name)())
         assertFailsWith<SecretStoreFailed> { store().save(name, RecoverySecret.generate()) }
         assertTrue(keys.entries.isEmpty())
@@ -159,6 +160,7 @@ class AndroidSecretStoreTest {
         val first = RecoverySecret.generate()
         store().save(name, first)
         keys.onRead = { throw InvalidKeyException("private detail") }
+        assertFailsWith<SecretStoreFailed> { store().load(name) }
         assertNull(store().supplier(name)())
         assertFailsWith<SecretStoreFailed> { store().save(name, RecoverySecret.generate()) }
         keys.onRead = {}

@@ -41,8 +41,11 @@ internal class AndroidSecretStore(
         withContext(Dispatchers.IO) { loadOrNull(name) }
     }
 
+    /** Null when the entry or its key is gone. A key store that answers without the key can't bring it back. */
     override fun load(name: String): RecoverySecret? = access(name) { file ->
-        if (Files.notExists(file, NOFOLLOW_LINKS)) null else read(file, name)
+        if (Files.notExists(file, NOFOLLOW_LINKS)) return@access null
+        val key = keys.read(name) ?: return@access null
+        read(file, name, key)
     }
 
     override fun save(name: String, secret: RecoverySecret) = access(name) { file ->

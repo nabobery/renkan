@@ -63,8 +63,12 @@ class TreeScheduledBackupsTest {
         @Volatile var unlistable = false
         @Volatile var onClose: () -> Unit = {}
         var created = 0
+        @Volatile var supported = true
+        @Volatile var gone = false
+        override val supportsCopies get() = supported
         override fun available(): Long? = Long.MAX_VALUE
         override fun children(limit: Int): Map<String, String> {
+            if (gone) throw FolderGone()
             if (unlistable) throw IOException()
             val entries = synchronized(this) { bytes.keys.associateWith { "copy-$it.rkn" } } + unrelated
             if (entries.size > limit) throw CopyRefused(CopyResult.TooLarge)
@@ -88,6 +92,7 @@ class TreeScheduledBackupsTest {
         val saved = mutableMapOf<String, String>()
         var failSave = false
         var failDelete = false
+        @Volatile var failLoad = false
         var onSave: (String) -> Unit = {}
         var onDelete: (String) -> Unit = {}
         override val available = true
@@ -97,7 +102,10 @@ class TreeScheduledBackupsTest {
             if (failSave) throw SecretStoreFailed()
             saved[name] = secret.export()
         }
-        override fun load(name: String) = saved[name]?.let(RecoverySecret::parse)
+        override fun load(name: String): RecoverySecret? {
+            if (failLoad) throw SecretStoreFailed()
+            return saved[name]?.let(RecoverySecret::parse)
+        }
         override fun delete(name: String) {
             onDelete(name)
             if (failDelete) throw SecretStoreFailed()
@@ -817,6 +825,101 @@ class TreeScheduledBackupsTest {
             backups.turnOff()
             settled(backups) { !it.scheduled }
             assertTrue(keys.saved.isEmpty())
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
+    fun aFolderWhoseStorageCantReportSpaceIsRefusedWhenChosenAndAtSetup() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        try {
+            documents.supported = false
+            backups.chooseFolder()
+            trees.answer(0, tree)
+            val chosen = settled(backups) { it.folder == "backups" && !it.working }
+            assertEquals(ScheduleProblem.FolderUnsupported, chosen.problem)
+            assertEquals(ManualCleanup.Unknown, chosen.manualCleanup)
+            backups.turnOn(2, notes = false, searches = false, acknowledged = true)
+            settled(backups) { !it.working }
+            assertEquals(ScheduleProblem.FolderUnsupported, backups.state.value.problem)
+            assertFalse(backups.state.value.scheduled)
+            assertTrue(grants.writes.isEmpty())
+            assertNull(checkNotNull(opened.library.backupTrees).journal.read())
+            assertEquals(0, documents.created)
+        } finally {
+            opened.close()
+        }
+    }
+
+    /** Turns the saved copy of run 1 back into an attempt that was never checked, keeping the last success. */
+    private suspend fun Opened.leaveRunOneUnfinished(path: String) {
+        val journal = TreeJournal(Path.of("$path.backup-tree"))
+        checkNotNull(library.backupTrees).operations.withLock {
+            val records = checkNotNull(journal.read())
+            for ((field, saved) in mapOf("attempt" to "id", "time" to "time", "expected" to "digest", "document" to "owned")) {
+                records[field] = checkNotNull(records.remove("$saved.1"))
+            }
+            journal.save(records)
+        }
+    }
+
+    @Test
+    fun aFolderGoneForGoodKeepsTheLastSaveSaysSoAndLetsTheScheduleStop() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        try {
+            opened.setUp()
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            now += day
+            documents.gone = true
+            backups.foreground()
+            val gone = settled(backups) { it.schedule?.latest == CopyOutcome.FolderGone }
+            assertEquals(0L, gone.schedule!!.lastSuccess!!.epochMillis)
+            assertEquals(BackupNotice.Failed, gone.notice)
+            assertEquals(day + FIRST_RETRY_MILLIS, gone.schedule!!.nextDue.epochMillis)
+            visible.value = false
+            opened.leaveRunOneUnfinished(path)
+            backups.turnOff()
+            val off = settled(backups) { !it.scheduled && !it.working }
+            assertNull(off.problem)
+            assertTrue(grants.writes.isEmpty())
+            assertEquals(1, documents.created)
+            assertEquals(setOf("1"), documents.bytes.keys)
+        } finally {
+            opened.close()
+        }
+    }
+
+    @Test
+    fun aKeyGoneForGoodIsToldApartFromOneThatCantBeReadYetAndLetsTheScheduleStop() = libraryTest { path ->
+        val opened = open(path)
+        val backups = opened.backups
+        try {
+            opened.setUp(encrypted = true)
+            visible.value = true
+            settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            now += day
+            keys.failLoad = true
+            backups.foreground()
+            val locked = settled(backups) { it.schedule?.latest == CopyOutcome.KeyUnavailable }
+            assertEquals(0L, locked.schedule!!.lastSuccess!!.epochMillis)
+            keys.failLoad = false
+            keys.saved.clear()
+            now = locked.schedule!!.nextDue.epochMillis
+            backups.foreground()
+            val lost = settled(backups) { it.schedule?.latest == CopyOutcome.KeyLost }
+            assertEquals(0L, lost.schedule!!.lastSuccess!!.epochMillis)
+            assertEquals(BackupNotice.Failed, lost.notice)
+            assertEquals(1, documents.created)
+            visible.value = false
+            opened.leaveRunOneUnfinished(path)
+            backups.turnOff()
+            val off = settled(backups) { !it.scheduled && !it.working }
+            assertNull(off.problem)
+            assertEquals(setOf("1"), documents.bytes.keys)
         } finally {
             opened.close()
         }

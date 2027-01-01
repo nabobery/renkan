@@ -74,6 +74,27 @@ class TreeScheduleScreenTest {
     }
 
     @Test
+    fun aFolderOrKeyGoneForGoodSaysWhatToDoAndKeepsTheLastSave() = runComposeUiTest {
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderGone, unfinished = true))
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("The backup folder no longer exists", substring = true).assertExists()
+        onNodeWithText("set it up again with another folder.", substring = true).assertExists()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+        onNodeWithText("An unfinished copy is checked before the next one.").assertDoesNotExist()
+        onNodeWithText("Change folder", substring = true).assertDoesNotExist()
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.KeyLost))
+        waitForIdle()
+        onNodeWithText("This schedule's key is gone from the device's secret store", substring = true).assertExists()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderUnsupported))
+        waitForIdle()
+        onNodeWithText("on this device's own storage, on Android 11 or later.", substring = true).assertExists()
+        backups.state.value = ScheduleState(loaded = true, folder = "A folder from another app", manualCleanup = ManualCleanup.Unknown, problem = ScheduleProblem.FolderUnsupported)
+        waitForIdle()
+        onNodeWithText("That folder's storage can't say how much space is free", substring = true).assertExists()
+    }
+
+    @Test
     fun anInterruptedCopyOffersTheSameFolderBeforeTurningOff() = runComposeUiTest {
         backups.state.value = running.copy(
             schedule = daily.copy(latest = CopyOutcome.LostAccess, unfinished = true),

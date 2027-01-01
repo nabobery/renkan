@@ -58,6 +58,7 @@ import app.renkan.backup.ScheduleProblem
 import app.renkan.backup.ScheduleState
 import app.renkan.backup.ScheduledBackups
 import app.renkan.backup.UNENCRYPTED_COPY_WARNING
+import app.renkan.backup.lostForGood
 
 internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
@@ -202,7 +203,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
                 Text("Restore folder access")
             }
-        } else if (schedule.unfinished) {
+        } else if (schedule.unfinished && schedule.latest !in lostForGood) {
             Line("An unfinished copy is checked before the next one.")
         }
         if (state.backingUp) Line("Making a copy now…")
@@ -430,6 +431,12 @@ internal fun CopyOutcome.text(offered: Set<ScheduleControl>) = when {
             "secret is gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
     this == CopyOutcome.LostAccess && ScheduleControl.ChangeFolder !in offered ->
         "The latest copy failed because Renkan can no longer use the folder. Turn the schedule off, then set it up again with a folder."
+    this == CopyOutcome.FolderUnsupported && ScheduleControl.ChangeFolder !in offered ->
+        "No copy is made in this folder because its storage can't say how much space is free. Turn the schedule off, then " +
+            "set it up again with a folder on this device's own storage, on Android 11 or later."
+    this == CopyOutcome.FolderGone && ScheduleControl.ChangeFolder !in offered ->
+        "The backup folder no longer exists, so no new copy can be made. The last saved copy was in that folder. Turn the " +
+            "schedule off, then set it up again with another folder."
     else -> text()
 }
 
@@ -448,6 +455,13 @@ internal fun CopyOutcome.text() = when (this) {
     CopyOutcome.LostAccess -> "The latest copy failed because Renkan can no longer use the folder. Choose another one with Change folder."
     CopyOutcome.Invalid -> "The latest copy didn't read back as written, so it doesn't count."
     CopyOutcome.Failed -> "The latest copy failed."
+    CopyOutcome.FolderUnsupported ->
+        "No copy is made in this folder because its storage can't say how much space is free. Choose another one with Change folder."
+    CopyOutcome.FolderGone ->
+        "The backup folder no longer exists, so no new copy can be made. The last saved copy was in that folder. Choose another one with Change folder."
+    CopyOutcome.KeyLost ->
+        "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted copy " +
+            "was written. Earlier copies still open with the recovery secret shown at setup. Turn the schedule off, then set it up again."
 }
 
 private fun ScheduleProblem.text() = when (this) {
@@ -455,6 +469,9 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.KeptOutOfRange -> "Keep from $FEWEST_KEPT_COPIES to $MOST_KEPT_COPIES copies."
     ScheduleProblem.NoFolder -> "Choose a folder first."
     ScheduleProblem.FolderUnusable -> "Renkan can't write copies to that folder. Choose another one."
+    ScheduleProblem.FolderUnsupported ->
+        "That folder's storage can't say how much space is free, so Renkan can't keep copies there. Choose a folder on this " +
+            "device's own storage, on Android 11 or later."
     ScheduleProblem.RestoreAccessFailed -> "Renkan couldn't restore access. Select the original backup folder and allow access."
     ScheduleProblem.SettingsUnreadable -> "The schedule's settings could not be read."
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."

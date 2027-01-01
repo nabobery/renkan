@@ -49,7 +49,9 @@ interface ScheduledBackups {
 
     /**
      * Stops the schedule. Its copies stay in the folder, and none of them is deleted later. While a copy left unfinished
-     * can't be checked yet, the schedule stays on and [ScheduleProblem.CopyUnfinished] says so.
+     * can't be checked yet, the schedule stays on and [ScheduleProblem.CopyUnfinished] says so. When the folder or key is
+     * gone for good, as [CopyOutcome.FolderGone] and [CopyOutcome.KeyLost] say, the unfinished copy can never be checked,
+     * so the schedule stops and leaves it in place.
      */
     fun turnOff()
 
@@ -182,6 +184,18 @@ enum class CopyOutcome {
     /** The copy read back differently from what was written. */
     Invalid,
     Failed,
+
+    /** The folder's storage can't report its free space, so no copy is made there. Another folder is needed. */
+    FolderUnsupported,
+
+    /** The folder no longer exists. Unlike [LostAccess], renewed access can't bring it back, so another folder is needed. */
+    FolderGone,
+
+    /**
+     * The schedule's key is gone from this device's secret store, so no encrypted copy can be made. Unlike
+     * [KeyUnavailable], waiting or unlocking the store can't bring it back, so the schedule has to be set up again.
+     */
+    KeyLost,
 }
 
 /** What the library says about backups, when it needs to. */
@@ -195,7 +209,11 @@ enum class BackupNotice {
 
 private val failedOutcomes = setOf(
     CopyOutcome.KeyUnavailable, CopyOutcome.TooLarge, CopyOutcome.Full, CopyOutcome.LostAccess, CopyOutcome.Invalid, CopyOutcome.Failed,
+    CopyOutcome.FolderUnsupported, CopyOutcome.FolderGone, CopyOutcome.KeyLost,
 )
+
+/** Outcomes that no wait or renewed access can fix, so an unfinished copy they leave can never be checked. */
+internal val lostForGood = setOf(CopyOutcome.FolderGone, CopyOutcome.KeyLost)
 
 /**
  * The notice the library shows for [schedule] at [now], after the one shown [before]. A copy waiting for other work or
@@ -223,6 +241,9 @@ enum class ScheduleProblem {
 
     /** The folder can't be used: it is missing, can't be written to, or holds the app's own files. */
     FolderUnusable,
+
+    /** The folder's storage can't report its free space, so copies can't be kept there. */
+    FolderUnsupported,
     RestoreAccessFailed,
     SettingsUnreadable,
 

@@ -3,6 +3,7 @@ package app.renkan.backup
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
@@ -10,18 +11,27 @@ import android.provider.DocumentsContract.Document
 import android.system.ErrnoException
 import android.system.OsConstants
 import app.renkan.library.index.BlockingCalls
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
+/**
+ * A scheduled copy's folder on a document provider. [volumeMounted] says whether the tree's volume is mounted, or null
+ * when it can't tell, and only a mounted volume whose provider no longer finds the folder reports it [FolderGone].
+ */
 internal class AndroidTreeDocuments(
     private val resolver: ContentResolver,
     reference: String,
     private val calls: BlockingCalls,
+    private val volumeMounted: (Uri) -> Boolean? = { null },
     private val availableBytes: (Uri) -> Long?,
 ) : TreeDocuments {
     constructor(context: Context, reference: String, calls: BlockingCalls) :
-        this(context.contentResolver, reference, calls, AndroidTreeSpace(context, calls)::available)
+        this(context.contentResolver, reference, calls, AndroidTreeSpace(context, calls))
+
+    private constructor(resolver: ContentResolver, reference: String, calls: BlockingCalls, space: AndroidTreeSpace) :
+        this(resolver, reference, calls, space::volumeMounted, space::available)
 
     private val tree = Uri.parse(reference).also {
         require(it.scheme == ContentResolver.SCHEME_CONTENT && DocumentsContract.isTreeUri(it))
@@ -29,13 +39,39 @@ internal class AndroidTreeDocuments(
     private val root = DocumentsContract.getTreeDocumentId(tree)
     private fun document(id: String) = DocumentsContract.buildDocumentUriUsingTree(tree, id)
 
-    override fun available() = availableBytes(tree)?.takeIf { it >= 0 }
+    override val supportsCopies = treeReportsSpace(Build.VERSION.SDK_INT, tree.authority)
+
+    override fun available(): Long? {
+        availableBytes(tree)?.takeIf { it >= 0 }?.let { return it }
+        // Only a tree whose space could have been read can say its folder is gone.
+        if (supportsCopies && tree == DocumentsContract.buildTreeDocumentUri(tree.authority, root) && gone()) throw FolderGone()
+        return null
+    }
+
+    /** A provider answers a query for a document it no longer has with nothing, or with [FileNotFoundException]. */
+    private fun gone(): Boolean {
+        if (volumeMounted(tree) != true) return false
+        val signal = CancellationSignal()
+        val found = try {
+            calls.run(signal::cancel) {
+                resolver.query(document(root), arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null, signal)?.use { it.count == 1 }
+            }
+        } catch (_: FileNotFoundException) {
+            null
+        }
+        return found != true
+    }
 
     override fun children(limit: Int): Map<String, String> {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, root)
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
         val signal = CancellationSignal()
-        val rows = calls.run(signal::cancel) { resolver.query(children, columns, null, null, null, signal) } ?: throw IOException()
+        val rows = try {
+            calls.run(signal::cancel) { resolver.query(children, columns, null, null, null, signal) }
+        } catch (missing: FileNotFoundException) {
+            if (gone()) throw FolderGone()
+            throw missing
+        } ?: throw if (gone()) FolderGone() else IOException()
         return rows.use {
             val result = mutableMapOf<String, String>()
             while (it.moveToNext()) {

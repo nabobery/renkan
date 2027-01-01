@@ -105,5 +105,7 @@ These trials exercise the adapters and `TreeSchedule` directly. The app skips th
 - `ManualCleanup.NearLimit` appears at `OneLeft`, and `Blocked` appears at the folder limit with a way to free space.
 - After manual cleanup the same schedule resumes on the next foreground entry without setting it up again.
 - Unknown space, a missing key, lost access and incomplete cleanup each show their own fixed words.
+- A folder from another provider is refused when it is chosen. A folder deleted after setup reads as gone, not as lost access, and a Keystore key removed after setup reads as lost, not unavailable. Either lets the schedule be turned off with an unfinished copy left in place.
+- After a failed or interrupted copy, the next try waits an hour, then twice as long after each further failure, up to a day, across restarts.
 
 Real app restarts, app updates, the Files app on other Android versions, removable volumes and providers that report no space still need their own evidence.

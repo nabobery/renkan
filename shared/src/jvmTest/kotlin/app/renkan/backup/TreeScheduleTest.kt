@@ -59,8 +59,12 @@ class TreeScheduleTest {
         var onDelete: () -> Unit = {}
         var conditionalDelete = true
         var count = 0
+        var supported = true
+        var gone = false
+        override val supportsCopies get() = supported
         override fun available() = space
         override fun children(limit: Int): Map<String, String> {
+            if (gone) throw FolderGone()
             onList()
             if (bytes.size + unrelated.size > limit) throw CopyRefused(CopyResult.TooLarge)
             return bytes.keys.associateWith { "copy-$it.rkn" } + unrelated
@@ -240,8 +244,11 @@ class TreeScheduleTest {
         withLibrary(path) { db ->
             provider.space = null
             assertEquals(CopyResult.CapacityUnavailable, schedule.onForeground(db))
+            assertEquals(now + FIRST_RETRY_MILLIS, schedule.status()!!.nextDue)
+            now += FIRST_RETRY_MILLIS
             provider.space = 0
             assertEquals(CopyResult.Full, schedule.onForeground(db))
+            assertEquals(0L, schedule.status()!!.nextDue)
             provider.space = capacity.writeBytes
             val busy = memory.reserve(1)
             try {
@@ -445,7 +452,7 @@ class TreeScheduleTest {
             assertEquals(TreeRoom.Unknown, schedule.folderRoom("folder"))
             now += day
             assertEquals(CopyResult.Failed, schedule.onForeground(db))
-            assertEquals(now, schedule.status()!!.nextDue)
+            assertEquals(now + FIRST_RETRY_MILLIS, schedule.status()!!.nextDue)
             assertEquals(setOf("1", "2", "3"), provider.bytes.keys)
             assertTrue(access.journal.read()!!.containsKey("owned.1"))
             provider.onList = {}
@@ -472,6 +479,7 @@ class TreeScheduleTest {
             assertEquals(TreeSizeLimit.Folder, open(access(path)).retention()!!.sizeLimit)
             assertEquals(CopyResult.TooLarge, schedule.onForeground(db))
             assertEquals(TreeSizeLimit.Copy, schedule.retention()!!.sizeLimit)
+            now += FIRST_RETRY_MILLIS
             provider.space = 0
             assertEquals(CopyResult.Full, schedule.onForeground(db))
             assertNull(schedule.retention()!!.sizeLimit)
@@ -493,7 +501,7 @@ class TreeScheduleTest {
             val status = schedule.retention()!!
             assertEquals(TreeSizeLimit.Copy, status.sizeLimit)
             assertEquals(0L, status.schedule.lastSuccess)
-            assertEquals(now + day, status.schedule.nextDue)
+            assertEquals(now + FIRST_RETRY_MILLIS, status.schedule.nextDue)
             assertFalse(status.schedule.unfinished)
         }
     }
@@ -513,9 +521,154 @@ class TreeScheduleTest {
             assertEquals(TreeSizeLimit.Folder, status.sizeLimit)
             assertEquals(TreeRoom.Blocked, status.room)
             assertEquals(0L, status.schedule.lastSuccess)
-            assertEquals(now + day, status.schedule.nextDue)
+            assertEquals(now + FIRST_RETRY_MILLIS, status.schedule.nextDue)
             assertEquals(setOf("1", "2"), provider.bytes.keys)
             assertFalse(access.journal.read()!!.containsKey("owned.2"))
+        }
+    }
+
+    @Test
+    fun aCopyThatFailsStaysDueAndWaitsLongerAfterEachFailureInARow() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            now = day
+            provider.onClose = { throw IOException() }
+            val hour = FIRST_RETRY_MILLIS
+            for (wait in listOf(hour, 2 * hour, 4 * hour, 8 * hour, 16 * hour, day, day)) {
+                assertEquals(CopyResult.Failed, schedule.onForeground(db))
+                assertEquals(now + wait, schedule.status()!!.nextDue)
+                assertEquals(0L, schedule.status()!!.lastSuccess)
+                now += wait - 1
+                assertEquals(CopyResult.NotDue, open(access(path)).onForeground(db))
+                now += 1
+            }
+            provider.onClose = {}
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            assertEquals(now, schedule.status()!!.lastSuccess)
+            assertEquals(nextDaily(now, day), schedule.status()!!.nextDue)
+            now = schedule.status()!!.nextDue
+            provider.onClose = { throw IOException() }
+            assertEquals(CopyResult.Failed, schedule.onForeground(db))
+            assertEquals(now + hour, schedule.status()!!.nextDue)
+        }
+    }
+
+    @Test
+    fun anInterruptedCopyIsTriedAgainAfterTheFirstWaitNotTheNextDay() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            now = day
+            // The app stops while the copy is written, so its document holds only part of it.
+            provider.onClose = {
+                provider.bytes[it] = byteArrayOf(1)
+                throw CancellationException()
+            }
+            assertFailsWith<CancellationException> { schedule.onForeground(db) }
+            provider.onClose = {}
+            val reopened = open(access(path))
+            assertTrue(reopened.status()!!.unfinished)
+            assertEquals(CopyResult.Interrupted, reopened.onForeground(db))
+            val status = reopened.status()!!
+            assertFalse(status.unfinished)
+            assertEquals(0L, status.lastSuccess)
+            assertEquals(now + FIRST_RETRY_MILLIS, status.nextDue)
+            now += FIRST_RETRY_MILLIS
+            assertEquals(CopyResult.Saved, reopened.onForeground(db))
+            assertEquals(now, reopened.status()!!.lastSuccess)
+            assertEquals(2 * day, reopened.status()!!.nextDue)
+        }
+    }
+
+    @Test
+    fun renewingAccessTriesAgainAtOnce() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            grants.writes.clear()
+            assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
+            assertEquals(now + FIRST_RETRY_MILLIS, schedule.status()!!.nextDue)
+            schedule.confirm("folder", DailyOptions(2), now, true)
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+        }
+    }
+
+    @Test
+    fun aProviderThatCantReportSpaceIsRefusedWithItsOwnResult() = libraryTest { path ->
+        val schedule = open(access(path))
+        provider.supported = false
+        assertEquals(TreeRoom.Unsupported, schedule.folderRoom("folder"))
+        provider.supported = true
+        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            now = day
+            provider.supported = false
+            assertEquals(CopyResult.FolderUnsupported, schedule.onForeground(db))
+            val status = schedule.retention()!!
+            assertEquals(TreeRoom.Unsupported, status.room)
+            assertEquals(CopyResult.FolderUnsupported, status.schedule.result)
+            assertEquals(0L, status.schedule.lastSuccess)
+            assertFalse(status.schedule.unfinished)
+            assertEquals(1, provider.count)
+            assertEquals(1L, schedule.discover("folder").scheduled.getValue(id).single().header.run!!.number)
+        }
+    }
+
+    @Test
+    fun aFolderThatIsGoneForGoodKeepsTheLastSuccessAndStaysDistinctFromLostAccess() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            now = day
+            provider.gone = true
+            assertEquals(CopyResult.FolderGone, schedule.onForeground(db))
+            assertEquals(0L, schedule.status()!!.lastSuccess)
+            assertEquals(1, provider.count)
+            now = schedule.status()!!.nextDue
+            provider.gone = false
+            provider.onRead = { throw CancellationException() }
+            assertFailsWith<CancellationException> { schedule.onForeground(db) }
+            provider.onRead = {}
+            provider.gone = true
+            val unfinished = open(access(path))
+            assertTrue(unfinished.status()!!.unfinished)
+            assertEquals(CopyResult.FolderGone, unfinished.onForeground(db))
+            assertEquals(CopyResult.FolderGone, unfinished.status()!!.result)
+            assertEquals(0L, unfinished.status()!!.lastSuccess)
+            grants.writes.clear()
+            assertEquals(CopyResult.LostAccess, unfinished.onForeground(db))
+        }
+    }
+
+    @Test
+    fun aKeyThatIsGoneForGoodIsToldApartFromOneThatCantBeReadYet() = libraryTest { path ->
+        var lost = false
+        key = RecoverySecret.generate()
+        val stored = key
+        val schedule = TreeSchedule(access(path), { _, _ -> provider }, memory, capacity, { free }, { now }) {
+            if (lost) throw SecretLost()
+            key
+        }
+        schedule.confirm("folder", DailyOptions(2, encrypted = true), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            now = day
+            key = null
+            assertEquals(CopyResult.KeyUnavailable, schedule.onForeground(db))
+            now = schedule.status()!!.nextDue
+            lost = true
+            assertEquals(CopyResult.KeyLost, schedule.onForeground(db))
+            assertEquals(0L, schedule.status()!!.lastSuccess)
+            assertEquals(1, provider.count)
+            lost = false
+            key = stored
+            now = schedule.status()!!.nextDue
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
         }
     }
 
@@ -532,6 +685,8 @@ class TreeScheduleTest {
         withLibrary(path) { db ->
             assertEquals(CopyResult.Failed, schedule.onForeground(db))
             assertEquals(0, provider.count)
+            assertEquals(now + FIRST_RETRY_MILLIS, schedule.status()!!.nextDue)
+            now += FIRST_RETRY_MILLIS
             val reopened = open(access(path))
             assertEquals(CopyResult.Saved, reopened.onForeground(db))
             assertEquals(1L, reopened.discover("folder").scheduled.getValue(id).single().header.run!!.number)

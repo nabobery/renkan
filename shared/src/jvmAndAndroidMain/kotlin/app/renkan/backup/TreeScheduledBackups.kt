@@ -207,9 +207,18 @@ internal class TreeScheduledBackups(
     /** The name a secret is kept under. Its identifier isn't secret: the schedule's records hold it. */
     private fun keyName(identifier: String) = identifier.take(32)
 
+    /**
+     * The secret the records name, or null while the store can't be read. Throws [SecretLost] when the store answers
+     * and holds none under that name, since then no wait brings it back.
+     */
     private suspend fun storedSecret(): RecoverySecret? = withContext(Dispatchers.IO) {
         val identifier = access.journal.read()?.getProperty("secretId") ?: return@withContext null
-        keys.loadOrNull(keyName(identifier))
+        val secret = try {
+            keys.load(keyName(identifier))
+        } catch (_: SecretStoreFailed) {
+            return@withContext null
+        }
+        secret ?: throw SecretLost()
     }
 
     /**
@@ -367,7 +376,8 @@ internal class TreeScheduledBackups(
             mutableState.update { it.copy(working = true, problem = null) }
             val room = schedule.folderRoom(tree)
             chosen = tree
-            mutableState.update { it.copy(folder = label(tree), manualCleanup = room.cleanup(), working = false) }
+            val problem = ScheduleProblem.FolderUnsupported.takeIf { room == TreeRoom.Unsupported }
+            mutableState.update { it.copy(folder = label(tree), manualCleanup = room.cleanup(), working = false, problem = problem) }
         }
     }
 
@@ -397,6 +407,7 @@ internal class TreeScheduledBackups(
             val tree = chosen ?: return@background refuse(ScheduleProblem.NoFolder)
             mutableState.update { it.copy(working = true, problem = null) }
             val room = schedule.folderRoom(tree)
+            if (room == TreeRoom.Unsupported) return@background refuse(ScheduleProblem.FolderUnsupported)
             if (room == TreeRoom.Blocked) {
                 mutableState.update { it.copy(manualCleanup = ManualCleanup.Blocked) }
                 return@background refuse(ScheduleProblem.FolderUnusable)
@@ -541,8 +552,10 @@ internal class TreeScheduledBackups(
         val settings = withContext(Dispatchers.IO) { access.journal.read() }
         val current = settings?.let { owner(it) ?: return ScheduleProblem.SettingsFailed }
         if (current?.unfinished == true) {
-            report(epoch, schedule.onForeground(library.openDatabase()))
-            if (schedule.status()?.unfinished == true) return ScheduleProblem.CopyUnfinished
+            val result = schedule.onForeground(library.openDatabase())
+            report(epoch, result)
+            // A copy in a folder or under a key that is gone for good can never be checked, so it is left in place.
+            if (schedule.status()?.unfinished == true && outcomeOf(result) !in lostForGood) return ScheduleProblem.CopyUnfinished
         }
         val name = current?.secretId?.let(::keyName)
         if (name != null && !withContext(Dispatchers.IO) { removals.record(name) }) return ScheduleProblem.SettingsFailed
@@ -733,7 +746,7 @@ internal fun TreeRoom.cleanup() = when (this) {
     TreeRoom.Available -> ManualCleanup.Normal
     TreeRoom.OneLeft -> ManualCleanup.NearLimit
     TreeRoom.Blocked -> ManualCleanup.Blocked
-    TreeRoom.Unknown -> ManualCleanup.Unknown
+    TreeRoom.Unknown, TreeRoom.Unsupported -> ManualCleanup.Unknown
 }
 
 private val treeTimes = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
