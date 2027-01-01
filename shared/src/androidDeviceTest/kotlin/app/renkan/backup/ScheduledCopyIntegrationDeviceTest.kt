@@ -217,15 +217,11 @@ class ScheduledCopyIntegrationDeviceTest {
                 override fun input(id: String) = provider.input(folder.requireCreated(id))
                 override fun output(id: String) = provider.output(folder.requireCreated(id))
 
-                override fun claimable(id: String): Boolean {
-                    folder.requireCreated(id)
+                override fun deleteIfUnchanged(id: String, digest: String): Boolean {
+                    check(!provider.deleteIfUnchanged(folder.requireCreated(id), digest))
                     declined++
                     return false
                 }
-
-                override fun createFolder(name: String): String = error("The trial creates no claim folder")
-                override fun move(id: String, folder: String): String = error("The trial moves no copy")
-                override fun delete(id: String) = error("The trial deletes no document")
             }
         }
 

@@ -95,13 +95,9 @@ class TreeScheduledBackupsTest {
             onRead()
             return synchronized(this) { bytes[id] }?.inputStream() ?: throw FileNotFoundException()
         }
-        override fun children(folder: String, limit: Int): Map<String, String> = throw FileNotFoundException()
 
-        // As on a document provider that can't move a document, no copy is claimed, so none is deleted.
-        override fun claimable(id: String) = false
-        override fun createFolder(name: String): String = throw IOException()
-        override fun move(id: String, folder: String): String = throw IOException()
-        override fun delete(id: String) = throw IOException()
+        // As on Android's document providers, nothing can be deleted only while it still matches.
+        override fun deleteIfUnchanged(id: String, digest: String) = false
     }
 
     /** A dedicated in-memory store that never holds a real credential. */

@@ -20,10 +20,6 @@ import kotlinx.coroutines.CancellationException
 /**
  * A scheduled copy's folder on a document provider. [volumeMounted] says whether the tree's volume is mounted, or null
  * when it can't tell. A failed space check or listing reports [FolderGone] only as [treeFolderGone] decides.
- *
- * SAF has no conditional delete, so cleanup moves a copy into a private claim folder with
- * [DocumentsContract.moveDocument] and checks the moved document before it deletes it. A document without
- * [Document.FLAG_SUPPORTS_MOVE] and [Document.FLAG_SUPPORTS_DELETE] isn't claimed, and its copy stays.
  */
 internal class AndroidTreeDocuments(
     private val resolver: ContentResolver,
@@ -57,10 +53,8 @@ internal class AndroidTreeDocuments(
         calls.run({}) { DocumentsContract.findDocumentPath(resolver, document(root)) }
     }
 
-    override fun children(limit: Int): Map<String, String> = children(root, limit)
-
-    override fun children(folder: String, limit: Int): Map<String, String> {
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder)
+    override fun children(limit: Int): Map<String, String> {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, root)
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
         val signal = CancellationSignal()
         val rows = try {
@@ -75,9 +69,8 @@ internal class AndroidTreeDocuments(
                 calls.checkpoint()
                 if (result.size >= limit) throw CopyRefused(CopyResult.TooLarge)
                 val id = it.getString(0)
-                if (id.isNullOrBlank() || id == root || id == folder || id in result) throw IOException()
-                val name = it.getString(1).orEmpty()
-                result[id] = if (it.getString(2) == Document.MIME_TYPE_DIR) "$name/" else name
+                if (id.isNullOrBlank() || id == root || id in result) throw IOException()
+                result[id] = if (it.getString(2) == Document.MIME_TYPE_DIR) "" else it.getString(1).orEmpty()
             }
             val extras = it.extras
             if (extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true || extras?.getString(DocumentsContract.EXTRA_ERROR) != null) throw IOException()
@@ -122,46 +115,8 @@ internal class AndroidTreeDocuments(
         }
     }
 
-    override fun claimable(id: String): Boolean {
-        val signal = CancellationSignal()
-        val columns = arrayOf(Document.COLUMN_FLAGS)
-        val flags = calls.run(signal::cancel) { resolver.query(document(id), columns, null, null, null, signal) }?.use {
-            if (it.moveToFirst()) it.getInt(0) else null
-        } ?: return false
-        return flags and Document.FLAG_SUPPORTS_MOVE != 0 && flags and Document.FLAG_SUPPORTS_DELETE != 0
-    }
-
-    override fun createFolder(name: String): String {
-        val uri = DocumentsContract.createDocument(resolver, document(root), Document.MIME_TYPE_DIR, name) ?: throw IOException()
-        val id = DocumentsContract.getDocumentId(uri)
-        valid(id != root && uri == document(id))
-        // A provider may rename a document it creates. A claim folder is found again only by its own name.
-        if (displayName(id) != name) {
-            DocumentsContract.deleteDocument(resolver, uri)
-            throw IOException()
-        }
-        return id
-    }
-
-    private fun displayName(id: String): String? {
-        val signal = CancellationSignal()
-        val columns = arrayOf(Document.COLUMN_DISPLAY_NAME)
-        return calls.run(signal::cancel) { resolver.query(document(id), columns, null, null, null, signal) }?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        }
-    }
-
-    override fun move(id: String, folder: String): String {
-        val uri = DocumentsContract.moveDocument(resolver, document(id), document(root), document(folder)) ?: throw IOException()
-        val moved = DocumentsContract.getDocumentId(uri)
-        valid(moved != root && moved != folder && uri == document(moved))
-        return moved
-    }
-
-    override fun delete(id: String) {
-        valid(id != root)
-        if (!DocumentsContract.deleteDocument(resolver, document(id))) throw IOException()
-    }
+    // SAF has no conditional delete. A provider can replace the document after the last read.
+    override fun deleteIfUnchanged(id: String, digest: String) = false
 }
 
 /**

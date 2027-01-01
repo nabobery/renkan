@@ -50,7 +50,7 @@ class TreeScheduleScreenTest {
     private val backups = OnlyCoreControls()
     private val daily = DailySchedule(7, notes = false, searches = false, Moment(3, "tomorrow"), Moment(1, "Monday"), CopyOutcome.Saved, unfinished = false)
     private val running = ScheduleState(loaded = true, scheduled = true, folder = "Documents/Backups", schedule = daily, manualCleanup = ManualCleanup.Normal)
-    private val limitation = "Renkan removes an older copy only after it moves the copy aside and checks it. Where this folder's storage can't move copies, you'll need to move older copies yourself."
+    private val limitation = "Renkan can't safely remove old copies automatically. You'll need to move them yourself."
     private val unchecked = "Renkan couldn't check how many files this folder holds."
     private val guidance = "Keep at least two verified copies from this schedule here. " +
         "Use your file manager to move only older copies from this schedule to another folder. If you're unsure, leave the files in place."

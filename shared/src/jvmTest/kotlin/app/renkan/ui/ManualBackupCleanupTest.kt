@@ -26,7 +26,7 @@ class ManualBackupCleanupTest {
     private val backups = BackupExportScreenTest.FakeSchedule()
     private val daily = DailySchedule(7, notes = false, searches = false, Moment(3, "tomorrow"), Moment(1, "Monday"), CopyOutcome.Saved, unfinished = false)
     private val running = ScheduleState(loaded = true, scheduled = true, folder = "Backups", schedule = daily)
-    private val limitation = "Renkan removes an older copy only after it moves the copy aside and checks it. Where this folder's storage can't move copies, you'll need to move older copies yourself."
+    private val limitation = "Renkan can't safely remove old copies automatically. You'll need to move them yourself."
     private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
     private val nearLimit = "This folder is close to Renkan's file limit."
     private val blocked = "Renkan can't save another backup in this folder because it has too many files."
