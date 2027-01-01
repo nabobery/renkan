@@ -6,8 +6,11 @@ It prints `compiled=true` or `compiled=false`, for $GITHUB_OUTPUT, and why on st
 code to compile. When Test and build succeeded, everything compiled. When it failed, the code compiled only
 if at least one task failed and every failed task is a test task, since any other failed task, such as a
 compile, manifest, resource or packaging task, would fail lint on the same error again. A failure that names
-no task, such as a configuration error, counts as not compiled.
+no task, such as a configuration error, or a log that cannot be read counts as not compiled. After a
+successful Test and build the log is not read.
 """
+
+from __future__ import annotations
 
 import argparse
 import re
@@ -18,9 +21,13 @@ TEST_TASKS = {":shared:jvmTest", ":shared:testAndroidHostTest", ":androidApp:tes
 FAILED_TASK = re.compile(r"^> Task (\S+) FAILED$")
 
 
-def compiled(outcome: str, log: str) -> tuple[bool, str]:
+def compiled(outcome: str, log_file: Path) -> tuple[bool, str]:
     if outcome == "success":
         return True, "Test and build succeeded"
+    try:
+        log = log_file.read_text(errors="replace")
+    except OSError as error:
+        return False, f"Test and build failed and its log cannot be read: {error}"
     failed = [match.group(1) for line in log.splitlines() if (match := FAILED_TASK.match(line))]
     if not failed:
         return False, "Test and build failed without naming a failed task"
@@ -35,8 +42,7 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--outcome", required=True)
     parser.add_argument("log", type=Path)
     options = parser.parse_args(arguments)
-    log = options.log.read_text(errors="replace") if options.log.is_file() else ""
-    result, reason = compiled(options.outcome, log)
+    result, reason = compiled(options.outcome, options.log)
     print(reason, file=sys.stderr)
     print(f"compiled={'true' if result else 'false'}")
     return 0

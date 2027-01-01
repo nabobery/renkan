@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import contextlib
 import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check_compiled
 
@@ -22,6 +25,14 @@ class CheckCompiledTest(unittest.TestCase):
         log = "> Task :shared:compileKotlinJvm FAILED\n"
         self.assertEqual("compiled=true\n", self.decide("success", log))
         self.assertEqual("compiled=true\n", self.decide("success", None))
+
+    def test_a_successful_build_does_not_read_its_log(self):
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("the log was read")):
+            self.assertEqual("compiled=true\n", self.decide("success", "> Task :shared:jvmTest FAILED\n"))
+
+    def test_a_failed_build_whose_log_cannot_be_read_did_not_compile(self):
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            self.assertEqual("compiled=false\n", self.decide("failure", "> Task :shared:jvmTest FAILED\n"))
 
     def test_failed_test_tasks_alone_compiled(self):
         log = ("> Task :shared:compileTestKotlinJvm\n"
