@@ -1,5 +1,6 @@
 package app.renkan.activation
 
+import app.renkan.source.DesktopGuest
 import app.renkan.source.FramedInput
 import app.renkan.source.HelperDeadlineException
 import app.renkan.source.HelperSupervisor
@@ -30,21 +31,61 @@ internal class DesktopTrial(private val files: PackageFiles, private val supervi
         } catch (_: SourceFailure) {
             return TrialReport(TrialOutcome.Unavailable)
         }
-        try {
+        return tryIn(guest, jar)
+    }
+
+    companion object {
+        /**
+         * Tries [jar] in [guest]'s epoch, which this ends. A report that the version started counts only when
+         * all of this held: the report came whole and nothing followed it; its answer ended; all of the code was
+         * written to the helper; the epoch was still running then and its connection heard no break of the
+         * protocol before it ended; and the adapter's trusted side then said `pass` with status 0. Anything
+         * less fails the trial, so the version that is active stays so.
+         */
+        suspend fun tryIn(guest: DesktopGuest, jar: VerifiedJar): TrialReport {
+            val claimed = try {
+                claim(guest, jar)
+            } finally {
+                withContext(NonCancellable) { guest.end() }
+            }
+            if (claimed.outcome !is TrialOutcome.Started) return claimed
+            if (guest.brokenBy != null) return TrialReport(TrialOutcome.Died)
+            val verdict = guest.awaitVerdict()
+            if (!verdict.passed) return TrialReport(TrialOutcome.Failed("The helper's confinement was not confirmed: $verdict."))
+            return claimed
+        }
+
+        /** What the helper says its trial found, once its answer and the code's transfer both ended while the epoch ran. */
+        private suspend fun claim(guest: DesktopGuest, jar: VerifiedJar): TrialReport {
             val line = try {
                 guest.trial(jar)
             } catch (failure: SourceFailure) {
                 return TrialReport(TrialOutcome.Failed(failure.message.orEmpty()))
             }
             val answer = try {
-                line.use { runInterruptible(Dispatchers.IO) { FramedInput(it.input).readAtMost(TrialAnswer.MAX_BYTES) } }
+                line.use {
+                    runInterruptible(Dispatchers.IO) {
+                        val report = FramedInput(it.input).readAtMost(TrialAnswer.MAX_BYTES)
+                        // Only the answer's end may follow the report.
+                        report.takeIf { _ -> it.input.read() == -1 }
+                    }
+                }
             } catch (_: IOException) {
-                currentCoroutineContext().ensureActive()
-                return TrialReport(if (guest.endedBecause is HelperDeadlineException) TrialOutcome.TimedOut else TrialOutcome.Died)
+                return ended(guest)
+            } ?: return TrialReport(TrialOutcome.Failed("The helper sent more than its report."))
+            val report = TrialAnswer.decode(answer) ?: return TrialReport(TrialOutcome.Failed("Its answer is not one Renkan can read."))
+            try {
+                guest.awaitAnsweredWhole()
+            } catch (_: IOException) {
+                return ended(guest)
             }
-            return TrialAnswer.decode(answer) ?: TrialReport(TrialOutcome.Failed("Its answer is not one Renkan can read."))
-        } finally {
-            withContext(NonCancellable) { guest.end() }
+            if (guest.died || guest.brokenBy != null) return ended(guest)
+            return report
+        }
+
+        private suspend fun ended(guest: DesktopGuest): TrialReport {
+            currentCoroutineContext().ensureActive()
+            return TrialReport(if (guest.endedBecause is HelperDeadlineException) TrialOutcome.TimedOut else TrialOutcome.Died)
         }
     }
 }

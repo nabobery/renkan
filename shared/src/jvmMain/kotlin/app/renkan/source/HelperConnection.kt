@@ -358,7 +358,8 @@ internal class HelperConnection(
     /**
      * The answer to one call, which only the helper writes. Closing it before its end cancels the call.
      * What arrives is copied into blocks of [HelperWire.MAX_DATA] bytes, so however small its frames,
-     * it holds little more than its credit.
+     * it holds little more than its credit. Once the connection is lost, an answer that had not ended
+     * gives nothing more, not even what it holds: it is cut, and a reader must not take part of it for all.
      */
     private inner class CallStream(private val id: Int) : SourceLine {
         /** All full but the last, which holds [filled] bytes. Reading starts at [offset] in the first. */
@@ -413,9 +414,9 @@ internal class HelperConnection(
                 if (length == 0) return 0
                 while (true) {
                     if (closed) throw IOException("The line is closed.")
+                    if (!ended) failure?.let { throw IOException("The helper ended.", it) }
                     if (buffered > 0) break
                     if (ended) return -1
-                    failure?.let { throw IOException("The helper ended.", it) }
                     await()
                 }
                 val chunk = chunks.first()

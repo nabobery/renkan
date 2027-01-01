@@ -40,6 +40,12 @@ import kotlin.system.exitProcess
  * - `cut-frame` says hello, then ends within the frame that answers its first call.
  * - `dribble` behaves as `echo` for its first call, with its answer one byte at a time.
  * - `credit-overflow <address>` answers the open, fetches at the address, then gives credit for it before reading anything.
+ *
+ * Each `trial-` mode takes a trial and all its code, then breaks the trial's answer in one way: `trial-truncated`
+ * cuts the report and ends the answer, `trial-no-end` sends the report and never ends the answer, `trial-break`
+ * sends the report, then a fetch, which no trial may make, then ends the answer, `trial-disconnect` sends the
+ * report and exits, and `trial-extra` sends a byte after the report and ends the answer. `trial-early` answers a
+ * trial whole as soon as it comes and never reads its code.
  */
 internal object ScriptedHelper {
     /** The source every trial of an `echo` helper finds. */
@@ -75,6 +81,20 @@ internal object ScriptedHelper {
                     send(HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))))
                     send(HelperFrame(HelperFrameType.AnswerEnd, 0))
                 }
+            }
+        }
+        val report = framed(TrialAnswer.encode(TrialReport(TrialOutcome.Started(listOf(TRIAL_SOURCE)))))
+        fun takeTrial(): HelperFrame {
+            while (true) {
+                val frame = reader.next() ?: exitProcess(0)
+                if (frame.type == HelperFrameType.Trial) return frame
+            }
+        }
+        fun takeTrialCode() {
+            val code = HelperCodeReader(HelperWire.trial(takeTrial().payload)!!)
+            while (!code.complete) {
+                val frame = reader.next() ?: exitProcess(0)
+                if (frame.type == HelperFrameType.Code) code.take(frame.payload)
             }
         }
         fun answerOpen() {
@@ -137,6 +157,36 @@ internal object ScriptedHelper {
                 exitProcess(0)
             }
             "unknown-call" -> send(HelperFrame(HelperFrameType.Answer, firstCall().id + 100, byteArrayOf(1)))
+            "trial-truncated" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report.copyOf(report.size - 3)))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-no-end" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+            }
+            "trial-break" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.invalid/", emptyList(), null).toBytes()))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-disconnect" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                exitProcess(0)
+            }
+            "trial-extra" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report + byteArrayOf(7)))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-early" -> {
+                takeTrial()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
             "fetch-backwards" -> {
                 answerOpen()
                 val request = FetchRequest("GET", args[1], emptyList(), null).toBytes()

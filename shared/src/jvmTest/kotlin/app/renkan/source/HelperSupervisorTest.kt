@@ -626,6 +626,60 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         assertEquals(1, launched.get())
     }
 
+    /** A helper that is no process, whose trusted side gives its verdict only once [release]d or its time ran out. */
+    private class Judged(private val process: FakeProcess = FakeProcess(confirms = true)) : HelperProcess by process {
+        private val released = CountDownLatch(1)
+        val asked = CompletableDeferred<Unit>()
+
+        fun release() = released.countDown()
+
+        override fun awaitVerdict(timeout: Duration): HelperVerdict {
+            asked.complete(Unit)
+            return if (released.await(timeout.inWholeMilliseconds, java.util.concurrent.TimeUnit.MILLISECONDS)) HelperVerdict(HelperVerdict.PASS, 0) else HelperVerdict.NONE
+        }
+    }
+
+    @Test
+    fun theNextHelperStartsOnlyOnceThePreviousOnesVerdictCame() = test {
+        val first = Judged()
+        val launched = AtomicInteger()
+        val supervisor = HelperSupervisor({ if (launched.incrementAndGet() == 1) first else FakeProcess(confirms = true) }, limits)
+        val guest = supervisor.started()
+        guest.end()
+        assertTrue(guest.awaitExit())
+        first.asked.await()
+        val next = async { supervisor.started() }
+        // Its launcher may still hold what the next one needs, so nothing starts meanwhile.
+        delay(200)
+        assertEquals(1, launched.get())
+        first.release()
+        next.await()
+        assertEquals(2, launched.get())
+        assertEquals(HelperVerdict(HelperVerdict.PASS, 0), guest.awaitVerdict())
+    }
+
+    @Test
+    fun aVerdictThatNeverComesHoldsUpTheNextHelperOnlyForItsLimit() = test {
+        val launched = AtomicInteger()
+        val supervisor = HelperSupervisor({ if (launched.incrementAndGet() == 1) Judged() else FakeProcess(confirms = true) }, limits.copy(verdict = 300.milliseconds))
+        val guest = supervisor.started()
+        // Before the epoch ends, so before its wait for the verdict begins.
+        val ending = TimeSource.Monotonic.markNow()
+        guest.end()
+        supervisor.started()
+        assertTrue(ending.elapsedNow() >= 300.milliseconds)
+        assertEquals(2, launched.get())
+        assertEquals(HelperVerdict.NONE, guest.awaitVerdict())
+    }
+
+    @Test
+    fun aHelperWhoseEndWasNotConfirmedHasNoVerdict() = test {
+        val supervisor = HelperSupervisor({ Judged(FakeProcess(confirms = false)).apply { release() } }, limits.copy(gracefulEnd = 100.milliseconds, exitConfirm = 100.milliseconds))
+        val guest = supervisor.started()
+        guest.end()
+        assertEquals(HelperVerdict.NONE, guest.awaitVerdict())
+    }
+
     @Test
     fun aSecondStartWhileOneRunsIsRefused() = test {
         val process = FakeProcess(confirms = true)

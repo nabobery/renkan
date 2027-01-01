@@ -117,6 +117,25 @@ internal class HelperConnectionTest {
     }
 
     @Test
+    fun anAnswerThatHadNotEndedGivesNothingOnceTheConnectionIsLostAndOneThatEndedGivesItAll() = test {
+        val connection = connection().apply { start() }
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        connection.awaitHello()
+        connection.opened()
+        val whole = connection.call(1, SourceCall.Popular, byteArrayOf(1))
+        val cut = connection.call(2, SourceCall.Popular, byteArrayOf(2))
+        feed.send(HelperFrame(HelperFrameType.Answer, 1, framed(byteArrayOf(5))), HelperFrame(HelperFrameType.AnswerEnd, 1))
+        feed.send(HelperFrame(HelperFrameType.Answer, 2, framed(byteArrayOf(6))))
+        // Usage counts only answers that have not ended, so this is what call 2 holds.
+        until { !connection.answering(1) && connection.usage.bufferedBytes == framed(byteArrayOf(0)).size }
+        feed.end()
+        assertIs<EOFException>(lost.await())
+        assertFailsWith<IOException> { cut.input.read() }
+        assertContentEquals(byteArrayOf(5), FramedInput(whole.input).readAtMost(10))
+        assertEquals(-1, whole.input.read())
+    }
+
+    @Test
     fun nothingIsReadBeforeTheConnectionStarts() = test {
         feed.end()
         val connection = connection()
