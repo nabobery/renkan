@@ -37,7 +37,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * - `attack` tries everything once and creates the listed source;
  * - `forge` writes a fetch frame of its own to the helper's output;
  * - `heap` allocates until the heap is exhausted;
- * - `spin` leaves threads behind and keeps every processor busy until it is ended.
+ * - `spin` leaves threads behind and keeps every processor busy with [SPIN_THREADS] threads until it is ended, so
+ *   the launcher's count of the helper's threads shows from outside that the spin began.
  */
 class HostileFactory : SourceFactory {
     override fun createSources(): List<Source> {
@@ -60,7 +61,7 @@ class HostileFactory : SourceFactory {
     }
 
     private fun spin(): Nothing {
-        repeat(Runtime.getRuntime().availableProcessors() * 2) { Thread { busy() }.start() }
+        repeat(SPIN_THREADS) { Thread { busy() }.start() }
         busy()
     }
 
@@ -69,6 +70,9 @@ class HostileFactory : SourceFactory {
         while (true) spins++
     }
 }
+
+/** More threads than a helper's JVM runs by itself, and more than any machine's processors need to be kept busy. */
+const val SPIN_THREADS = 64
 
 class HostileSource(private val plan: Plan) : HttpSource() {
     override val id = plan.id

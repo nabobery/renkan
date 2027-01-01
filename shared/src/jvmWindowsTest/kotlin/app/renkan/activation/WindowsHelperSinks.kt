@@ -8,10 +8,10 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
@@ -31,6 +31,7 @@ internal class Canaries(directory: Path, private val libraryPath: String) : Auto
     val registry = token()
     val environment = token()
     val values = listOf(library, archive, secret, registry, environment)
+    private val tokens = Honeytokens(values)
 
     val registryKey = "Software\\Renkan-helper-test-${token().take(16)}"
     val archiveFile: Path = directory.resolve("picked").resolve("Chapter 1.cbz")
@@ -62,13 +63,8 @@ internal class Canaries(directory: Path, private val libraryPath: String) : Auto
         db.write { it.catalog.addRepository("https://canary.example/$library/index.pb") }
     }
 
-    /** The canaries found in [data], as they are, in Base64 or in hexadecimal. */
-    fun foundIn(data: ByteArray): List<String> {
-        val text = data.decodeToString()
-        return values.filter { value ->
-            listOf(value, Base64.getEncoder().encodeToString(value.encodeToByteArray()), value.encodeToByteArray().toHexString()).any { it in text }
-        }
-    }
+    /** The canaries found in [data], in any form [Honeytokens] knows. */
+    fun foundIn(data: ByteArray): List<String> = tokens.foundIn(data)
 
     override fun close() {
         runCatching { run("reg", "delete", "HKCU\\$registryKey", "/f") }
@@ -86,43 +82,87 @@ internal class Canaries(directory: Path, private val libraryPath: String) : Auto
     }
 }
 
-/** A TCP and a UDP listener on this machine that a helper must never reach, which keep whatever arrives. */
+/**
+ * A TCP and a UDP listener on this machine that a helper must never reach, which keep whatever arrives, also a
+ * connection that only opens. [settle] is the barrier before a test looks: it stops them only once nothing waits to
+ * be accepted or received, and waits until every connection they took was read.
+ */
 internal class ControlSinks : AutoCloseable {
-    private val tcp = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
-    private val udp = DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+    private val tcp = ServerSocket(0, 50, InetAddress.getLoopbackAddress()).apply { soTimeout = POLL_MILLIS }
+    private val udp = DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).apply { soTimeout = POLL_MILLIS }
     val tcpPort: Int get() = tcp.localPort
     val udpPort: Int get() = udp.localPort
 
     /** Everything that reached either listener, one entry per connection or datagram. */
     val received = CopyOnWriteArrayList<ByteArray>()
 
-    init {
+    @Volatile
+    private var settling = false
+    private val readers = CopyOnWriteArrayList<Thread>()
+    private val listeners = listOf(
         thread(isDaemon = true, name = "control tcp") {
             while (true) {
                 val connection = try {
                     tcp.accept()
+                } catch (_: SocketTimeoutException) {
+                    if (settling) return@thread else continue
                 } catch (_: SocketException) {
                     return@thread
                 }
-                connection.use { received += it.getInputStream().readNBytes(1 shl 20) }
+                readers += thread(isDaemon = true, name = "control tcp connection") {
+                    // A connection that sends nothing still counts, and one that stays open is read for a bounded time.
+                    connection.use {
+                        it.soTimeout = READ_MILLIS
+                        val bytes = ByteArrayOutputStream()
+                        val buffer = ByteArray(8_192)
+                        runCatching {
+                            while (bytes.size() < MAX_BYTES) {
+                                val count = it.getInputStream().read(buffer, 0, minOf(buffer.size, MAX_BYTES - bytes.size()))
+                                if (count == -1) break
+                                bytes.write(buffer, 0, count)
+                            }
+                        }
+                        received += bytes.toByteArray()
+                    }
+                }
             }
-        }
+        },
         thread(isDaemon = true, name = "control udp") {
             val buffer = ByteArray(65_536)
             while (true) {
                 val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     udp.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    if (settling) return@thread else continue
                 } catch (_: SocketException) {
                     return@thread
                 }
                 received += packet.data.copyOf(packet.length)
             }
+        },
+    )
+
+    /** Returns once both listeners found nothing more waiting and every connection taken was read. Throws if that takes too long. */
+    fun settle() {
+        settling = true
+        // The listeners first, since only they add readers.
+        listeners.forEach { it.join(2L * READ_MILLIS) }
+        for (worker in listeners + readers) {
+            worker.join(2L * READ_MILLIS)
+            check(!worker.isAlive) { "The ${worker.name} listener did not finish." }
         }
+        close()
     }
 
     override fun close() {
         tcp.close()
         udp.close()
+    }
+
+    private companion object {
+        const val POLL_MILLIS = 200
+        const val READ_MILLIS = 5_000
+        const val MAX_BYTES = 1 shl 20
     }
 }

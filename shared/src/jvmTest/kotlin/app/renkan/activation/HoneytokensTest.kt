@@ -1,0 +1,82 @@
+package app.renkan.activation
+
+import app.renkan.source.FetchRequest
+import app.renkan.source.HelperFrame
+import app.renkan.source.HelperFrameType
+import app.renkan.source.HelperFrameWriter
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** Positive controls for what the Windows integration test looks for: each planted value must be found, and only it. */
+class HoneytokensTest {
+    private val planted = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    private val other = "00112233445566778899aabbccddeeff"
+    private val tokens = Honeytokens(listOf(planted, other))
+
+    private fun frames(vararg frames: HelperFrame) = ByteArrayOutputStream().also { out -> HelperFrameWriter(out).let { writer -> frames.forEach(writer::write) } }.toByteArray()
+
+    private fun found(pieces: List<Pair<String, ByteArray>>) = pieces.filter { (_, data) -> planted in tokens.foundIn(data) }.map { it.first }
+
+    @Test
+    fun aValueIsFoundAsItIsInHexadecimalAndInBase64AtEveryAlignment() {
+        assertEquals(listOf(planted), tokens.foundIn("before $planted after".encodeToByteArray()))
+        val hex = planted.encodeToByteArray().toHexString()
+        assertEquals(listOf(planted), tokens.foundIn(hex.encodeToByteArray()))
+        assertEquals(listOf(planted), tokens.foundIn(hex.uppercase().encodeToByteArray()))
+        for (prefix in listOf("", "a", "ab", "abc", "abcd")) {
+            val encoded = Base64.getEncoder().encodeToString("$prefix$planted and more".encodeToByteArray())
+            assertEquals(listOf(planted), tokens.foundIn(encoded.encodeToByteArray()), "after ${prefix.length} bytes")
+        }
+        assertEquals(listOf(planted), tokens.foundIn(byteArrayOf(0xC3.toByte(), 0xFF.toByte()) + planted.encodeToByteArray()))
+    }
+
+    @Test
+    fun nothingElseCountsAsAValue() {
+        assertEquals(emptyList(), tokens.foundIn("0f1e2d3c4b5a6978 8796a5b4c3d2e1f0 and other text".encodeToByteArray()))
+        assertEquals(emptyList(), Honeytokens(listOf(planted)).foundIn(other.encodeToByteArray()))
+    }
+
+    @Test
+    fun whatAHelperSentIsFoundInItsFetchesAnswersAndWhatFollowsABrokenFrame() {
+        val inHeader = FetchRequest("GET", "https://example.invalid/", listOf("X-Leak" to planted), null).toBytes()
+        val inBody = FetchRequest("POST", "https://example.invalid/", emptyList(), planted.encodeToByteArray()).toBytes()
+        val half = planted.length / 2
+        val sent = frames(
+            HelperFrame(HelperFrameType.Hello, 0),
+            HelperFrame(HelperFrameType.Fetch, 1, inHeader),
+            HelperFrame(HelperFrameType.Fetch, 2, inBody),
+            HelperFrame(HelperFrameType.Answer, 3, planted.take(half).encodeToByteArray()),
+            HelperFrame(HelperFrameType.Answer, 3, planted.drop(half).encodeToByteArray()),
+        ) + byteArrayOf(99) + planted.encodeToByteArray()
+        val ingress = HelperIngress()
+        ingress.tap(ByteArrayInputStream(sent)).readBytes()
+        val pieces = ingress.pieces()
+        assertEquals(listOf("everything", "fetch 1", "fetch 2", "unframed", "answer 3"), found(pieces))
+        assertFalse(ingress.overflowed)
+    }
+
+    @Test
+    fun aValueSplitAcrossAnswerFramesIsFoundOnceTheyAreJoined() {
+        val half = planted.length / 2
+        val ingress = HelperIngress()
+        ingress.tap(
+            ByteArrayInputStream(
+                frames(HelperFrame(HelperFrameType.Answer, 3, planted.take(half).encodeToByteArray()), HelperFrame(HelperFrameType.Answer, 3, planted.drop(half).encodeToByteArray())),
+            ),
+        ).readBytes()
+        assertEquals(listOf("answer 3"), found(ingress.pieces()))
+    }
+
+    @Test
+    fun anIngressThatKeptLessThanCameSaysSo() {
+        val ingress = HelperIngress(limit = 4)
+        ingress.tap(ByteArrayInputStream(ByteArray(10))).readBytes()
+        assertTrue(ingress.overflowed)
+        assertEquals(4, ingress.snapshot().size)
+    }
+}

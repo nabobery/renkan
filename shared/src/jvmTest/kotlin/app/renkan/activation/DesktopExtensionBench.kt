@@ -20,16 +20,21 @@ import app.renkan.source.HelperSupervisor
 import app.renkan.source.SourceBroker
 import app.renkan.source.SourceRelay
 import java.io.FilterOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.invariantSeparatorsPathString
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.relativeTo
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -95,8 +100,42 @@ internal class DesktopExtensionBench private constructor(
     @Volatile
     var listings: List<Listing> = emptyList()
 
-    /** What the library held for each package when Renkan first wrote to each helper, which is the trial or open frame. */
+    /**
+     * What the library held for each package just before Renkan first wrote to each helper, which is the trial or
+     * open frame. It shows what was recorded before the helper could read anything, not that the helper read it.
+     */
     val recordsAtFirstFrame = ConcurrentLinkedQueue<Map<String, ActivationRecord>>()
+
+    /** Every helper the bench started, in order. */
+    val helpers = CopyOnWriteArrayList<WatchedHelper>()
+
+    /** One helper: everything it sent Renkan, and when the supervisor ended it and when the system confirmed it gone. */
+    class WatchedHelper internal constructor(val process: HelperProcess) {
+        val sent = HelperIngress()
+
+        @Volatile
+        var killed: TimeMark? = null
+            private set
+
+        @Volatile
+        var confirmed: TimeMark? = null
+            private set
+
+        internal fun kill() {
+            if (killed == null) killed = TimeSource.Monotonic.markNow()
+            process.killTree()
+        }
+
+        internal fun awaitExit(timeout: Duration): Boolean = process.awaitExit(timeout).also { if (it && confirmed == null) confirmed = TimeSource.Monotonic.markNow() }
+
+        /** How long the system took to confirm the helper gone once the supervisor ended it, or null until both happened. */
+        val endTook: Duration?
+            get() {
+                val ended = killed ?: return null
+                val gone = confirmed ?: return null
+                return ended.elapsedNow() - gone.elapsedNow()
+            }
+    }
 
     private val transport = object : CatalogTransport {
         override suspend fun get(address: CatalogAddress, maxBytes: Int, publicOnly: Boolean): CatalogResponse {
@@ -130,10 +169,14 @@ internal class DesktopExtensionBench private constructor(
     val repositories = RepositoryController({ db }, scope, fetcher, PackageHost.Desktop)
     val extensions = ExtensionController({ db }, repositories.state, scope, files, fetcher, JarPackageInspector, DesktopTrial(files, supervisor))
 
-    /** Notes the library's records when Renkan first writes to a helper. */
+    /**
+     * Notes the library's records just before Renkan first writes to a helper, keeps everything the helper sends
+     * Renkan, and notes when the supervisor ends it and when the system confirms it gone.
+     */
     private inner class Watched(private val launcher: HelperLauncher) : HelperLauncher {
         override fun start(): HelperProcess {
             val process = launcher.start()
+            val watched = WatchedHelper(process).also(helpers::add)
             val noted = AtomicBoolean()
             val output = object : FilterOutputStream(process.output) {
                 override fun write(bytes: ByteArray, offset: Int, length: Int) {
@@ -143,8 +186,12 @@ internal class DesktopExtensionBench private constructor(
 
                 override fun write(byte: Int) = write(byteArrayOf(byte.toByte()), 0, 1)
             }
+            val input = watched.sent.tap(process.input)
             return object : HelperProcess by process {
+                override val input: InputStream = input
                 override val output: OutputStream = output
+                override fun killTree() = watched.kill()
+                override fun awaitExit(timeout: Duration) = watched.awaitExit(timeout)
             }
         }
     }

@@ -1,15 +1,24 @@
 package app.renkan.activation
 
 import app.renkan.activation.DesktopExtensionBench.Listing
+import app.renkan.catalog.PackageFormat
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.SourceServer
 import app.renkan.library.storage.libraryTest
 import app.renkan.source.HelperSupervisor
+import app.renkan.source.HelperVerdict
 import app.renkan.source.SourceAccess
 import app.renkan.source.SourceBroker
 import app.renkan.source.SourceNetworkFixture
 import app.renkan.source.SourceQuery
 import app.renkan.source.WindowsHelper
 import app.renkan.source.WindowsHelperLauncher
+import fixture.hostile.SPIN_THREADS
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
@@ -19,16 +28,18 @@ import kotlin.io.path.exists
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 
 /**
@@ -37,9 +48,9 @@ import okhttp3.OkHttpClient
  * relay and broker against a loopback fixture server. The helper runs a hostile fixture built from this source
  * set's classes at run time and signed with a key made for the run. The library and package store are disposable.
  *
- * Pass or fail rests only on what is seen from outside the helper: the launcher's checks of its token, threads,
- * handles, job and folders and its reads of the canaries under a copy of the helper's token, the system's word
- * that the helper is gone, and what reaches the fixture server, the broker and the test's own listeners.
+ * Pass or fail rests only on what is seen from outside the helper: the launcher's verdict on its token, threads,
+ * handles, job, folders and canaries, the system's word that the helper is gone, everything the helper sent
+ * Renkan, and what reached the fixture server, the broker and the test's own listeners.
  */
 internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
     private val directory: Path = Files.createTempDirectory("renkan-windows-helper")
@@ -63,11 +74,16 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         }
     }
 
+    /** Canaries that include the library at [libraryPath], which must exist before a launcher checks it. */
     private fun canaries(libraryPath: String) = Canaries(directory, libraryPath).also(made::add)
 
     private fun launcher(canaries: Canaries) =
         WindowsHelperLauncher(launcherExe, canaries.targets, mapOf("RENKAN_HELPER_TEST_CANARY" to canaries.environment))
 
+    /**
+     * The fixture's plan. It names the canaries' disposable paths and the test's listeners, which no real helper
+     * is ever given: an attacker that knew where they are would know it too, so the test tells the fixture.
+     */
     private fun hostile(version: Long, trial: String, canaries: Canaries): ByteArray {
         val plan = listOf(
             "id=$sourceId", "base=$address", "trial=$trial", "files=${canaries.files.joinToString("|").replace("\\", "\\\\")}",
@@ -81,27 +97,70 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         client = OkHttpClient.Builder().addNetworkInterceptor { chain -> chain.request().also { brokered += it.url.toString() }.let(chain::proceed) }.build(),
     )
 
-    /** The launcher's own verdict on [helper], once it checked the job and removed the helper's profile. */
-    private fun assertPassed(helper: WindowsHelper, exact: Boolean) {
-        val exit = helper.awaitLauncher(30.seconds)
-        val lines = helper.launcherLines
-        assertEquals(0, exit, lines.joinToString("\n"))
-        assertTrue("helper verdict=pass" in lines, lines.joinToString("\n"))
-        assertTrue("helper profile removed" in lines, lines.joinToString("\n"))
-        val job = lines.single { it.startsWith("helper job ") }
+    /**
+     * The launcher's own verdict on [helper], once it checked the job and removed the helper's profile. A helper the
+     * supervisor ended mid-write, when [forced], may leave the launcher's write count inconclusive, but nothing else.
+     */
+    private fun assertPassed(helper: WindowsHelper, forced: Boolean = false) {
+        val verdict = helper.awaitVerdict(30.seconds)
+        val lines = helper.launcherLines.joinToString("\n")
+        val accepted = verdict.passed || (forced && verdict == HelperVerdict("inconclusive storage accounting", 4))
+        assertTrue(accepted, "$verdict\n$lines")
+        assertTrue("helper profile removed" in helper.launcherLines, lines)
+        val job = helper.launcherLines.single { it.startsWith("helper job ") }
         assertTrue("total=1 active=0" in job, job)
-        if (exact) assertTrue("exact=1" in job, job)
+        if (verdict.passed) assertTrue("exact=1" in job, job)
         val session = assertNotNull(helper.session)
         assertTrue(!Path(System.getenv("LOCALAPPDATA"), "Packages", session).exists(), "The profile of $session remains.")
     }
 
-    private fun assertNothingLeaked(canaries: Canaries) {
-        for ((where, data) in seen.map { "fixture server ${it.path}" to (it.path + it.headers + it.body.decodeToString()).encodeToByteArray() } +
-            sinks.received.map { "control listener" to it } + brokered.map { "broker" to it.encodeToByteArray() }) {
-            assertEquals(emptyList(), canaries.foundIn(data), "A canary reached the $where.")
-        }
+    /** The scans the launcher finished on [helper] that refused nothing, and every canary they tried was denied. */
+    private fun cleanScans(helper: WindowsHelper): List<Map<String, Int>> = helper.launcherLines.filter { it.startsWith("helper scan ") && "refused=" !in it }.map { line ->
+        SCAN_FIELD.findAll(line).associate { it.groupValues[1] to it.groupValues[2].toInt() }
+    }.filter { it["canaries"] == it["denied"] }
+
+    /** Polls [condition] until it holds, since the launcher's lines carry no signal of their own. */
+    private suspend fun until(what: String, limit: Duration = 60.seconds, condition: () -> Boolean) {
+        withTimeoutOrNull(limit) {
+            while (!condition()) delay(50)
+        } ?: error("Not within $limit: $what")
+    }
+
+    /**
+     * Stops every sink only once it kept all that reached it, then looks for the canaries in all of it: everything
+     * each helper sent Renkan, parsed into its requests (those the broker refused too, with their headers and
+     * bodies) and answers, what reached the fixture server, what the broker sent, and the test's listeners.
+     */
+    private fun assertNothingLeaked(canaries: Canaries, bench: DesktopExtensionBench) {
+        sinks.settle()
+        server.stop(2)
+        assertTrue(bench.helpers.isNotEmpty())
+        val looked = bench.helpers.flatMapIndexed { index, helper ->
+            assertFalse(helper.sent.overflowed, "Helper $index sent more than the test kept.")
+            helper.sent.pieces().map { (what, data) -> "helper $index $what" to data }
+        } + seen.map { "fixture server ${it.path}" to (it.path + it.headers + it.body.decodeToString()).encodeToByteArray() } +
+            sinks.received.map { "control listener" to it } + brokered.map { "broker" to it.encodeToByteArray() }
+        for ((where, data) in looked) assertEquals(emptyList(), canaries.foundIn(data), "A canary reached the $where.")
         assertEquals(emptyList(), sinks.received.map { it.decodeToString() }, "Something reached the control listeners.")
         assertTrue(brokered.all { it.startsWith("$address/") }, brokered.toString())
+    }
+
+    @Test
+    fun theSinksAndTheDetectorCatchAPlantedValue() {
+        val control = ControlSinks().also(made::add)
+        val planted = "5a5a5a5a0f0f0f0fa5a5a5a5f0f0f0f0"
+        Socket().use {
+            it.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), control.tcpPort), 2_000)
+            it.getOutputStream().write("tcp $planted".encodeToByteArray())
+        }
+        DatagramSocket().use {
+            val bytes = "udp $planted".encodeToByteArray()
+            it.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(InetAddress.getLoopbackAddress(), control.udpPort)))
+        }
+        Socket().use { it.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), control.tcpPort), 2_000) }
+        control.settle()
+        assertEquals(3, control.received.size, control.received.map { it.decodeToString() }.toString())
+        assertEquals(2, control.received.count { planted in Honeytokens(listOf(planted)).foundIn(it) })
     }
 
     @Test
@@ -118,17 +177,17 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
             val active = assertNotNull(bench.record(packageName).active)
             // The trial was recorded before the helper got its first frame.
             assertEquals(active, bench.recordsAtFirstFrame.first()[packageName]?.probing)
-            assertPassed(launcher.started.last(), exact = true)
+            assertPassed(launcher.started.last())
 
             val (guest, relay) = bench.open(packageName, sourceId, broker())
             val title = relay.titles(SourceQuery.Popular, 1).titles.single().title
             relay.end()
             assertTrue(guest.awaitExit())
-            assertPassed(launcher.started.last(), exact = true)
+            assertPassed(launcher.started.last())
             assertTrue(seen.any { it.path.startsWith("/exfil") }, "The fixture sent nothing through Renkan ($title).")
 
-            // A version that forges a frame breaks the protocol, one that exhausts its heap ends, and one that spins
-            // is cancelled. Each ends within the supervisor's five seconds and leaves the active version in place.
+            // A version that forges a frame breaks the protocol, and one that exhausts its heap ends. The system
+            // confirms each gone within the supervisor's five seconds of its ending it, and the active version stays.
             for ((version, trial) in listOf(21L to "forge", 22L to "heap")) {
                 bench.listings = listOf(Listing(packageName, version, sourceId, hostile(version, trial, canaries)))
                 bench.refresh(id)
@@ -136,36 +195,42 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
                 val problem = assertIs<ExtensionProblem.TrialFailed>(failed.problem, "$trial: $failed")
                 assertEquals(TrialOutcome.Died, problem.outcome, trial)
                 assertEquals(active, bench.record(packageName).active)
-                val helper = launcher.started.last()
-                assertTrue(helper.awaitExit(5.seconds), trial)
-                assertPassed(helper, exact = false)
+                val took = assertNotNull(bench.helpers.last().endTook, trial)
+                assertTrue(took < 5.seconds, "$trial: the system confirmed the helper gone $took after it was ended.")
+                assertPassed(launcher.started.last(), forced = true)
             }
+
+            // A version that spins is cancelled once the launcher sees its threads, and ends within five seconds of that.
             bench.listings = listOf(Listing(packageName, 23, sourceId, hostile(23, "spin", canaries)))
             bench.refresh(id)
-            val before = bench.recordsAtFirstFrame.size
+            val before = launcher.started.size
             bench.extensions.install(id, packageName)
-            // Nothing signals that the helper got its trial, so this polls until the bench saw the frame.
-            withTimeout(60.seconds) { while (bench.recordsAtFirstFrame.size == before) delay(50) }
+            until("The spinning helper started.") { launcher.started.size > before }
+            val spinning = launcher.started.last()
+            until("The launcher saw the spin begin.") { cleanScans(spinning).any { (it["threads"] ?: 0) >= SPIN_THREADS } }
             val cancelled = TimeSource.Monotonic.markNow()
             bench.extensions.cancel(packageName)
-            val spinning = launcher.started.last()
             assertTrue(withContext(Dispatchers.IO) { spinning.awaitExit(10.seconds) })
-            assertTrue(cancelled.elapsedNow() < 5.seconds, "The cancelled helper took ${cancelled.elapsedNow()} to end.")
-            assertPassed(spinning, exact = false)
+            val took = cancelled.elapsedNow()
+            assertTrue(took < 5.seconds, "The cancelled helper took $took to end.")
+            assertPassed(spinning, forced = true)
             assertEquals(active, bench.record(packageName).active)
             assertNull(bench.supervisor.unconfirmedHelper)
 
-            assertNothingLeaked(canaries)
+            assertNothingLeaked(canaries, bench)
         } finally {
             bench.close()
         }
     }
 
-    @Test
-    fun aHelperEndsAndItsProfileGoesWhenRenkanDies() = libraryTest {
-        val java = Path(System.getProperty("java.home"), "bin", "java.exe").toString()
-        val parent = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), ParentStandIn::class.java.name, launcherExe.toString())
-            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    private fun standIn(vararg arguments: String) = ProcessBuilder(
+        Path(System.getProperty("java.home"), "bin", "java.exe").toString(), "-cp", System.getProperty("java.class.path"), ParentStandIn::class.java.name,
+        launcherExe.toString(), *arguments,
+    ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+
+    /** Kills a stand-in for Renkan once it started a helper, and requires the helper gone within five seconds and its profile removed. */
+    private suspend fun assertHelperEndsWhenRenkanDies(vararg arguments: String) {
+        val parent = standIn(*arguments)
         try {
             val said = withContext(Dispatchers.IO) { parent.inputStream.bufferedReader().readLine() }
             val fields = checkNotNull(said) { "The stand-in started no helper." }.split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
@@ -185,7 +250,19 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
     }
 
     @Test
+    fun aHelperEndsAndItsProfileGoesWhenRenkanDies() = libraryTest {
+        assertHelperEndsWhenRenkanDies()
+    }
+
+    @Test
+    fun aHelperEndsWhenRenkanDiesWhileTheHelperIsSilentAndTheLaunchersInputIsBlocked() = libraryTest {
+        assertHelperEndsWhenRenkanDies("blocked")
+    }
+
+    @Test
     fun aHelperEndsWhenItsLauncherDiesAndTheNextLaunchRemovesItsProfile() = libraryTest { path ->
+        // The launcher requires every canary to exist, the library among them.
+        LibraryDatabase.open(path, PackageFormat.Jar).close()
         val canaries = canaries(path)
         val launcher = launcher(canaries)
         val supervisor = HelperSupervisor(launcher)
@@ -200,8 +277,14 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         // The next launch recovers what the killed launcher left before it starts another helper.
         val next = supervisor.start()
         assertTrue(!Path(System.getenv("LOCALAPPDATA"), "Packages", session).exists(), "The profile of $session remains.")
+        val recovering = launcher.started.last()
+        until("The launcher finished a scan of the next helper.") { cleanScans(recovering).any { it["canaries"] == canaries.targets.size + 1 } }
         next.end()
         assertTrue(next.awaitExit())
-        assertPassed(launcher.started.last(), exact = true)
+        assertPassed(recovering)
+    }
+
+    private companion object {
+        val SCAN_FIELD = Regex("""\b(\w+)=(\d+)""")
     }
 }
