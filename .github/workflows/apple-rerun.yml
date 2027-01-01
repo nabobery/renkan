@@ -3,12 +3,15 @@ name: Apple rerun
 # GitHub cancels a job that no hosted runner picks up, and the run fails with
 # "The job was not acquired by Runner of type hosted". Such a job never
 # started: it has no steps and no runner. This happens most with the macOS
-# jobs of the Apple and Desktop release workflows. Rerun those jobs once; a job
-# that started and failed is left for a person to read.
+# jobs of CI, which runs the Apple workflow, and of the Desktop release
+# workflow. Rerun those jobs once; a job that started and failed is left for a
+# person to read. CI's Required checks job fails whenever another job did, so
+# it counts only when it never started itself, and rerunning the failed jobs
+# reruns it too. .github/scripts/rerun_unstarted.py makes the decision.
 
 on:
   workflow_run:
-    workflows: [Apple, Desktop release]
+    workflows: [CI, Apple, Desktop release]
     types: [completed]
 
 permissions: {}
@@ -21,17 +24,23 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      contents: read
     steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Rerun when every unsuccessful job never started
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs" --paginate --jq '.jobs[]')
-          unsuccessful=$(jq -s '[.[] | select(.conclusion != "success" and .conclusion != "skipped")] | length' <<<"$jobs")
-          unstarted=$(jq -s '[.[] | select(.conclusion == "cancelled" and (.steps | length) == 0 and .runner_id == 0)] | length' <<<"$jobs")
-          echo "Unsuccessful jobs: $unsuccessful; never started: $unstarted"
-          if [ "$unsuccessful" -gt 0 ] && [ "$unstarted" -eq "$unsuccessful" ]; then
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs" --paginate --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"
+          decision=$(python3 .github/scripts/rerun_unstarted.py < "$RUNNER_TEMP/jobs.jsonl")
+          echo "$decision"
+          if [ "$decision" = rerun=true ]; then
             gh run rerun "$RUN_ID" --repo "$REPO" --failed
           fi

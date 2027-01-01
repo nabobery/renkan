@@ -9,7 +9,7 @@ when a folder holds no XML files, and when:
 - a run skips a test the baseline does not list for its operating system, or runs one the baseline lists;
 - a test of the inventory ran in no shard, a shard ran a test the inventory lacks, two shards ran the same
   test, or a shard ran no tests;
-- the shard list names a class the inventory lacks.
+- the shard list names a class the inventory lacks, or names one twice.
 """
 
 import argparse
@@ -62,7 +62,15 @@ def skip_baseline(file: Path) -> dict[str, set[str]]:
 
 
 def shard_list(file: Path) -> list[str]:
-    return [line.strip() for line in file.read_text().splitlines() if line.strip() and not line.startswith("#")]
+    names: list[str] = []
+    for number, line in enumerate(file.read_text().splitlines(), start=1):
+        name = line.strip()
+        if not name or name.startswith("#"):
+            continue
+        if name in names:
+            raise ValueError(f"{file}:{number} lists {name} twice")
+        names.append(name)
+    return names
 
 
 def skip_problems(name: str, tests: dict[str, bool], expected: set[str]) -> list[str]:
@@ -106,6 +114,7 @@ def main(arguments: list[str]) -> int:
         baseline = skip_baseline(options.skips)
         inventory = results(options.inventory)
         shards = [(str(folder), results(folder)) for folder in options.shards]
+        listed = shard_list(options.shard_list) if options.shard_list else []
     except ValueError as error:
         print(f"::error::{error}")
         return 1
@@ -119,9 +128,8 @@ def main(arguments: list[str]) -> int:
         for name, run in shards:
             print(f"{name} ({options.shard_os}): {len(run.tests)} tests in {len(run.classes)} classes, "
                   f"{sum(run.tests.values())} skipped.")
-    if options.shard_list:
-        found += [f"{options.shard_list} names {name}, which is no test class of {options.inventory}"
-                  for name in shard_list(options.shard_list) if name not in inventory.classes]
+    found += [f"{options.shard_list} names {name}, which is no test class of {options.inventory}"
+              for name in listed if name not in inventory.classes]
     for problem in found:
         print(f"::error::{problem}")
     if found:
