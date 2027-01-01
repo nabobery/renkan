@@ -491,6 +491,8 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
 // Standard output carries nothing but the helper's frames: the launcher's own lines go to standard error. Before
 // resuming the helper the launcher waits for Renkan to take its own handle to it, so Renkan can confirm its exit.
 // While the helper runs, and once it ended, the launcher checks it from outside and ends it on the first failure.
+// It holds a handle to Renkan's process from its start and ends the helper as soon as Renkan is gone, whatever
+// the relays are blocked in.
 
 namespace helper {
 
@@ -613,8 +615,30 @@ struct Link {
     }
 };
 
+// A handle to the process that started the launcher, which is Renkan, taken before anything else. It must have
+// started before the launcher and still run, so a process that later got Renkan's ID is never taken for it.
+Handle openParent() {
+    auto snapshot = own(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0), "process snapshot");
+    PROCESSENTRY32W entry{sizeof(entry)};
+    DWORD self = GetCurrentProcessId(), parentId = 0;
+    for (BOOL more = Process32FirstW(snapshot.get(), &entry); more; more = Process32NextW(snapshot.get(), &entry)) {
+        if (entry.th32ProcessID == self) {
+            parentId = entry.th32ParentProcessID;
+            break;
+        }
+    }
+    require(parentId != 0, "find Renkan");
+    auto parent = own(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentId), "open Renkan");
+    FILETIME parentStart, selfStart, exited, kernel, user;
+    check(GetProcessTimes(parent.get(), &parentStart, &exited, &kernel, &user), "Renkan's start time");
+    check(GetProcessTimes(GetCurrentProcess(), &selfStart, &exited, &kernel, &user), "launcher start time");
+    require(CompareFileTime(&parentStart, &selfStart) <= 0, "Renkan is gone");
+    require(WaitForSingleObject(parent.get(), 0) == WAIT_TIMEOUT, "Renkan is gone");
+    return parent;
+}
+
 // Waits for the one byte Renkan sends once it holds its own handle to the suspended helper.
-void awaitResume() {
+void awaitResume(HANDLE parent) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     auto deadline = GetTickCount64() + resumeMillis;
     for (;;) {
@@ -622,7 +646,7 @@ void awaitResume() {
         check(PeekNamedPipe(in, nullptr, 0, nullptr, &available, nullptr), "wait for Renkan");
         if (available) break;
         require(GetTickCount64() < deadline, "Renkan did not take the helper");
-        Sleep(10);
+        require(WaitForSingleObject(parent, 10) == WAIT_TIMEOUT, "Renkan is gone");
     }
     char ack = 0;
     DWORD read = 0;
@@ -683,19 +707,92 @@ Types ownTypes() {
     return types;
 }
 
-// What one look at the running helper found. refused names the first failure, if any.
+// What one look at the running helper found. refused names the first failure, if any. A look that could not see
+// everything it looks at is refused too.
 struct Scan {
     unsigned threads = 0, impersonating = 0, handles = 0, keys = 0, tokens = 0, capable = 0, pipes = 0, otherPipes = 0;
+    unsigned canaries = 0, denied = 0;
     string refused;
 };
 
-// Checks the helper's token, each of its threads and its handle table from outside. controlEnd and dataEnd are the
-// launcher's own handles to the helper's ends of its pipes, the only pipes it may hold.
-Scan scan(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd) {
+// What one scan works on, all of it its own: handles it duplicated and a copy of the session's SID. A scan that runs
+// past its deadline is left behind while the launcher closes its own handles and frees the SID. Its copy of the output
+// pipe's end then keeps that pipe open, so the launcher drains it for drainMillis and no longer.
+struct ScanInput {
+    Handle process, controlEnd, dataEnd;
+    DWORD pid = 0;
+    std::vector<BYTE> sid;
+    Types types;
+    std::vector<relay::Target> targets;
+};
+
+Handle duplicated(HANDLE source) {
+    HANDLE copy;
+    check(DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS),
+          "copy a handle for a scan");
+    return Handle(copy);
+}
+
+std::vector<BYTE> copiedSid(PSID sid) {
+    std::vector<BYTE> copy(GetLengthSid(sid));
+    check(CopySid(DWORD(copy.size()), copy.data(), sid), "copy the SID for a scan");
+    return copy;
+}
+
+DWORD reach(const relay::Target& target);
+
+// How many canaries were tried under an impersonation copy of the helper's primary token, how many were denied, and
+// why the check fails, if it does. The launcher must reach each itself, so a denial is the token's doing and not a
+// missing target.
+struct CanaryResult {
+    unsigned checked = 0, denied = 0;
+    string refused;
+};
+
+CanaryResult canaryCheck(HANDLE process, const std::vector<relay::Target>& targets) {
+    CanaryResult result;
+    result.checked = unsigned(targets.size());
+    for (const auto& target : targets) {
+        if (auto error = reach(target)) {
+            result.refused = "canary unreachable " + std::to_string(error);
+            return result;
+        }
+    }
+    HANDLE raw;
+    check(OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &raw), "helper token");
+    Handle primary(raw);
+    HANDLE copy;
+    check(DuplicateTokenEx(raw, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation,
+                           &copy), "copy helper token");
+    Handle impersonation(copy);
+    std::vector<DWORD> results(targets.size(), ERROR_BAD_IMPERSONATION_LEVEL);
+    std::thread([&] {
+        if (!SetThreadToken(nullptr, impersonation.get())) return;
+        SECURITY_IMPERSONATION_LEVEL level{};
+        DWORD size;
+        if (GetTokenInformation(GetCurrentThreadToken(), TokenImpersonationLevel, &level, sizeof(level), &size) &&
+            level == SecurityImpersonation) {
+            for (size_t i = 0; i < targets.size(); ++i) results[i] = reach(targets[i]);
+        }
+        RevertToSelf();
+    }).join();
+    result.denied = unsigned(std::count(results.begin(), results.end(), DWORD(ERROR_ACCESS_DENIED)));
+    if (result.denied != result.checked) result.refused = "canary reached";
+    return result;
+}
+
+// Checks the helper's token, each of its threads, its handle table and, when there are any, the canaries from
+// outside. The scan's pipe ends are duplicates of the launcher's own handles to the helper's ends of its pipes, the
+// only pipes it may hold.
+Scan scan(const ScanInput& input) {
     Scan found;
     auto refuse = [&](const string& why) {
         if (found.refused.empty()) found.refused = why;
     };
+    HANDLE process = input.process.get(), controlEnd = input.controlEnd.get(), dataEnd = input.dataEnd.get();
+    auto sid = PSID(const_cast<BYTE*>(input.sid.data()));
+    auto pid = input.pid;
+    auto types = input.types;
     HANDLE raw;
     if (!OpenProcessToken(process, TOKEN_QUERY, &raw)) {
         refuse("open token " + std::to_string(GetLastError()));
@@ -720,7 +817,8 @@ Scan scan(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, H
     }
     Handle threads(snapshot);
     THREADENTRY32 entry{sizeof(entry)};
-    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+    BOOL more = Thread32First(snapshot, &entry);
+    for (; more; more = Thread32Next(snapshot, &entry)) {
         if (entry.th32OwnerProcessID != pid) continue;
         HANDLE opened = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
         if (!opened) {
@@ -741,6 +839,8 @@ Scan scan(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, H
             refuse("thread token " + std::to_string(GetLastError()));
         }
     }
+    // The walk ends only when the snapshot has no more threads. Anything else leaves threads unseen.
+    if (DWORD ended = GetLastError(); ended != ERROR_NO_MORE_FILES) refuse("thread walk " + std::to_string(ended));
     if (!found.threads) refuse("no threads");
     if (found.impersonating) refuse("impersonating thread");
 
@@ -770,22 +870,48 @@ Scan scan(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, H
             }
         } else if (CompareObjectHandles(copy, controlEnd) || CompareObjectHandles(copy, dataEnd)) {
             ++found.pipes;
-        } else if (GetFileType(copy) == FILE_TYPE_PIPE) {
-            ++found.otherPipes;
+        } else {
+            SetLastError(NO_ERROR);
+            DWORD type = GetFileType(copy);
+            // FILE_TYPE_UNKNOWN is also what a failed query returns, which says nothing of the handle.
+            if (type == FILE_TYPE_UNKNOWN && GetLastError() != NO_ERROR) refuse("file type " + std::to_string(GetLastError()));
+            if (type == FILE_TYPE_PIPE) ++found.otherPipes;
         }
     }
     if (found.keys) refuse("registry handles");
     if (found.capable) refuse("capable tokens");
     if (found.otherPipes) refuse("pipes or sockets");
+    if (!input.targets.empty()) {
+        auto canaries = canaryCheck(process, input.targets);
+        found.canaries = canaries.checked;
+        found.denied = canaries.denied;
+        refuse(canaries.refused);
+    }
     return found;
 }
 
-// Runs scan on a thread of its own, so a query that blocks cannot hold up the launcher.
-Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd) {
-    std::packaged_task<Scan()> task([=] { return scan(process, pid, sid, types, controlEnd, dataEnd); });
+// Runs scan on a thread of its own, within scanLimit, so a query that blocks cannot hold up the launcher. What the
+// scan uses it owns, so one left behind after its deadline touches nothing the launcher closes or frees.
+Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd,
+                const std::vector<relay::Target>& targets) {
+    Scan found;
+    std::shared_ptr<ScanInput> input;
+    try {
+        input = std::make_shared<ScanInput>();
+        input->process = duplicated(process);
+        input->controlEnd = duplicated(controlEnd);
+        input->dataEnd = duplicated(dataEnd);
+        input->pid = pid;
+        input->sid = copiedSid(sid);
+        input->types = types;
+        input->targets = targets;
+    } catch (const std::exception& error) {
+        found.refused = string("scan ") + error.what();
+        return found;
+    }
+    std::packaged_task<Scan()> task([input] { return scan(*input); });
     auto result = task.get_future();
     std::thread(std::move(task)).detach();
-    Scan found;
     if (result.wait_for(scanLimit) != std::future_status::ready) {
         found.refused = "scan timeout";
         return found;
@@ -853,35 +979,6 @@ DWORD reach(const relay::Target& target) {
     return ERROR_SUCCESS;
 }
 
-// Tries every target under an impersonation copy of the helper's primary token. Every one must be denied, and the
-// launcher must reach each itself, so a denial is the token's doing and not a missing target.
-string canaryCheck(HANDLE process, const std::vector<relay::Target>& targets) {
-    for (const auto& target : targets) {
-        if (auto error = reach(target)) return "canary unreachable " + std::to_string(error);
-    }
-    HANDLE raw;
-    check(OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &raw), "helper token");
-    Handle primary(raw);
-    HANDLE copy;
-    check(DuplicateTokenEx(raw, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation,
-                           &copy), "copy helper token");
-    Handle impersonation(copy);
-    std::vector<DWORD> results(targets.size(), ERROR_BAD_IMPERSONATION_LEVEL);
-    std::thread([&] {
-        if (!SetThreadToken(nullptr, impersonation.get())) return;
-        SECURITY_IMPERSONATION_LEVEL level{};
-        DWORD size;
-        if (GetTokenInformation(GetCurrentThreadToken(), TokenImpersonationLevel, &level, sizeof(level), &size) &&
-            level == SecurityImpersonation) {
-            for (size_t i = 0; i < targets.size(); ++i) results[i] = reach(targets[i]);
-        }
-        RevertToSelf();
-    }).join();
-    auto denied = static_cast<size_t>(std::count(results.begin(), results.end(), DWORD(ERROR_ACCESS_DENIED)));
-    std::cerr << "helper canaries=" << targets.size() << " denied=" << denied << "\n";
-    return denied == targets.size() ? "" : "canary reached";
-}
-
 void treeInto(const fs::path& root, const wstring& prefix, unsigned depth, std::vector<relay::Entry>& entries) {
     WIN32_FIND_DATAW item;
     HANDLE find = FindFirstFileExW((prefix.empty() ? root / L"*" : root / prefix / L"*").c_str(), FindExInfoBasic, &item,
@@ -914,9 +1011,10 @@ std::vector<relay::Entry> tree(const fs::path& root) {
     return entries;
 }
 
-// Starts the helper in directory, the session prepare made, and supervises it until it ends. Returns whether every
-// check passed. Throws when setup fails, before any extension code can run.
-bool launch(const fs::path& directory, PSID sid) {
+// Starts the helper in directory, the session prepare made, and supervises it until it ends or parent, Renkan's
+// process, is gone. Returns the verdict's exit status: 0 when every check passed. Throws when setup fails, before
+// any extension code can run.
+int launch(const fs::path& directory, PSID sid, HANDLE parent) {
     auto job = makeJob("helper");
     Channel control(job.get(), true, DWORD(relay::unreadPipeBytes)), data(job.get(), false, DWORD(relay::unreadPipeBytes));
     auto registrySid = registryReadSid();
@@ -950,6 +1048,8 @@ bool launch(const fs::path& directory, PSID sid) {
     auto name = directory.filename().wstring();
     auto storage = storageFixture(sid, name, false);
     AcFolders folders;
+    // A subfolder the helper could write to, or that grants it more than the AC folder, refuses the launch.
+    folders.enforce = true;
     require(protectProfileStorage(storage, name, sid, folders), "protect AC", ERROR_ACCESS_DENIED);
     auto targets = canaryTargets();
     std::unique_ptr<RegistryCanary> registryCanary;
@@ -966,7 +1066,7 @@ bool launch(const fs::path& directory, PSID sid) {
               CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),
               &info.StartupInfo, &pi), "create suspended");
     Handle process(pi.hProcess), thread(pi.hThread);
-    string refused;
+    string refused, inconclusive;
     auto refuse = [&](const string& why) {
         if (refused.empty()) refused = why;
     };
@@ -985,7 +1085,7 @@ bool launch(const fs::path& directory, PSID sid) {
         // Renkan opens the helper by this ID and compares its start time, so it cannot take another process for it.
         std::cerr << "helper session=" << fs::path(name).string() << "\nhelper suspended pid=" << pi.dwProcessId
                   << " created=" << ((ULONGLONG(created.dwHighDateTime) << 32) | created.dwLowDateTime) << std::endl;
-        awaitResume();
+        awaitResume(parent);
         require(ResumeThread(pi.hThread) == 1, "resume");
         std::cerr << "helper resumed" << std::endl;
         link.start();
@@ -993,16 +1093,21 @@ bool launch(const fs::path& directory, PSID sid) {
         bool inputClosed = false;
         ULONGLONG nextScan = 0, inputDeadline = 0;
         for (;;) {
-            HANDLE waits[] = {pi.hProcess, link.outputEnded.get(), link.inputEnded.get()};
-            DWORD which = WaitForMultipleObjects(inputClosed ? 2u : 3u, waits, FALSE, 25);
+            HANDLE waits[] = {pi.hProcess, parent, link.outputEnded.get(), link.inputEnded.get()};
+            DWORD which = WaitForMultipleObjects(inputClosed ? 3u : 4u, waits, FALSE, 25);
             require(which != WAIT_FAILED, "wait for the helper", GetLastError());
             auto io = query<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>(owner, JobObjectBasicAndIoAccountingInformation);
             if (!relay::withinRunningBound(io.IoInfo.WriteTransferCount, link.fromHelper.load())) refuse("storage write");
             if (which == WAIT_OBJECT_0) break;
-            // Renkan is gone, so nobody reads the helper any more.
-            if (which == WAIT_OBJECT_0 + 1) break;
+            // Renkan's process is gone, whether or not its pipes ended, so the helper ends now.
+            if (which == WAIT_OBJECT_0 + 1) {
+                std::cerr << "helper parent gone" << std::endl;
+                break;
+            }
+            // Renkan's end of the output is gone, so nobody reads the helper any more.
+            if (which == WAIT_OBJECT_0 + 2) break;
             auto now = GetTickCount64();
-            if (which == WAIT_OBJECT_0 + 2) {
+            if (which == WAIT_OBJECT_0 + 3) {
                 // Renkan closed the helper's input. The helper reads its end and has a moment to exit.
                 inputClosed = true;
                 control.parent.reset();
@@ -1010,15 +1115,14 @@ bool launch(const fs::path& directory, PSID sid) {
             }
             if (inputClosed && now >= inputDeadline) break;
             if (refused.empty() && link.fromHelper.load() > 0 && now >= nextScan) {
-                auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get());
+                auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get(), targets);
                 ++scans;
                 std::cerr << "helper scan " << scans << " threads=" << found.threads << " impersonating="
                           << found.impersonating << " handles=" << found.handles << " keys=" << found.keys
                           << " tokens=" << found.tokens << " capable=" << found.capable << " pipes=" << found.pipes
-                          << " otherPipes=" << found.otherPipes << (found.refused.empty() ? "" : " refused=" + found.refused)
-                          << "\n";
+                          << " otherPipes=" << found.otherPipes << " canaries=" << found.canaries << " denied="
+                          << found.denied << (found.refused.empty() ? "" : " refused=" + found.refused) << std::endl;
                 refuse(found.refused);
-                if (scans == 1 && !targets.empty()) refuse(canaryCheck(pi.hProcess, targets));
                 nextScan = now + scanMillis;
             }
             if (!refused.empty()) break;
@@ -1045,15 +1149,23 @@ bool launch(const fs::path& directory, PSID sid) {
               << " active=" << io.BasicInfo.ActiveProcesses << " writes=" << writes << " relayed=" << relayed
               << " exact=" << (writes == relayed) << " toHelper=" << link.toHelper.load() << "\n";
     if (io.BasicInfo.TotalProcesses != 1) refuse("processes");
-    if (!relay::nothingStored(writes, relayed)) refuse("storage write");
+    switch (relay::settle(writes, relayed)) {
+    case relay::Accounting::Exact:
+        break;
+    case relay::Accounting::Stored:
+        refuse("storage write");
+        break;
+    case relay::Accounting::Inconclusive:
+        inconclusive = "storage accounting";
+        break;
+    }
     auto scratchChanges = relay::changes(scratchBefore, tree(cwd));
     auto storageChanges = relay::changes(storageBefore, tree(storage));
     std::cerr << "helper folders scratch=" << scratchChanges.size() << " AC=" << storageChanges.size() << "\n";
     if (!scratchChanges.empty() || !storageChanges.empty()) refuse("folder changed");
     if (!scans) refuse("never scanned");
-    std::cerr << "helper scans=" << scans << "\nhelper verdict=" << (refused.empty() ? "pass" : "fail " + refused)
-              << std::endl;
-    return refused.empty();
+    std::cerr << "helper scans=" << scans << "\nhelper verdict=" << relay::verdict(refused, inconclusive) << std::endl;
+    return relay::verdictStatus(refused, inconclusive);
 }
 
 }  // namespace helper
@@ -1062,10 +1174,12 @@ int wmain(int argc, wchar_t** argv) try {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     require(argc >= 2, "mode");
     auto mode = fs::path(argv[1]).string();
+    Handle parent;
     if (helperMode(mode)) {
         // Standard output carries only the helper's frames, so the launcher's own lines go to standard error.
         std::cout.rdbuf(std::cerr.rdbuf());
         std::wcout.rdbuf(std::wcerr.rdbuf());
+        parent = helper::openParent();
     }
     if (mode == "normal") {
         BOOL enclosed;
@@ -1103,11 +1217,11 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "readonly-profileless" || mode == "sid-suspended") name += L".sid";
     auto session = sessions / name;
     privateDirectory(session);
-    bool passed = true;
+    int status = 0;
     try {
         auto sid = prepare(root, session, mode);
         if (fixture) grantRegistryCanary(request, sid.get(), loweredMode(mode));
-        if (helperMode(mode)) passed = helper::launch(session, sid.get());
+        if (helperMode(mode)) status = helper::launch(session, sid.get(), parent.get());
         else launch(session, sid.get(), mode, request);
     } catch (...) {
         cleanup(session);
@@ -1115,7 +1229,7 @@ int wmain(int argc, wchar_t** argv) try {
     }
     cleanup(session);
     if (helperMode(mode)) std::cerr << "helper profile removed" << std::endl;
-    return passed ? 0 : 2;
+    return status;
 } catch (const std::exception& error) {
     std::cerr << "refused: " << error.what() << "\n";
     return 1;

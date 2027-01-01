@@ -9,9 +9,11 @@
 // those as it reads it. What the job counts beyond that is a write to storage, which a helper must not make.
 namespace relay {
 
-// What the helper's output pipe may hold unread, which is the size the launcher gives its buffer. A write completes
-// only once all but at most this much of it has been read or buffered, so while the helper runs the job may count
-// this many written bytes more than the launcher relayed. More than that is a write to storage.
+// The size the launcher asks for the helper's pipe buffers. Windows treats it as advice, so the pipe may hold more or
+// less than this unread. While the helper runs the job may count this many written bytes more than the launcher
+// relayed before the launcher ends it. That bound is a chosen guard, not a proven one: how far a real helper's
+// writes run ahead of the relay still has to be measured against real workloads. Only the exact comparison once
+// the helper ended, in settle, decides whether it passed.
 constexpr unsigned long long unreadPipeBytes = 64 * 1024;
 
 // The byte Renkan sends once it holds its own handle to the suspended helper, after which the launcher resumes it.
@@ -30,10 +32,27 @@ inline bool withinRunningBound(unsigned long long jobWrites, unsigned long long 
     return jobWrites <= relayed + unreadPipeBytes;
 }
 
-// Whether the count shows no write to storage once the helper ended and all it wrote was read. A write the system
-// cancelled as the helper ended can count in neither, or only among the bytes that were read, so the job may count fewer.
-inline bool nothingStored(unsigned long long jobWrites, unsigned long long relayed) {
-    return jobWrites <= relayed;
+// How the job's count of written bytes compares with the bytes the launcher relayed, once the helper ended and all
+// it wrote was read. Only an exact match shows the helper wrote nothing but its output. More is a write to storage.
+// Fewer happens when the system cancelled a write as a helper was ended, and shows nothing either way, so it is
+// inconclusive, never a pass.
+enum class Accounting { Exact, Stored, Inconclusive };
+
+inline Accounting settle(unsigned long long jobWrites, unsigned long long relayed) {
+    if (jobWrites == relayed) return Accounting::Exact;
+    return jobWrites > relayed ? Accounting::Stored : Accounting::Inconclusive;
+}
+
+// The launcher's verdict on one helper: fail names the first check that failed, inconclusive what could not be
+// decided, and pass means every check held. Its exit status is 0 only for pass.
+inline std::string verdict(const std::string& refused, const std::string& inconclusive) {
+    if (!refused.empty()) return "fail " + refused;
+    if (!inconclusive.empty()) return "inconclusive " + inconclusive;
+    return "pass";
+}
+
+inline int verdictStatus(const std::string& refused, const std::string& inconclusive) {
+    return !refused.empty() ? 2 : !inconclusive.empty() ? 4 : 0;
 }
 
 // A file or registry key that the helper's token must be denied. A registry path is below the user's own hive.

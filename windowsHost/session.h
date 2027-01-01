@@ -202,6 +202,8 @@ inline fs::path packageDirectory(const wstring& name) {
 struct AcFolders {
     wstring paths;
     unsigned count = 0;
+    // Set for the helper mode, which refuses the launch on any subfolder the probe suite would find unsafe.
+    bool enforce = false;
 
     void inspect(HANDLE parent, const wstring& container, PSID user, const wstring& prefix = L"", unsigned depth = 0) {
         entryNames(parent, [&](const wstring& name, DWORD flags) {
@@ -243,6 +245,7 @@ struct AcFolders {
             }
             std::cout << "AC child " << count++ << "=" << label << " inherited="
                       << (inherited && systemFull && userFull) << " containerAllow=" << containerAllow << "\n";
+            require(!enforce || safeAcChild(inherited, systemFull, userFull, containerAllow), "unsafe AC child ACL");
             paths += relative + L'|';
             inspect(folder.get(), container, user, relative + L'\\', depth + 1);
         });

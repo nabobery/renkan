@@ -142,8 +142,19 @@ bool relayChecks() {
     constexpr auto unread = relay::unreadPipeBytes;
     expect(relay::withinRunningBound(1000 + unread, 1000), "bytes the pipe may hold must pass while the helper runs");
     expect(!relay::withinRunningBound(1001 + unread, 1000), "a write beyond the pipe's buffer must fail");
-    expect(relay::nothingStored(1000, 1000) && relay::nothingStored(999, 1000), "relayed bytes must not count as stored");
-    expect(!relay::nothingStored(1001, 1000), "one byte beyond the relayed ones must count as stored");
+    expect(relay::settle(1000, 1000) == relay::Accounting::Exact, "relayed bytes must not count as stored");
+    expect(relay::settle(1001, 1000) == relay::Accounting::Stored, "one byte beyond the relayed ones must count as stored");
+    expect(relay::settle(999, 1000) == relay::Accounting::Inconclusive, "fewer written than relayed must not pass");
+    expect(relay::verdict("", "") == "pass" && relay::verdictStatus("", "") == 0, "a helper every check passed must pass");
+    expect(relay::verdict("", "storage accounting") == "inconclusive storage accounting" &&
+           relay::verdictStatus("", "storage accounting") == 4, "an undecided check must not pass");
+    expect(relay::verdict("folder changed", "storage accounting") == "fail folder changed" &&
+           relay::verdictStatus("folder changed", "storage accounting") == 2, "a failed check must fail whatever else held");
+    expect(safeAcChild(true, true, true, false), "an AC child that only inherits must be safe");
+    expect(!safeAcChild(false, true, true, false), "an AC child with a list of its own must be unsafe");
+    expect(!safeAcChild(true, false, true, false) && !safeAcChild(true, true, false, false),
+           "an AC child without full access for SYSTEM and the user must be unsafe");
+    expect(!safeAcChild(true, true, true, true), "an AC child that grants the container must be unsafe");
 
     std::vector<relay::Target> targets;
     expect(relay::parseTargets(L"file:C:\\a b\\db|hkcu:Software\\Renkan-test", targets) && targets.size() == 2 &&
@@ -221,6 +232,6 @@ int main() {
         }
     }
     if (!passed) return 1;
-    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan, lowering gate and helper relay rules\n";
+    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan, lowering gate, helper relay rules and AC child rules\n";
     return 0;
 }
