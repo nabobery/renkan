@@ -1,17 +1,26 @@
 name: Apple rerun
 
 # GitHub cancels a job that no hosted runner picks up, and the run fails with
-# "The job was not acquired by Runner of type hosted". Such a job never
-# started: it has no steps and no runner. This happens most with the macOS
-# jobs of the Apple and Desktop release workflows. Rerun those jobs once; a job
-# that started and failed is left for a person to read.
+# "The job was not acquired by Runner of type hosted". This happens most with
+# macOS jobs: those CI runs through the Apple workflow, and those of the Apple
+# and Desktop release workflows when they are started on their own. Rerun the
+# failed jobs once when every job that went wrong is one no runner took; a job
+# that started and failed, was cancelled or timed out is left for a person to
+# read. .github/scripts/rerun_unstarted.py makes the decision, from the default
+# branch's copy, and checks again that the run is still its failed first
+# attempt.
 
 on:
   workflow_run:
-    workflows: [Apple, Desktop release]
+    workflows: [CI, Apple, Desktop release]
     types: [completed]
 
 permissions: {}
+
+# One decision for each run that finished.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
 
 jobs:
   rerun:
@@ -21,17 +30,38 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      checks: read
+      contents: read
     steps:
-      - name: Rerun when every unsuccessful job never started
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+
+      - name: Rerun when every unsuccessful job is one no runner took
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs" --paginate --jq '.jobs[]')
-          unsuccessful=$(jq -s '[.[] | select(.conclusion != "success" and .conclusion != "skipped")] | length' <<<"$jobs")
-          unstarted=$(jq -s '[.[] | select(.conclusion == "cancelled" and (.steps | length) == 0 and .runner_id == 0)] | length' <<<"$jobs")
-          echo "Unsuccessful jobs: $unsuccessful; never started: $unstarted"
-          if [ "$unsuccessful" -gt 0 ] && [ "$unstarted" -eq "$unsuccessful" ]; then
+          set -euo pipefail
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs" --paginate --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"
+          python3 .github/scripts/rerun_unstarted.py --candidates < "$RUNNER_TEMP/jobs.jsonl" > "$RUNNER_TEMP/candidates.txt"
+          mkdir "$RUNNER_TEMP/annotations"
+          while read -r job; do
+            gh api "repos/$REPO/check-runs/$job/annotations" --paginate --jq '.[]' > "$RUNNER_TEMP/annotations/$job.jsonl" < /dev/null
+          done < "$RUNNER_TEMP/candidates.txt"
+          decision=$(python3 .github/scripts/rerun_unstarted.py --annotations "$RUNNER_TEMP/annotations" < "$RUNNER_TEMP/jobs.jsonl")
+          echo "$decision"
+          [ "$decision" = rerun=true ] || exit 0
+          # Someone may have rerun the run since it failed. Rerun it only if it is still the failed first attempt.
+          gh api "repos/$REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+          current=$(python3 .github/scripts/rerun_unstarted.py --run < "$RUNNER_TEMP/run.json")
+          echo "$current"
+          if [ "$current" = current=true ]; then
             gh run rerun "$RUN_ID" --repo "$REPO" --failed
           fi

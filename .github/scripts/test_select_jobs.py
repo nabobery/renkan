@@ -59,6 +59,11 @@ class SelectJobsTest(unittest.TestCase):
     def test_the_linux_compile_check_selects_neither(self):
         self.assertEqual(set(), self.selected(".github/scripts/check_compiled.py"))
 
+    def test_the_rerun_workflow_and_its_script_select_neither(self):
+        for path in [".github/workflows/apple-rerun.yml", ".github/scripts/rerun_unstarted.py",
+                     ".github/scripts/test_rerun_unstarted.py"]:
+            self.assertEqual(set(), self.selected(path), path)
+
     def test_each_workflow_selects_its_own_job(self):
         self.assertEqual({"windows"}, self.selected(".github/workflows/windows.yml"))
         self.assertEqual({"apple"}, self.selected(".github/workflows/apple.yml"))
