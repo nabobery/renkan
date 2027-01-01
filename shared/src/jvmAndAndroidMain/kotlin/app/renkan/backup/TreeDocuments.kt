@@ -31,27 +31,34 @@ internal interface TreeDocuments {
     /** Whether the provider says [id] can be moved to another directory of the tree and deleted there. */
     fun claimable(id: String): Boolean
 
-    /** Creates the directory [name] at the top of the tree and returns its id. Throws unless it has exactly that name. */
+    /** Creates a directory named [name] at the top of the tree and returns its id, whatever name the provider gives it. */
     fun createFolder(name: String): String
 
     /** Moves [id] from the top of the tree into [folder] and returns its id there. Throws when the provider refuses. */
     fun move(id: String, folder: String): String
 
-    /** Deletes [id]. A provider may delete a directory's contents with it, so a directory is deleted only once it lists as empty. */
+    /**
+     * Deletes the document [id], never a directory. SAF has no delete that refuses a directory that isn't empty, and
+     * `FileSystemProvider` deletes a directory's contents with it, so whatever arrived after a listing would go too.
+     */
     fun delete(id: String)
 }
 
-/** The directory a cleanup moves a copy into before it checks and deletes it, named as the desktop's. */
-internal fun claimFolderName(cleanup: Uuid) = "$CLAIM_PREFIX$cleanup"
+/**
+ * The directory at the top of the tree that cleanup moves copies into before it checks and deletes them. Cleanup
+ * never deletes it, as [TreeDocuments.delete] explains, so every cleanup reuses it.
+ */
+internal const val CLAIM_FOLDER = ".renkan-cleanup-claims"
 private const val CLAIM_PREFIX = ".renkan-cleanup-"
 
 /**
- * What became of a copy that cleanup claimed. [Deleted] after the claimed document read back as the copy recorded.
- * [Mismatched] when it didn't, or the claim folder held something else: it stays in the claim folder, which [TreeFolder.scan]
- * lists. [Waiting] when the claimed document matches but newer copies no longer make up the count kept, so it stays
- * claimed until a later cleanup. [Unclaimed] when nothing was moved and the copy is where it was.
+ * What became of a copy that cleanup claimed. [Deleted] after the document its move returned read back as the copy
+ * recorded. [Kept] when whatever was moved stays in the claim folder, which [TreeFolder.scan] lists: it didn't read
+ * back as the copy, the person protected it, or nothing proves what the folder holds is the copy, since the moved
+ * document's id was never recorded. [Waiting] when the moved document matches but newer copies no longer make up the
+ * count kept, so it stays claimed until a later cleanup. [Unclaimed] when the copy is still where it was.
  */
-internal enum class Claim { Deleted, Mismatched, Waiting, Unclaimed }
+internal enum class Claim { Deleted, Kept, Waiting, Unclaimed }
 
 /** Thrown by [TreeDocuments] when the provider says the folder itself no longer exists, not that it is out of reach for now. */
 internal class FolderGone : Exception()
@@ -69,13 +76,15 @@ internal class TreeListing(private val entries: Map<String, String>, limit: Int)
         else -> TreeRoom.Available
     }
 
-    val copyIds get() = entries.filterValues { it.endsWith(".rkn", ignoreCase = true) }.keys
+    val copyIds get() = copyIds(entries)
 
     fun requireRoom(): Set<String> {
         if (room == TreeRoom.Blocked) throw CopyRefused(CopyResult.TooLarge)
         return entries.keys
     }
 }
+
+private fun copyIds(entries: Map<String, String>) = entries.filterValues { it.endsWith(".rkn", ignoreCase = true) }.keys
 
 internal class TreeFolder(
     private val tree: String,
@@ -154,55 +163,72 @@ internal class TreeFolder(
     }
 
     /**
-     * Moves [copy] into a new private claim folder named after [cleanup], then deletes it there only if it still reads
-     * as [copy]'s digest. A document provider has no conditional delete, so the claimed document after the move is what
-     * is checked. Whatever doesn't match stays in the claim folder. The caller records [cleanup] first, so that
-     * [reconcile] finishes a claim that was interrupted.
+     * The entries at the top of the tree for cleanup and recovery. The claim folder may be one entry over the limit,
+     * since a claim at the last entry makes it before it moves the copy out, and a claim interrupted between the two
+     * must still be finished and its folder still searched.
      */
-    fun remove(copy: TreeCopy, cleanup: Uuid): Claim {
+    private fun entriesWithClaimFolder(): Map<String, String> {
+        val entries = documents.children(capacity.maxFiles + 1)
+        if (entries.size > capacity.maxFiles && "$CLAIM_FOLDER/" !in entries.values) throw CopyRefused(CopyResult.TooLarge)
+        return entries
+    }
+
+    /** The copies at the top of the tree, with the claim folder allowed past the limit as [entriesWithClaimFolder] says. */
+    fun cleanupCopies(): Set<String> = copyIds(entriesWithClaimFolder())
+
+    /**
+     * The claim folder: the one [known] names while it is at the top of the tree, or else the directory named
+     * [CLAIM_FOLDER]. Makes one when there is neither, and [found] records its id before it is checked. Null when the
+     * folder [known] names is named otherwise, or an entry that isn't a directory has the name, so no claim folder is
+     * used that the listing can't show is the claim folder, and none is made again.
+     */
+    fun claimFolder(known: String?, found: (String) -> Unit): String? {
+        val wanted = "$CLAIM_FOLDER/"
+        val entries = entriesWithClaimFolder()
+        if (known != null) entries[known]?.let { return known.takeIf { _ -> it == wanted } }
+        entries.entries.firstOrNull { it.value == wanted }?.let { return it.key.also(found) }
+        if (CLAIM_FOLDER in entries.values) return null
         calls.checkpoint()
-        val folder = documents.createFolder(claimFolderName(cleanup))
-        val claimed = try {
-            documents.move(copy.id, folder)
-        } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
-            // The move may have happened before it failed, so the claim folder decides.
-            return settle(folder, copy.digest) { true }
-        }
-        calls.checkpoint()
-        if (digestOf(claimed) != copy.digest) return Claim.Mismatched
-        documents.delete(claimed)
-        deleteIfEmpty(folder)
-        return Claim.Deleted
+        val id = documents.createFolder(CLAIM_FOLDER)
+        found(id)
+        return id.takeIf { entriesWithClaimFolder()[id] == wanted }
     }
 
     /**
-     * Finishes or clears the claim folder of [cleanup], which an interrupted [remove] may have left. Deletes a claimed
-     * document only when it reads as [digest] and [retained] still holds, and deletes the folder only once it is empty.
+     * Moves [copy] into [folder] and returns the id the provider gives it there, or null when the provider says the
+     * move failed. It may have moved the copy anyway, so [unmoved] decides what became of it.
      */
-    fun reconcile(cleanup: Uuid, digest: String?, retained: () -> Boolean): Claim {
-        val name = "${claimFolderName(cleanup)}/"
-        val folder = documents.children(capacity.maxFiles).entries.singleOrNull { it.value == name }?.key ?: return Claim.Unclaimed
-        return settle(folder, digest, retained)
-    }
-
-    private fun settle(folder: String, digest: String?, retained: () -> Boolean): Claim {
-        val entries = documents.children(folder, 2)
-        val claimed = entries.keys.singleOrNull()
-        if (claimed == null) {
-            if (entries.isNotEmpty()) return Claim.Mismatched
-            documents.delete(folder)
-            return Claim.Unclaimed
+    fun move(copy: TreeCopy, folder: String): String? {
+        calls.checkpoint()
+        return try {
+            documents.move(copy.id, folder)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            null
         }
-        if (digest == null || digestOf(claimed) != digest) return Claim.Mismatched
-        if (!retained()) return Claim.Waiting
-        documents.delete(claimed)
-        deleteIfEmpty(folder)
-        return Claim.Deleted
     }
 
-    private fun deleteIfEmpty(folder: String) {
-        if (documents.children(folder, 1).isEmpty()) documents.delete(folder)
+    /**
+     * What became of a claimed [copy] without a recorded moved id: [Claim.Unclaimed] while it is still at the top of
+     * the tree, and otherwise [Claim.Kept], since nothing proves that anything the claim folder holds is the copy.
+     */
+    fun unmoved(copy: TreeCopy): Claim = if (copy.id in entriesWithClaimFolder()) Claim.Unclaimed else Claim.Kept
+
+    /**
+     * Deletes [moved], the id a move of a copy into the claim folder returned, only while it reads as [digest] and,
+     * checked just before the delete, [retained] holds.
+     */
+    fun settle(moved: String, digest: String, retained: () -> Boolean): Claim {
+        val actual = try {
+            digestOf(moved)
+        } catch (_: FileNotFoundException) {
+            return Claim.Kept
+        }
+        if (actual != digest) return Claim.Kept
+        if (!retained()) return Claim.Waiting
+        calls.checkpoint()
+        documents.delete(moved)
+        return Claim.Deleted
     }
 
     /** The SHA-256 of [id]'s bytes, or null when it holds more than any copy can. */
@@ -225,13 +251,13 @@ internal class TreeFolder(
 
     /**
      * Every copy at the top of the tree and in the claim folders cleanup left there: a document that didn't read back
-     * as the copy cleanup meant to delete, or a claimed copy kept while too few newer ones remained. A fresh install
-     * has no records of them, so recovery reads them from here.
+     * as the copy cleanup meant to delete, one whose move was never recorded, a protected one, or a claimed copy kept
+     * while too few newer ones remained. A fresh install has no records of them, so recovery reads them from here.
      */
     private fun candidates(): Set<String> {
-        val entries = documents.children(capacity.maxFiles)
+        val entries = entriesWithClaimFolder()
         var remaining = capacity.maxFiles - entries.size
-        val copies = TreeListing(entries, capacity.maxFiles).copyIds.toMutableSet()
+        val copies = copyIds(entries).toMutableSet()
         for ((folder, name) in entries) {
             if (!name.startsWith(CLAIM_PREFIX) || !name.endsWith("/")) continue
             calls.checkpoint()
