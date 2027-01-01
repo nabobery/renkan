@@ -126,7 +126,7 @@ internal class MacGuestLauncherTest {
     private fun CompletableFuture<Int>.failure(): Throwable = assertFailsWith<ExecutionException> { get(5, TimeUnit.SECONDS) }.cause!!
 
     @Test
-    fun `the guest's stream stays shut until the owner names its VM`() {
+    fun theGuestsStreamStaysShutUntilTheOwnerNamesItsVm() {
         val owner = owner(100)
         val process = launcher().start()
         owner.guestSays(7)
@@ -144,7 +144,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a wall clock finer than the record's milliseconds still lets the owner be taken on`() {
+    fun aWallClockFinerThanTheRecordsMillisecondsStillLetsTheOwnerBeTakenOn() {
         val owner = owner(100)
         val process = launcher(clock = { now.plusNanos(123_456) }).start()
         val vm = vm(200).also(table::put)
@@ -157,7 +157,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an owner that cannot name its VM never opens the stream`() {
+    fun anOwnerThatCannotNameItsVmNeverOpensTheStream() {
         val owner = owner(100)
         val process = launcher().start()
         owner.guestSays(7)
@@ -169,7 +169,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an owner that ends without naming its VM never opens the stream`() {
+    fun anOwnerThatEndsWithoutNamingItsVmNeverOpensTheStream() {
         val owner = owner(100)
         val process = launcher().start()
         val read = readAsync(process)
@@ -179,7 +179,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a named process that is not the VZ service is refused`() {
+    fun aNamedProcessThatIsNotTheVzServiceIsRefused() {
         val owner = owner(100)
         val process = launcher().start()
         val impostor = ProcessFacts(200, now.plusMillis(12), "/usr/bin/true").also(table::put)
@@ -190,7 +190,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a named VM that was there before the run is refused`() {
+    fun aNamedVmThatWasThereBeforeTheRunIsRefused() {
         val owner = owner(100)
         table.put(bystander)
         val process = launcher().start()
@@ -201,7 +201,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a named VM whose start time differs from the owner's report is refused`() {
+    fun aNamedVmWhoseStartTimeDiffersFromTheOwnersReportIsRefused() {
         val owner = owner(100)
         val process = launcher().start()
         val vm = vm(200)
@@ -213,7 +213,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a report without the VM's PID version is refused`() {
+    fun aReportWithoutTheVmsPidVersionIsRefused() {
         val owner = owner(100)
         val process = launcher().start()
         val vm = vm(200).also(table::put)
@@ -225,7 +225,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `exit is confirmed only once the owner and its named VM are both gone`() {
+    fun exitIsConfirmedOnlyOnceTheOwnerAndItsNamedVmAreBothGone() {
         val owner = owner(100)
         val process = launcher().start()
         val vm = vm(200).also(table::put)
@@ -247,7 +247,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an owner still running leaves its exit unconfirmed`() {
+    fun anOwnerStillRunningLeavesItsExitUnconfirmed() {
         owner(100)
         val process = launcher().start()
         // The fake owner ends only when killed or told to, so the wait runs out.
@@ -255,7 +255,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a reused process ID counts as the named VM gone`() {
+    fun aReusedProcessIdCountsAsTheNamedVmGone() {
         val owner = owner(100)
         val process = launcher().start()
         val vm = vm(200).also(table::put)
@@ -269,7 +269,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a named VM that cannot be read keeps the exit unconfirmed`() {
+    fun aNamedVmThatCannotBeReadKeepsTheExitUnconfirmed() {
         val owner = owner(100)
         val process = launcher().start()
         val vm = vm(200).also(table::put)
@@ -285,7 +285,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `before its VM is named, a VZ service that was not there before the run keeps the exit unconfirmed`() {
+    fun beforeItsVmIsNamedAVzServiceThatWasNotThereBeforeTheRunKeepsTheExitUnconfirmed() {
         owner(100)
         table.put(bystander)
         val process = launcher().start()
@@ -300,7 +300,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a VM that reads as older than the run after a backward clock step keeps the exit unconfirmed`() {
+    fun aVmThatReadsAsOlderThanTheRunAfterABackwardClockStepKeepsTheExitUnconfirmed() {
         owner(100)
         val process = launcher().start()
         table.put(vm(300, now.minusSeconds(30)))
@@ -311,7 +311,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `before its VM is named, a new process the table cannot read keeps the exit unconfirmed`() {
+    fun beforeItsVmIsNamedANewProcessTheTableCannotReadKeepsTheExitUnconfirmed() {
         owner(100)
         val process = launcher().start()
         table.put(ProcessFacts(300, now.plusMillis(12), "/unreadable"))
@@ -326,7 +326,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `before its VM is named, an incomplete process table keeps the exit unconfirmed`() {
+    fun beforeItsVmIsNamedAnIncompleteProcessTableKeepsTheExitUnconfirmed() {
         owner(100)
         val process = launcher().start()
         table.incomplete = true
@@ -340,7 +340,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `before its VM is named, a clock that stepped during the run keeps the exit unconfirmed`() {
+    fun beforeItsVmIsNamedAClockThatSteppedDuringTheRunKeepsTheExitUnconfirmed() {
         owner(100)
         var wall = now
         val process = launcher(clock = { wall }).start()
@@ -355,7 +355,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an exit confirmed only after its deadline is not reported`() {
+    fun anExitConfirmedOnlyAfterItsDeadlineIsNotReported() {
         val time = TestTimeSource()
         val owner = owner(100)
         val process = launcher(time = time).start()
@@ -372,7 +372,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a finished run leaves another run's record in place`() {
+    fun aFinishedRunLeavesAnotherRunsRecordInPlace() {
         table.killRemoves = true
         owner(100)
         val first = launcher().start()
@@ -384,7 +384,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a start waits while another process holds the ledger`() {
+    fun aStartWaitsWhileAnotherProcessHoldsTheLedger() {
         val java = Path(System.getProperty("java.home"), "bin", "java").toString()
         val holder = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), MacGuestLedgerHolder::class.java.name, guest.state.resolve("lock").toString())
             .redirectError(ProcessBuilder.Redirect.INHERIT).start()
@@ -404,7 +404,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a failure after the owner started ends that owner and removes its record once both exits are confirmed`() {
+    fun aFailureAfterTheOwnerStartedEndsThatOwnerAndRemovesItsRecordOnceBothExitsAreConfirmed() {
         val owner = owner(100)
         table.unreadable += 100
 
@@ -416,7 +416,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a failure after the owner started keeps its record while a VM it may have started remains`() {
+    fun aFailureAfterTheOwnerStartedKeepsItsRecordWhileAVmItMayHaveStartedRemains() {
         val owner = object : FakeOwner(100, table, hello = false) {
             override fun kill() {
                 table.put(vm(300))
@@ -435,7 +435,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a start after a crash refuses while the earlier run's VM is running`() {
+    fun aStartAfterACrashRefusesWhileTheEarlierRunsVmIsRunning() {
         val vm = vm(200).also(table::put)
         val run = earlier(ProcessFacts(100, now.minusSeconds(60), ownerCommand), vm, scratch = true)
         val directory = guest.runs.resolve(run.directory)
@@ -454,7 +454,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a surviving owner from an earlier run is ended before its VM is checked`() {
+    fun aSurvivingOwnerFromAnEarlierRunIsEndedBeforeItsVmIsChecked() {
         val earlier = ProcessFacts(100, now.minusSeconds(60), ownerCommand).also(table::put)
         table.killRemoves = true
         earlier(earlier)
@@ -467,7 +467,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an owner whose process ID now names another process is never ended`() {
+    fun anOwnerWhoseProcessIdNowNamesAnotherProcessIsNeverEnded() {
         val earlier = ProcessFacts(100, now.minusSeconds(60), ownerCommand)
         table.put(earlier.copy(start = now.minusSeconds(5), command = "/usr/bin/true"))
         earlier(earlier)
@@ -479,7 +479,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a record naming a live VZ process as its owner never signals that process`() {
+    fun aRecordNamingALiveVzProcessAsItsOwnerNeverSignalsThatProcess() {
         val service = vm(300, now.minusSeconds(30)).also(table::put)
         earlier(owner = service)
         owner(101)
@@ -491,7 +491,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a recorded owner whose process now runs another executable at the same start is neither ended nor counted gone`() {
+    fun aRecordedOwnerWhoseProcessNowRunsAnotherExecutableAtTheSameStartIsNeitherEndedNorCountedGone() {
         val recorded = ProcessFacts(100, now.minusSeconds(60), ownerCommand)
         table.put(recorded.copy(command = "/usr/bin/true"))
         earlier(recorded)
@@ -503,7 +503,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a recorded owner that cannot be read refuses`() {
+    fun aRecordedOwnerThatCannotBeReadRefuses() {
         val recorded = ProcessFacts(100, now.minusSeconds(60), ownerCommand).also(table::put)
         table.unreadable += recorded.pid
         earlier(recorded)
@@ -515,7 +515,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a record whose VM is not the VZ service is refused`() {
+    fun aRecordWhoseVmIsNotTheVzServiceIsRefused() {
         earlier(ProcessFacts(100, now.minusSeconds(60), ownerCommand), ProcessFacts(200, now.minusSeconds(59), "/usr/bin/true"))
         owner(101)
 
@@ -524,7 +524,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a record whose VM started before its owner is refused`() {
+    fun aRecordWhoseVmStartedBeforeItsOwnerIsRefused() {
         earlier(ProcessFacts(100, now.minusSeconds(60), ownerCommand), vm(200, now.minusSeconds(61)))
         owner(101)
 
@@ -533,7 +533,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an unnamed VM from an earlier run refuses every start until it is gone`() {
+    fun anUnnamedVmFromAnEarlierRunRefusesEveryStartUntilItIsGone() {
         table.put(bystander)
         val unnamed = vm(300, now.minusSeconds(59)).also(table::put)
         earlier(vmsBefore = setOf(bystander.id))
@@ -549,7 +549,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an earlier owner that was never recorded refuses while an owner may still run`() {
+    fun anEarlierOwnerThatWasNeverRecordedRefusesWhileAnOwnerMayStillRun() {
         table.put(ProcessFacts(100, now.minusSeconds(59), ownerCommand))
         earlier()
         owner(101)
@@ -559,7 +559,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `recovery while the process table cannot be read whole refuses`() {
+    fun recoveryWhileTheProcessTableCannotBeReadWholeRefuses() {
         earlier()
         table.incomplete = true
         owner(101)
@@ -569,7 +569,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `recovery confirmed only after its deadline refuses`() {
+    fun recoveryConfirmedOnlyAfterItsDeadlineRefuses() {
         val time = TestTimeSource()
         earlier(ProcessFacts(100, now.minusSeconds(60), ownerCommand), vm(200, now.minusSeconds(59)))
         table.onRead = { time += 10.seconds }
@@ -581,7 +581,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `recovery with a clock behind the earlier run refuses`() {
+    fun recoveryWithAClockBehindTheEarlierRunRefuses() {
         earlier()
         owner(101)
 
@@ -590,7 +590,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a record that cannot be read refuses`() {
+    fun aRecordThatCannotBeReadRefuses() {
         guest.state.resolve("$EARLIER.record").writeText("version=2\ndirectory=../elsewhere\nbegan=0\nownersBefore=\nvmsBefore=\n")
         owner(101)
 
@@ -599,7 +599,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `scratch that cannot be removed refuses`() {
+    fun scratchThatCannotBeRemovedRefuses() {
         val run = earlier(scratch = true)
         val directory = guest.runs.resolve(run.directory)
         directory.toFile().setWritable(false)
@@ -613,7 +613,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `scratch that belongs to no recorded run is refused and kept`() {
+    fun scratchThatBelongsToNoRecordedRunIsRefusedAndKept() {
         val stray = guest.runs.createDirectories().resolve(EARLIER).createDirectories().resolve("scratch.img").also { it.writeText("earlier") }
         owner(101)
 
@@ -623,7 +623,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a link in place of the runs folder is refused and nothing behind it is removed`() {
+    fun aLinkInPlaceOfTheRunsFolderIsRefusedAndNothingBehindItIsRemoved() {
         val elsewhere = folder.resolve("elsewhere").createDirectories()
         val kept = elsewhere.resolve(EARLIER).createDirectories().resolve("scratch.img").also { it.writeText("kept") }
         Files.createSymbolicLink(guest.runs, elsewhere)
@@ -635,7 +635,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a link in a run's scratch directory is refused and its target kept`() {
+    fun aLinkInARunsScratchDirectoryIsRefusedAndItsTargetKept() {
         val run = earlier()
         val victim = folder.resolve("victim").also { it.writeText("kept") }
         val directory = GuestLedger(guest.state).createScratch(run)
@@ -648,7 +648,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a link in the state folder is refused`() {
+    fun aLinkInTheStateFolderIsRefused() {
         val victim = folder.resolve("victim").also { it.writeText("kept") }
         Files.createSymbolicLink(guest.state.resolve("run.json.partial"), victim)
         owner(101)
@@ -659,7 +659,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a record is never written through a link`() {
+    fun aRecordIsNeverWrittenThroughALink() {
         val victim = folder.resolve("victim").also { it.writeText("kept") }
         val run = GuestRun(EARLIER, now, emptySet(), emptySet())
         Files.createSymbolicLink(guest.state.resolve("$EARLIER.record.partial"), victim)
@@ -670,7 +670,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a state folder others can write is refused`() {
+    fun aStateFolderOthersCanWriteIsRefused() {
         Files.setPosixFilePermissions(guest.state, PosixFilePermissions.fromString("rwxrwxrwx"))
         owner(101)
 
@@ -679,7 +679,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a state folder reached through a link that changes after the first start is refused`() {
+    fun aStateFolderReachedThroughALinkThatChangesAfterTheFirstStartIsRefused() {
         val link = folder.resolve("state-link")
         Files.createSymbolicLink(link, guest.state)
         val linked = MacGuest(guest.owner, guest.kernel, guest.root, link)
@@ -696,7 +696,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an unexpected entry in the state folder is refused`() {
+    fun anUnexpectedEntryInTheStateFolderIsRefused() {
         guest.state.resolve("notes").writeText("?")
         owner(101)
 
@@ -705,7 +705,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `an unverified host never starts an owner`() {
+    fun anUnverifiedHostNeverStartsAnOwner() {
         owner(101)
 
         assertFailsWith<IOException> { launcher(host = "26.6").start() }
@@ -715,7 +715,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `a restarted supervisor refuses sources until an unconfirmed VM is gone`() = runBlocking {
+    fun aRestartedSupervisorRefusesSourcesUntilAnUnconfirmedVmIsGone() = runBlocking {
         val vm = vm(200)
         val owner = owner(100, hello = true, vm = vm)
         val supervisor = HelperSupervisor(launcher(), limits)
@@ -742,7 +742,7 @@ internal class MacGuestLauncherTest {
     }
 
     @Test
-    fun `owner reports are read only as flat objects`() {
+    fun ownerReportsAreReadOnlyAsFlatObjects() {
         assertEquals(
             mapOf("event" to "attributed", "vm" to "200", "path" to "/System/x", "note" to "a\"b"),
             ownerReport("""{"event":"attributed","vm":200,"path":"\/System\/x","note":"a\"b"}"""),

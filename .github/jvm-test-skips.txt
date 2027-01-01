@@ -12,6 +12,54 @@ windows app.renkan.library.access.ChapterDropsTest.aLinkIsFollowedToWhatItLeadsT
 windows app.renkan.library.access.ChapterDropsTest.aLinkToAFileOfAnotherFormatIsRefused[jvm] NTFS has no POSIX links, permissions or named pipes.
 windows app.renkan.library.access.ChapterDropsTest.aSpecialFileIsRefused[jvm] NTFS has no POSIX links, permissions or named pipes.
 windows app.renkan.library.access.ChapterDropsTest.anUnreadableFileShowsWhatThePickerShows[jvm] NTFS has no POSIX links, permissions or named pipes.
+windows app.renkan.source.MacGuestLauncherTest.aFailureAfterTheOwnerStartedEndsThatOwnerAndRemovesItsRecordOnceBothExitsAreConfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aFailureAfterTheOwnerStartedKeepsItsRecordWhileAVmItMayHaveStartedRemains[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aFinishedRunLeavesAnotherRunsRecordInPlace[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aLinkInARunsScratchDirectoryIsRefusedAndItsTargetKept[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aLinkInPlaceOfTheRunsFolderIsRefusedAndNothingBehindItIsRemoved[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aLinkInTheStateFolderIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aNamedProcessThatIsNotTheVzServiceIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aNamedVmThatCannotBeReadKeepsTheExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aNamedVmThatWasThereBeforeTheRunIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aNamedVmWhoseStartTimeDiffersFromTheOwnersReportIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordIsNeverWrittenThroughALink[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordNamingALiveVzProcessAsItsOwnerNeverSignalsThatProcess[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordThatCannotBeReadRefuses[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordWhoseVmIsNotTheVzServiceIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordWhoseVmStartedBeforeItsOwnerIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordedOwnerThatCannotBeReadRefuses[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRecordedOwnerWhoseProcessNowRunsAnotherExecutableAtTheSameStartIsNeitherEndedNorCountedGone[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aReportWithoutTheVmsPidVersionIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aRestartedSupervisorRefusesSourcesUntilAnUnconfirmedVmIsGone[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aReusedProcessIdCountsAsTheNamedVmGone[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aStartAfterACrashRefusesWhileTheEarlierRunsVmIsRunning[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aStartWaitsWhileAnotherProcessHoldsTheLedger[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aStateFolderOthersCanWriteIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aStateFolderReachedThroughALinkThatChangesAfterTheFirstStartIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aSurvivingOwnerFromAnEarlierRunIsEndedBeforeItsVmIsChecked[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aVmThatReadsAsOlderThanTheRunAfterABackwardClockStepKeepsTheExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.aWallClockFinerThanTheRecordsMillisecondsStillLetsTheOwnerBeTakenOn[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anEarlierOwnerThatWasNeverRecordedRefusesWhileAnOwnerMayStillRun[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anExitConfirmedOnlyAfterItsDeadlineIsNotReported[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anOwnerStillRunningLeavesItsExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anOwnerThatCannotNameItsVmNeverOpensTheStream[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anOwnerThatEndsWithoutNamingItsVmNeverOpensTheStream[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anOwnerWhoseProcessIdNowNamesAnotherProcessIsNeverEnded[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anUnexpectedEntryInTheStateFolderIsRefused[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anUnnamedVmFromAnEarlierRunRefusesEveryStartUntilItIsGone[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.anUnverifiedHostNeverStartsAnOwner[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.beforeItsVmIsNamedAClockThatSteppedDuringTheRunKeepsTheExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.beforeItsVmIsNamedANewProcessTheTableCannotReadKeepsTheExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.beforeItsVmIsNamedAVzServiceThatWasNotThereBeforeTheRunKeepsTheExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.beforeItsVmIsNamedAnIncompleteProcessTableKeepsTheExitUnconfirmed[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.exitIsConfirmedOnlyOnceTheOwnerAndItsNamedVmAreBothGone[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.ownerReportsAreReadOnlyAsFlatObjects[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.recoveryConfirmedOnlyAfterItsDeadlineRefuses[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.recoveryWhileTheProcessTableCannotBeReadWholeRefuses[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.recoveryWithAClockBehindTheEarlierRunRefuses[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.scratchThatBelongsToNoRecordedRunIsRefusedAndKept[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.scratchThatCannotBeRemovedRefuses[jvm] NTFS has no POSIX permissions, which the guest's state needs.
+windows app.renkan.source.MacGuestLauncherTest.theGuestsStreamStaysShutUntilTheOwnerNamesItsVm[jvm] NTFS has no POSIX permissions, which the guest's state needs.
 windows app.renkan.source.MacGuestLiveTest.freshStartAfterTheAppWasKilledAccountsForTheEarlierGuest[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
 windows app.renkan.source.MacGuestLiveTest.realGuestIsNamedBeforeItsHelloAndItsEndIsConfirmed[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
 windows app.renkan.source.MacGuestLiveTest.restartWhileTheEarlierOwnerStillRunsEndsThatOwnerAndConfirmsItsVm[jvm] Needs macOS on Apple silicon and -Prenkan.macGuest.
