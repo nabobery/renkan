@@ -99,6 +99,32 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun minimizingDuringAContinuousFlingStopsMovementAndSettlementAfterRestore() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        onNodeWithContentDescription("Page 3").performTouchInput { swipeUp(durationMillis = 150) }
+        mainClock.advanceTimeBy(64)
+        val moved = reader.scrolls.size
+        mainClock.advanceTimeByFrame()
+        assertTrue(reader.scrolls.size > moved, "The fling was not moving.")
+        assertEquals(0, reader.settles)
+
+        val restored = reader.scrolls.size
+        reader.view.value = showing.copy(hides = 1)
+        mainClock.advanceTimeBy(2_000)
+        assertEquals(restored, reader.scrolls.size, "The old fling moved the restored window.")
+        assertEquals(0, reader.settles, "The old fling settled after the minimize.")
+
+        mainClock.autoAdvance = true
+        onNodeWithContentDescription("Page 3").performTouchInput { swipeUp() }
+        waitForIdle()
+        assertTrue(reader.scrolls.size > restored)
+        assertTrue(reader.settles > 0)
+    }
+
+    @Test
     fun mouseWheelMovesThroughTheChapterAndSettlesAfterwards() {
         val reader = FakeReader("Ch. 7", showing)
         runComposeUiTest {
@@ -146,6 +172,22 @@ class ReaderScreenTest {
         assertEquals(0, reader.readMarks)
         onNodeWithText("Mark as read").performClick()
         assertEquals(1, reader.readMarks)
+    }
+
+    @Test
+    fun aMouseDragCannotMoveOrSettleTheRestoredViewBeforeRecomposition() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 3")
+        pages.performMouseInput { moveTo(center); press(); moveBy(Offset(0f, -40f)) }
+        waitForIdle()
+        val moved = reader.scrolls.size
+        assertTrue(moved > 0)
+        mainClock.autoAdvance = false
+        reader.view.value = showing.copy(hides = 1)
+        pages.performMouseInput { moveBy(Offset(0f, -10f), 0); release() }
+        assertEquals(moved, reader.scrolls.size, "The old drag moved the restored view.")
+        assertEquals(0, reader.settles, "Releasing the old drag settled the restored view.")
     }
 
     @Test
@@ -518,6 +560,83 @@ class ReaderScreenTest {
             pages.performMouseInput { advanceEventTime(1_000); scroll(-1f) }
             waitForIdle()
             assertEquals(listOf(true, false), reader.turns)
+        }
+        assertEquals(emptyList(), reader.scrolls)
+    }
+
+    @Test
+    fun aPartialNotchCannotTurnTheRestoredViewBeforeRecomposition() = runComposeUiTest {
+        val view = paged(ReadingDirection.TopToBottom)
+        val reader = FakeReader("Ch. 7", view)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 4").onParent()
+        pages.performMouseInput { moveTo(center); scroll(0.4f) }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        reader.view.value = view.copy(hides = 1)
+        pages.performMouseInput { scroll(0.7f) }
+        assertEquals(emptyList(), reader.turns, "The old wheel handler turned the restored view.")
+    }
+
+    @Test
+    fun partOfANotchWhileHiddenDoesNotCountAfterTheRestore() = runComposeUiTest {
+        val hidden = paged(ReadingDirection.TopToBottom).copy(hides = 1, hidden = true)
+        val reader = FakeReader("Ch. 7", hidden)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 4").onParent()
+
+        pages.performMouseInput { moveTo(center); scroll(0.4f) }
+        waitForIdle()
+        reader.view.value = hidden.copy(hidden = false)
+        waitForIdle()
+        pages.performMouseInput { scroll(0.7f) }
+        waitForIdle()
+        assertEquals(emptyList(), reader.turns, "Part of a notch gathered while hidden turned the page.")
+        pages.performMouseInput { scroll(0.4f) }
+        waitForIdle()
+        assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun aSwipeStartedWhileHiddenCannotTurnBeforeRestoreRecomposition() = runComposeUiTest {
+        val hidden = paged(ReadingDirection.TopToBottom).copy(hides = 1, hidden = true)
+        val reader = FakeReader("Ch. 7", hidden)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val pages = onNodeWithContentDescription("Page 4").onParent()
+
+        pages.performTouchInput { down(center); moveBy(Offset(0f, -height * 0.2f)) }
+        waitForIdle()
+        mainClock.autoAdvance = false
+        reader.view.value = hidden.copy(hidden = false)
+        pages.performTouchInput { moveBy(Offset(0f, -height * 0.2f)); up() }
+        assertEquals(emptyList(), reader.turns, "A swipe begun while hidden turned the page.")
+    }
+
+    @Test
+    fun partOfANotchOrASwipeBeforeAMinimizeDoesNotCountAfterTheRestore() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.TopToBottom))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            val pages = onNodeWithContentDescription("Page 4").onParent()
+
+            pages.performMouseInput { moveTo(center); scroll(0.4f) }
+            waitForIdle()
+            reader.view.value = paged(ReadingDirection.TopToBottom).copy(hides = 1)
+            waitForIdle()
+            pages.performMouseInput { scroll(0.7f) }
+            waitForIdle()
+            assertEquals(emptyList(), reader.turns, "Part of a notch from before the minimize turned the page.")
+            pages.performMouseInput { scroll(0.4f) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns, "A whole notch after the restore did not turn.")
+
+            pages.performTouchInput { down(center); moveBy(Offset(0f, -height * 0.2f)) }
+            waitForIdle()
+            reader.view.value = paged(ReadingDirection.TopToBottom).copy(hides = 2)
+            waitForIdle()
+            pages.performTouchInput { moveBy(Offset(0f, -height * 0.2f)); up() }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns, "A swipe begun before the minimize turned the page.")
         }
         assertEquals(emptyList(), reader.scrolls)
     }

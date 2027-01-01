@@ -20,6 +20,7 @@ import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -61,6 +62,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -178,14 +180,6 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             else -> Unit
         }
     }
-    val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
-    LaunchedEffect(scrolling, reader) {
-        var wasScrolling = false
-        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress ->
-            if (wasScrolling && !inProgress) reader.settle()
-            wasScrolling = inProgress
-        }
-    }
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -220,26 +214,27 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
-        Box(
+        val overlayScroll = rememberScrollState()
+        ReaderViewport(
+            reader, shown?.hides ?: 0, shown?.hidden == true,
             Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
-        ) {
-            Pages(reader, shown, viewHeight, focus, questionOpen || modeOpen, scrolling, turn, onBack)
+        ) { scrolling, current ->
+            Pages(reader, shown, viewHeight, focus, questionOpen || modeOpen, scrolling, current, turn, onBack)
             val retry: () -> Unit = {
                 reader.retry()
                 focus.requestFocus()
             }
             if (view == ReaderView.Opening) CircularProgressIndicator(Modifier.align(Alignment.Center))
             val failed = view as? ReaderView.Failed
-            val overlayScroll = rememberScrollState()
             val overflows = overlayScroll.canScrollForward || overlayScroll.canScrollBackward
             Column(
                 modifier = Modifier.align(if (failed == null) Alignment.BottomCenter else Alignment.Center)
                     .padding(16.dp).widthIn(max = 560.dp)
                     .verticalScroll(overlayScroll, enabled = overflows)
-                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) Modifier.columnInput(reader, scrolling) else Modifier),
+                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) Modifier.columnInput(reader, scrolling, shown.hides, current) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -273,6 +268,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                     )
                 }
                 shown?.notice?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
+                shown?.waiting?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
                 library?.activity?.let { activity ->
                     Bar {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -288,6 +284,30 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
     }
     if (modeOpen && shown != null) {
         ReadingModeSheet(shown.mode, shown.direction, onChoose = reader::setLayout, close = { modeOpen = false })
+    }
+}
+
+/** Recreate both scrollable inputs with their state so a fling cannot move or settle a restored view. */
+@Composable
+private fun ReaderViewport(
+    reader: ChapterReader,
+    hides: Int,
+    hidden: Boolean,
+    modifier: Modifier,
+    content: @Composable BoxScope.(ScrollableState, () -> Boolean) -> Unit,
+) {
+    key(reader, hides, hidden) {
+        // A handler created while hidden may still receive input before the restore reaches composition.
+        fun current() = !hidden && (reader.view.value as? ReaderView.Showing)?.hides == hides
+        val scrolling = rememberScrollableState { delta -> if (current()) reader.scrollBy(delta) else 0f }
+        LaunchedEffect(scrolling, reader) {
+            var wasScrolling = false
+            snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress ->
+                if (wasScrolling && !inProgress && current()) reader.settle()
+                wasScrolling = inProgress
+            }
+        }
+        Box(modifier) { content(scrolling, ::current) }
     }
 }
 
@@ -510,12 +530,15 @@ private fun Pages(
     focus: FocusRequester,
     modalOpen: Boolean,
     scrolling: ScrollableState,
+    current: () -> Boolean,
     turn: (forward: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     LaunchedEffect(focus, modalOpen) { if (!modalOpen) focus.requestFocus() }
     val paged = shown != null && shown.mode != ReadingMode.Continuous
     val direction = shown?.direction ?: ReadingDirection.TopToBottom
+    // Wheel movement and gestures under way when the reader was hidden start over.
+    val hides = shown?.hides ?: 0
     val swipeDistance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
     val latestTurn by rememberUpdatedState(turn)
     Box(
@@ -529,9 +552,9 @@ private fun Pages(
             }
             .then(
                 if (paged) {
-                    Modifier.pageTurns(direction, swipeDistance) { latestTurn(it) }
+                    Modifier.pageTurns(direction, swipeDistance, hides, current) { latestTurn(it) }
                 } else {
-                    Modifier.columnInput(reader, scrolling)
+                    Modifier.columnInput(reader, scrolling, hides, current)
                 },
             )
             .focusRequester(focus)
@@ -579,14 +602,15 @@ private fun Pages(
     }
 }
 
-private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableState): Modifier =
-    scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
+private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableState, hides: Int, current: () -> Boolean): Modifier =
+    scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader, hides, current)
 
 /**
  * Moves the column of [reader] with the mouse while its primary button drags it, which scrolling
- * leaves to touch, and settles once the button is released, not when the reader closes first.
+ * leaves to touch, and settles once the button is released, not when the reader closes first or
+ * is hidden, as [hides] counts.
  */
-private fun Modifier.mouseDrags(reader: ChapterReader): Modifier = pointerInput(reader) {
+private fun Modifier.mouseDrags(reader: ChapterReader, hides: Int, current: () -> Boolean): Modifier = pointerInput(reader, hides) {
     awaitEachGesture {
         val down = awaitFirstDown()
         if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
@@ -595,13 +619,13 @@ private fun Modifier.mouseDrags(reader: ChapterReader): Modifier = pointerInput(
         val released = drag(down.id) { change ->
             val delta = change.positionChange().y
             change.consume()
-            if (delta != 0f) {
+            if (delta != 0f && current()) {
                 // Dragging the pages up brings later pages into view.
                 reader.scrollBy(-delta)
                 moved = true
             }
         }
-        if (moved && released) reader.settle()
+        if (moved && released && current()) reader.settle()
     }
 }
 
@@ -626,11 +650,19 @@ private fun ReadingDirection.turnsForward(key: Key): Boolean? = when (key) {
  * Turns pages read in [direction] with [turn]: a tap on the third of the view that the next page
  * comes from turns forward and one on the opposite third turns back, a swipe of at least
  * [swipeDistance] pixels brings the next or previous page in, and the mouse wheel turns once a
- * whole notch has gathered, then rests for [WHEEL_REST_MILLIS] so one flick turns one page.
+ * whole notch has gathered, then rests for [WHEEL_REST_MILLIS] so one flick turns one page. A
+ * swipe or part of a notch under way when the reader is hidden, as [hides] counts, is dropped.
  */
-private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float, turn: (forward: Boolean) -> Unit): Modifier = this
-    .pointerInput(direction) {
+private fun Modifier.pageTurns(
+    direction: ReadingDirection,
+    swipeDistance: Float,
+    hides: Int,
+    current: () -> Boolean,
+    turn: (forward: Boolean) -> Unit,
+): Modifier = this
+    .pointerInput(direction, hides) {
         detectTapGestures { position ->
+            if (!current()) return@detectTapGestures
             val (along, length) = if (direction == ReadingDirection.TopToBottom) position.y to size.height else position.x to size.width
             val third = when {
                 along < length / 3f -> -1
@@ -641,7 +673,7 @@ private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float
             turn(if (direction == ReadingDirection.RightToLeft) third < 0 else third > 0)
         }
     }
-    .pointerInput(direction) {
+    .pointerInput(direction, hides) {
         var dragged = Offset.Zero
         detectDragGestures(
             onDragStart = { dragged = Offset.Zero },
@@ -655,17 +687,17 @@ private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float
                     ReadingDirection.LeftToRight -> -dragged.x
                     ReadingDirection.TopToBottom -> -dragged.y
                 }
-                if (abs(along) >= swipeDistance) turn(along > 0)
+                if (abs(along) >= swipeDistance && current()) turn(along > 0)
             },
         )
     }
-    .pointerInput(direction) {
+    .pointerInput(direction, hides) {
         awaitPointerEventScope {
             var gathered = 0f
             var restUntil = Long.MIN_VALUE
             while (true) {
                 val event = awaitPointerEvent()
-                if (event.type != PointerEventType.Scroll) continue
+                if (event.type != PointerEventType.Scroll || !current()) continue
                 val change = event.changes.first()
                 val delta = change.scrollDelta
                 change.consume()
