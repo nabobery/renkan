@@ -3,7 +3,9 @@
 
 It prints one JSON line per milestone on standard output. With --block it sends a call the guest never
 answers, prints "blocked" and waits; SIGUSR1 then cancels the run the way the supervisor ends a helper
-unasked: cancel the call, close the connection, terminate the owner and wait for its exit.
+unasked: cancel the call, close the connection, terminate the owner and wait for its exit. SIGUSR2 kills the
+owner at any point. Only this process may signal the owner: it is the owner's parent and has not reaped it, so
+its PID cannot name another process.
 """
 import argparse
 import json
@@ -126,6 +128,8 @@ def main():
     scratch_dir = Path(tempfile.mkdtemp(prefix="run-", dir=args.runs))
     cancel = threading.Event()
     signal.signal(signal.SIGUSR1, lambda *_: cancel.set())
+    started = []
+    signal.signal(signal.SIGUSR2, lambda *_: started and started[0].kill())
     launcher = [] if args.no_disclaim else [str(Path(__file__).resolve().parent / "build/bin/launch")]
     command = [*launcher, args.owner, "--kernel", args.kernel, "--root", args.root, "--scratch", str(scratch_dir / "scratch.img"),
                "--memory-mib", args.memory_mib, "--cpus", args.cpus]
@@ -135,6 +139,7 @@ def main():
             launched = time.time() * 1000
             source = args.input_pipe[0] if args.input_pipe else subprocess.PIPE
             owner = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=events, env={}, bufsize=0)
+            started.append(owner)
     except OSError:
         shutil.rmtree(scratch_dir, ignore_errors=True)
         raise

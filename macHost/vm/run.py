@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import queue
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -387,6 +388,8 @@ class Run:
         named = self.attribution_event(timeout)
         if named["event"] != "attributed":
             raise Inconclusive(f"owner could not name its VM: {named.get('reason')}")
+        if not isinstance(named.get("vmPidVersion"), int):
+            raise Inconclusive("owner reported no PID version for its VM")
         pid = named["vm"]
         owner, vm = identity(self.owner), identity(pid)
         if not owner or not vm:
@@ -526,10 +529,35 @@ def build_inputs():
     return {name: fetch.sha256(ROOT / name) for name in files}
 
 
-def fingerprint(data):
+def fingerprint(data, inputs=None):
     identity = dict(host=data["host"], ownerCDHash=data["owner"]["cdhash"], guestBuilds=data["guestBuilds"],
                     buildInputs=data["buildInputs"])
+    if inputs:
+        identity["gateInputs"] = inputs
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+ADAPTER_SOURCES = ("shared/src/jvmMain/kotlin/app/renkan/source/MacGuestLauncher.kt",
+                   "shared/src/jvmMain/kotlin/app/renkan/source/ProcessTable.kt",
+                   "shared/src/jvmMain/kotlin/app/renkan/source/HelperProcess.kt",
+                   "shared/src/jvmMain/kotlin/app/renkan/source/HelperSupervisor.kt",
+                   "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt")
+GATE_INPUTS = {"gate11adapter": ADAPTER_SOURCES}
+
+
+def gate_inputs(section):
+    """Files outside the build that a gate's result also describes, by path from the repository root."""
+    return {name: fetch.sha256(REPOSITORY / name) for name in GATE_INPUTS.get(section, ())}
+
+
+def current(data, section, value):
+    """Whether a recorded gate result describes this build and the gate's own inputs in this checkout."""
+    inputs = value.get("inputs", {})
+    try:
+        now = gate_inputs(section)
+    except FileNotFoundError:
+        return False
+    return value.get("fingerprint") == fingerprint(data, inputs) and inputs == now
 
 
 def checkout_drift(data):
@@ -554,11 +582,10 @@ def record_build():
     """Starts the record for this build. Results for another build move to "superseded" with the build they describe."""
     previous = measurements()
     data = dict(host=host(), owner=build_owner(), guestBuilds=stage_assets(), buildInputs=build_inputs())
-    current = fingerprint(data)
     stale = {}
     for section, value in previous.items():
         if section.startswith("gate"):
-            (data if value.get("fingerprint") == current else stale)[section] = value
+            (data if current(data, section, value) else stale)[section] = value
     superseded = list(previous.get("superseded", []))
     if stale:
         superseded.append(dict({key: previous.get(key) for key in ("host", "owner", "guestBuilds", "buildInputs")},
@@ -570,7 +597,8 @@ def record_build():
 
 
 def save(data, section, value):
-    data[section] = dict(value, fingerprint=fingerprint(data))
+    inputs = gate_inputs(section)
+    data[section] = dict(value, fingerprint=fingerprint(data, inputs), **({"inputs": inputs} if inputs else {}))
     write_measurements(data)
 
 
@@ -727,39 +755,36 @@ def untouched(run):
     return identity(run.owner) == run.owner_identity and identity(run.xpc) == run.xpc_identity
 
 
-def vz_started_since(wall_ms):
-    """VZ processes whose start is not before wall_ms, the rule a run that never named its VM must use."""
-    found = []
-    for (pid, started), _ in xpc_processes().items():
-        sec = started[0] | started[1] << 32
-        usec = started[2] | started[3] << 32
-        if sec * 1000 + usec / 1000 >= wall_ms:
-            found.append(pid)
-    return sorted(found)
+def new_vms(run):
+    """VZ processes missing from the inventory taken before the run started, less other runs' VMs: the rule a run
+    that never named its VM must use. It reads no clock, so a clock step cannot hide a VM."""
+    known = run.before | run.others
+    return sorted(pid for pid, started in xpc_processes() if (pid, started) not in known)
 
 
-def early_death(label, margin_ms=2000, decoy_after=False, **settings):
-    """Kills the owner once its VM has started and before the guest connects, then applies the unnamed-VM rule."""
+def early_death(label, decoy_after=False, **settings):
+    """Has the parent kill its owner once the VM has started and before the guest connects, then applies the
+    unnamed-VM rule. Only the parent signals the owner: it has not reaped it, so the PID cannot name another
+    process."""
     run = Run(mode="spawn", block=True, label=label, **settings)
     decoy = None
     try:
-        launched = run.wait_for("launched")
-        not_before = launched["launched"] - margin_ms
+        run.wait_for("launched")
         deadline = time.monotonic() + 10
         while not any(r["event"] == "started" for r in run.events()):
             if time.monotonic() > deadline:
                 raise Inconclusive("VM did not start")
             time.sleep(0.0005)
         named_before_kill = any(r["event"] == "attributed" for r in run.events())
-        candidates_at_kill = vz_started_since(not_before)
-        os.kill(run.owner, signal.SIGKILL)
+        candidates_at_kill = new_vms(run)
+        os.kill(run.parent.pid, signal.SIGUSR2)
         start = time.monotonic()
         if decoy_after:
             decoy = blocked_run(f"{label}-decoy")
         run.parent.wait(timeout=10)
         cleared_ms = None
         while time.monotonic() - start < 5:
-            if not vz_started_since(not_before):
+            if not new_vms(run):
                 cleared_ms = (time.monotonic() - start) * 1000
                 break
             time.sleep(0.0005)
@@ -770,16 +795,23 @@ def early_death(label, margin_ms=2000, decoy_after=False, **settings):
             end_blocked(decoy)
             decoy = None
             start = time.monotonic()
-            while time.monotonic() - start < 5 and vz_started_since(not_before):
+            while time.monotonic() - start < 5 and new_vms(run):
                 time.sleep(0.0005)
-            result["clearedAfterDecoyEnded"] = not vz_started_since(not_before)
+            result["clearedAfterDecoyEnded"] = not new_vms(run)
         run.drain()
+        result["namedThroughEnd"] = any(r["event"] == "attributed" for r in run.events())
         result["scratchLeft"] = run.scratch.exists() if run.scratch else None
         return result
     finally:
         if decoy is not None:
             end_blocked(decoy)
         run.cleanup()
+
+
+def early_death_passed(trial):
+    """The rule was tested only if the owner named no VM through its end and a new VM was there when it died."""
+    return (not trial["namedBeforeKill"] and not trial["namedThroughEnd"] and trial["candidatesAtKill"] >= 1
+            and not trial["refused"])
 
 
 def gate_attribution(repeats=5):
@@ -864,10 +896,11 @@ def gate_attribution(repeats=5):
         "Simultaneous owners named distinct VMs": all(t["distinct"] for pair in concurrent.values() for t in pair),
         "Stopping one of two simultaneous runs left the other untouched": all(
             t["secondUntouched"] for pair in concurrent.values() for t in pair),
-        "An owner killed before naming its VM was confirmed by the unnamed-VM rule": all(
-            not t["refused"] for name, trials in early.items() if "decoy" not in name for t in trials),
+        "An owner killed with an unnamed VM running was confirmed by the unnamed-VM rule": all(
+            early_death_passed(t) for name, trials in early.items() if "decoy" not in name for t in trials),
         "A decoy started during the unnamed window made the rule refuse, then clear": all(
-            t["refused"] and t["decoyUntouched"] and t["clearedAfterDecoyEnded"]
+            t["refused"] and t["decoyUntouched"] and t["clearedAfterDecoyEnded"] and not t["namedBeforeKill"]
+            and not t["namedThroughEnd"] and t["candidatesAtKill"] >= 1
             for name, trials in early.items() if "decoy" in name for t in trials),
     }
     responsibility = dict(
@@ -1102,10 +1135,12 @@ def drive_folder(mount):
     return folder, {key: info.get(key) for key in ("Removable", "RemovableMedia", "Ejectable", "Internal", "BusProtocol")}
 
 
-def gate_tcc(prepare_only=False):
-    """Which TCC grant of the app the VZ service uses: the test helper app starts an owner whose root image sits on a
-    disposable removable volume. It may make macOS ask whether the test app can use files on a removable volume.
-    Only the Mac's owner answers that prompt; the grant is reset for the test app's identifier afterwards."""
+def tcc_trial():
+    """Starts the test helper app with its control file and the owner's root image on the probe's volume, and returns
+    the helper's report, the owner's events and what diskutil says about the volume.
+
+    It may make macOS ask whether the test app can use files on a removable volume. Only the Mac's owner answers
+    that prompt; the grant is reset for the test app's identifier afterwards."""
     work = BUILD / "tcc"
     if work.exists():
         shutil.rmtree(work)
@@ -1116,10 +1151,7 @@ def gate_tcc(prepare_only=False):
         mount, volume = drive_folder(TCC_DRIVE)
     else:
         _, mount, volume = tcc_volume(work)
-    result = dict(volume=volume, prepared=True, drive=bool(TCC_DRIVE))
     try:
-        if prepare_only:
-            return dict(checks={}, **result)
         scratch = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD / "runs"))
         events, report, stop = work / "events", work / "report", work / "stop"
         try:
@@ -1127,16 +1159,16 @@ def gate_tcc(prepare_only=False):
                             scratch / "scratch.img", events, report, stop, mount / "control.txt"], check=True)
             pids = wait_json_lines(report, "owner", timeout=120)
             deadline = time.monotonic() + 120
-            outcome = None
-            while outcome is None and time.monotonic() < deadline:
+            lines = []
+            while time.monotonic() < deadline:
                 lines = [json.loads(l) for l in events.read_text().splitlines() if l.startswith("{")] if events.exists() else []
-                outcome = next((r for r in lines if r["event"] in ("attributed", "start-failed", "invalid",
-                                                                    "attribution-failed")), None)
+                if any(r["event"] in TCC_OUTCOMES for r in lines):
+                    break
                 time.sleep(0.05)
-            result.update(controlErrno=pids["controlErrno"], vmOutcome=outcome and outcome["event"],
-                          vmError=outcome.get("error") if outcome else None,
-                          responsible=dict(host=responsible_pid(pids["host"]), owner=responsible_pid(pids["owner"]),
-                                           vm=responsible_pid(outcome["vm"]) if outcome and "vm" in outcome else None))
+            pids["responsible"] = dict(host=responsible_pid(pids["host"]), owner=responsible_pid(pids["owner"]))
+            named = next((r for r in lines if r["event"] == "attributed"), None)
+            if named:
+                pids["responsible"]["vm"] = responsible_pid(named["vm"])
         finally:
             stop.write_text("stop\n")
             wait_json_lines(report, "ownerStatus", timeout=15)
@@ -1149,37 +1181,132 @@ def gate_tcc(prepare_only=False):
         subprocess.run(["tccutil", "reset", "SystemPolicyRemovableVolumes", HOST_ID], check=False, capture_output=True)
         subprocess.run([LSREGISTER, "-u", app], check=False)
         shutil.rmtree(work, ignore_errors=True)
-    checks = {"Test app's own control read and the VZ service's open agree":
-              (result["controlErrno"] == 0) == (result["vmOutcome"] == "attributed")}
-    return dict(checks=checks, **result)
+    return pids, lines, volume
+
+
+TCC_OUTCOMES = ("attributed", "attribution-failed", "start-failed", "invalid")
+# What VZ reports when the service itself was refused the disk: EPERM, the errno TCC gives for a denied file.
+VZ_PERMISSION_DENIED = re.compile(r"NSPOSIXErrorDomain Code=1\b|Operation not permitted")
+
+
+def classify_tcc(report, events):
+    """What the test app's own control read and the owner's VM show, with only evidence specific to a denial counted.
+
+    The owner opens the disk images itself while it builds their attachments (event "invalid"). A failure there is
+    the owner's, not the VZ service's, so it says nothing about the grant the service uses."""
+    control = {0: "allowed", errno.EPERM: "denied"}.get(report.get("controlErrno"), "inconclusive")
+    outcome = next((r for r in events if r["event"] in TCC_OUTCOMES), None)
+    if outcome is None or outcome["event"] == "attribution-failed":
+        vm = "inconclusive"
+    elif outcome["event"] == "attributed":
+        vm = "booted"
+    elif outcome["event"] == "invalid":
+        vm = "ownerAttachmentFailed"
+    else:
+        vm = "vzDenied" if VZ_PERMISSION_DENIED.search(outcome.get("error", "")) else "inconclusive"
+    return dict(control=control, vm=vm)
+
+
+def tcc_conclusive(decision, classified):
+    """Allow must let both the app and the VM in. Don't Allow must deny the app, and the VM must either boot, so VZ
+    does not use the app's grant, or fail with a denial the service reported, so it does."""
+    if decision == "allow":
+        return classified == dict(control="allowed", vm="booted")
+    return classified["control"] == "denied" and classified["vm"] in ("booted", "vzDenied")
+
+
+def gate_tcc(decision, previous=None):
+    """Which TCC grant of the app the VZ service uses. Each run records the Mac's owner's answer to the prompt,
+    Allow or Don't Allow, beside the answer of any earlier run of this build."""
+    report, events, volume = tcc_trial()
+    classified = classify_tcc(report, events)
+    decisions = dict((previous or {}).get("decisions", {}))
+    outcome = next((r for r in events if r["event"] in TCC_OUTCOMES), None)
+    decisions[decision] = dict(classified, conclusive=tcc_conclusive(decision, classified),
+                               controlErrno=report.get("controlErrno"), vmOutcome=outcome and outcome["event"],
+                               vmError=outcome.get("error") if outcome else None, responsible=report.get("responsible"),
+                               volume=volume, drive=bool(TCC_DRIVE))
+    allow, deny = decisions.get("allow"), decisions.get("deny")
+    checks = {
+        "Allow: the test app read its control file and its owner's VM booted": bool(allow and allow["conclusive"]),
+        "Don't Allow: the test app was denied, and the VM either booted or VZ reported the denial":
+            bool(deny and deny["conclusive"]),
+    }
+    uses = deny["vm"] == "vzDenied" if all(checks.values()) else None
+    return dict(checks=checks, decisions=decisions, vzUsesAppGrant=uses)
 
 
 LIVE = BUILD / "live"
-LIVE_CASES = ("gracefulEnd", "appKilled", "appAndOwnerKilled", "ownerSurvivedRestart")
+LIVE_CASES = {
+    "gracefulEnd": dict(helloMs=int, endConfirmedMs=int, confirmed=bool),
+    "appKilled": dict(recoveredMs=int, scratchFileLeftBeforeRecovery=bool, confirmed=bool),
+    "appAndOwnerKilled": dict(recoveredMs=int, scratchFileLeftBeforeRecovery=bool, confirmed=bool),
+    "ownerSurvivedRestart": dict(recoveredMs=int, ownerGone=bool, vmGone=bool, secondRecordKept=bool),
+}
+ADAPTER_TRIALS = 5
+
+
+def adapter_sources():
+    return {name: fetch.sha256(REPOSITORY / name) for name in ADAPTER_SOURCES}
+
+
+def host_version():
+    return subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip(), \
+        {"arm64": "aarch64"}.get(os.uname().machine, os.uname().machine)
+
+
+def valid_trial(trial, fields):
+    return isinstance(trial, dict) and set(trial) == set(fields) and all(
+        type(trial[name]) is kind and (kind is not int or trial[name] >= 0) for name, kind in fields.items())
+
+
+def adapter_result(cases, expected):
+    """Checks MacGuestLiveTest's case files against this build's owner and guest, the adapter's and the test's
+    sources, this host and the invocation that ran them, then each case's trials. Anything else is INCONCLUSIVE."""
+    found = {}
+    for case in cases:
+        name = case.get("case")
+        if name not in LIVE_CASES or name in found:
+            raise Inconclusive(f"unexpected or repeated case {name}")
+        for key in ("hashes", "sources", "invocation", "macOS", "arch"):
+            if case.get(key) != expected[key]:
+                raise Inconclusive(f"{name} ran with another {key}")
+        trials = case.get("trials")
+        if not isinstance(trials, list) or len(trials) != ADAPTER_TRIALS or \
+                not all(valid_trial(t, LIVE_CASES[name]) for t in trials):
+            raise Inconclusive(f"{name} needs exactly {ADAPTER_TRIALS} complete trials")
+        found[name] = trials
+    if set(found) != set(LIVE_CASES):
+        raise Inconclusive(f"expected the cases {', '.join(LIVE_CASES)}, found {', '.join(sorted(found)) or 'none'}")
+    checks = {
+        "Every graceful end was confirmed by the adapter": all(t["confirmed"] for t in found["gracefulEnd"]),
+        "A fresh start accounted for the guest of a killed app": all(t["confirmed"] for t in found["appKilled"]),
+        "A fresh start removed the scratch a killed owner left": all(
+            t["confirmed"] and t["scratchFileLeftBeforeRecovery"] for t in found["appAndOwnerKilled"]),
+        "A restart ended a surviving earlier owner and confirmed its VM": all(
+            t["ownerGone"] and t["vmGone"] for t in found["ownerSurvivedRestart"]),
+        "The first run's end left the second run's record in place": all(
+            t["secondRecordKept"] for t in found["ownerSurvivedRestart"]),
+    }
+    return dict(checks=checks, cases=found, macOS=expected["macOS"], invocation=expected["invocation"])
 
 
 def gate_adapter():
-    """Records MacGuestLiveTest's trials of the JVM adapter, which Gradle ran with -Prenkan.macGuestOut=build/live.
+    """Runs MacGuestLiveTest once through Gradle with a fresh invocation ID, then records its trials of the JVM adapter.
 
-    Each file must name the SHA-256 of the owner, kernel and root this build staged."""
-    hashes = artifacts()
-    cases = {}
-    for path in sorted(LIVE.glob("*.json")):
-        case = json.loads(path.read_text())
-        if case["hashes"] != hashes:
-            raise Inconclusive(f"{path.name} ran on another owner or guest")
-        cases[case["case"]] = case["trials"]
-    if set(cases) != set(LIVE_CASES):
-        raise Inconclusive(f"expected the trials {', '.join(LIVE_CASES)}, found {', '.join(sorted(cases)) or 'none'}")
-    checks = {
-        "Every graceful end was confirmed by the adapter": all(t["confirmed"] for t in cases["gracefulEnd"]),
-        "A fresh start accounted for the guest of a killed app": all(t["confirmed"] for t in cases["appKilled"]),
-        "A fresh start removed the scratch a killed owner left": all(
-            t["confirmed"] and t["scratchFileLeftBeforeRecovery"] for t in cases["appAndOwnerKilled"]),
-        "A restart ended a surviving earlier owner and confirmed its VM": all(
-            t["ownerGone"] and t["vmGone"] for t in cases["ownerSurvivedRestart"]),
-    }
-    return dict(checks=checks, cases=cases, macOS=sorted({json.loads(p.read_text())["macOS"] for p in LIVE.glob("*.json")}))
+    Every case file must carry that ID and name this build's owner, kernel and root, the adapter's and the test's
+    sources as they are in the checkout, and this host."""
+    invocation = secrets.token_hex(16)
+    if LIVE.exists():
+        shutil.rmtree(LIVE)
+    LIVE.mkdir(parents=True)
+    subprocess.run([REPOSITORY / "tools/gradle.sh", "--offline", "--no-watch-fs",
+                    "-Pkotlin.compiler.execution.strategy=in-process", ":shared:jvmTest",
+                    "--tests", "app.renkan.source.MacGuestLiveTest", f"-Prenkan.macGuest={BUILD}",
+                    f"-Prenkan.macGuestOut={LIVE}", f"-Prenkan.macGuestRun={invocation}"], check=True, cwd=REPOSITORY)
+    version, arch = host_version()
+    expected = dict(hashes=artifacts(), sources=adapter_sources(), invocation=invocation, macOS=version, arch=arch)
+    return adapter_result([json.loads(path.read_text()) for path in sorted(LIVE.glob("*.json"))], expected)
 
 
 RECEIVER_ID = "app.renkan.test.vmreceiver"
@@ -1486,7 +1613,11 @@ def main():
                        help="Boot guests and record the named gates")
     parser.add_argument("--tcc-volume", metavar="MOUNT",
                         help="For --live tcc: a spare removable drive to use in place of a disk image")
+    parser.add_argument("--tcc-decision", choices=["allow", "deny"],
+                        help="For --live tcc: the answer the Mac's owner gives the prompt, Allow or Don't Allow")
     args = parser.parse_args()
+    if args.live and "tcc" in args.live and not args.tcc_decision:
+        parser.error("--live tcc needs --tcc-decision allow or deny")
     global TCC_DRIVE
     TCC_DRIVE = args.tcc_volume
     os.chdir(ROOT)
@@ -1500,14 +1631,20 @@ def main():
                         startup="gate6startup", package="gate5", attribution="gate8attribution",
                         responsibility="gate9responsibility", tcc="gate10tcc", adapter="gate11adapter")
         for gate in args.live or []:
-            save(data, sections[gate], dict(status="INCONCLUSIVE", reason="gate did not finish", checks={}))
+            # A TCC run records one answer to the prompt; the other answer's run of this build stays beside it.
+            previous = data.get(sections[gate]) if gate == "tcc" else None
+            kept = {"decisions": previous["decisions"]} if previous and "decisions" in previous else {}
+            save(data, sections[gate], dict(status="INCONCLUSIVE", reason="gate did not finish", checks={}, **kept))
             try:
-                result = dict(owner=gate_owner, termination=gate_termination, state=gate_state,
-                              events=gate_events, package=gate_package, startup=gate_startup,
-                              attribution=gate_attribution, responsibility=gate_responsibility,
-                              tcc=gate_tcc, adapter=gate_adapter)[gate]()
+                if gate == "tcc":
+                    result = gate_tcc(args.tcc_decision, kept)
+                else:
+                    result = dict(owner=gate_owner, termination=gate_termination, state=gate_state,
+                                  events=gate_events, package=gate_package, startup=gate_startup,
+                                  attribution=gate_attribution, responsibility=gate_responsibility,
+                                  adapter=gate_adapter)[gate]()
             except Inconclusive as error:
-                save(data, sections[gate], dict(status="INCONCLUSIVE", reason=str(error), checks={}))
+                save(data, sections[gate], dict(status="INCONCLUSIVE", reason=str(error), checks={}, **kept))
                 raise SystemExit(f"{gate}: INCONCLUSIVE: {error}")
             save(data, sections[gate], result)
             print(gate, json.dumps(result["checks"], indent=2))
@@ -1515,13 +1652,12 @@ def main():
                 raise SystemExit(f"{gate} failed")
     else:
         data = measurements()
-        current = fingerprint(data) if "buildInputs" in data else None
         drift = checkout_drift(data)
         if drift:
             print("The checkout differs from the recorded build inputs:", ", ".join(drift))
         for section, value in sorted(data.items()):
             if isinstance(value, dict) and "checks" in value:
-                if not current or drift or value.get("fingerprint") != current:
+                if "buildInputs" not in data or drift or not current(data, section, value):
                     print(section, "STALE")
                     continue
                 if value.get("status") == "INCONCLUSIVE":

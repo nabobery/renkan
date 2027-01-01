@@ -324,6 +324,18 @@ dispatchMain()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, early)
 
+    @staticmethod
+    def binds_peer_to_token(owner):
+        """Whether attribute() reads the peer's process record between two checks of the peer's audit token."""
+        body = owner[owner.index("func attribute("):owner.index("func badArguments(")]
+        checks = [match.start() for match in re.finditer(r"pathOf\(token\)", body)]
+        record = body.find("processRecord(pid)")
+        return ("proc_pidpath_audittoken(&token" in owner and len(checks) == 2 and checks[0] < record < checks[1]
+                and body.index("return .service") > checks[1])
+
+    def test_owner_reads_the_peer_record_between_two_audit_token_checks(self):
+        self.assertTrue(self.binds_peer_to_token((run.ROOT / "owner/Owner.swift").read_text()))
+
     def test_receiver_initialises_log_before_handlers_and_signals_readiness_after(self):
         source = (run.ROOT / "events/receiver.m").read_text()
         create = source.index("createFileAtPath:@LOG_PATH")
@@ -399,7 +411,7 @@ class Observer(unittest.TestCase):
     VM = ("/" + run.XPC, (1000, 0, 250, 0))
 
     def named(self, pid=30, sec=1000, usec=250):
-        return [{"event": "attributed", "vm": pid, "vmStartSec": sec, "vmStartUsec": usec}]
+        return [{"event": "attributed", "vm": pid, "vmStartSec": sec, "vmStartUsec": usec, "vmPidVersion": 7}]
 
     def attribute(self, inventory, events, identities, responsible=20):
         with mock.patch("run.xpc_processes", return_value=inventory), \
@@ -433,6 +445,12 @@ class Observer(unittest.TestCase):
             self.attribute({}, [{"event": "attribution-failed", "reason": "peer gone"}], lambda pid: None)
         self.assertIsNone(self.trial.xpc)
 
+    def test_a_report_without_the_pid_version_is_inconclusive(self):
+        current = lambda pid: ("owner", 42) if pid == 20 else self.VM
+        events = [{key: value for key, value in self.named()[0].items() if key != "vmPidVersion"}]
+        with self.assertRaisesRegex(run.Inconclusive, "PID version"):
+            self.attribute({}, events, current)
+
     def test_named_vm_with_another_start_time_is_inconclusive(self):
         current = lambda pid: ("owner", 42) if pid == 20 else self.VM
         with self.assertRaisesRegex(run.Inconclusive, "start time"):
@@ -453,10 +471,49 @@ class Observer(unittest.TestCase):
             with self.assertRaisesRegex(run.Inconclusive, "replaced"):
                 run.exit_watch([(os.getpid(), ("self", (0, 0, 0, 0)))])
 
-    def test_unnamed_vm_rule_counts_only_vms_started_since_the_run(self):
-        with mock.patch("run.xpc_processes", return_value={(10, (999, 0, 0, 0)): 1, (30, (1000, 0, 500_000, 0)): 1}):
-            self.assertEqual(run.vz_started_since(1_000_000), [30])
-            self.assertEqual(run.vz_started_since(1_000_600), [])
+    def test_unnamed_vm_rule_counts_every_vm_missing_from_the_inventory_before_the_run(self):
+        self.trial.before = {(10, (999, 0, 0, 0))}
+        self.trial.others = {(20, (998, 0, 0, 0))}
+        # A VM whose start reads earlier than the run, as after a backward clock step, still counts.
+        inventory = {(10, (999, 0, 0, 0)): 1, (20, (998, 0, 0, 0)): 1, (30, (900, 0, 0, 0)): 1, (10, (1000, 0, 0, 0)): 1}
+        with mock.patch("run.xpc_processes", return_value=inventory):
+            self.assertEqual(run.new_vms(self.trial), [10, 30])
+        with mock.patch("run.xpc_processes", return_value={(10, (999, 0, 0, 0)): 1}):
+            self.assertEqual(run.new_vms(self.trial), [])
+
+    def early(self, events_at_kill, events_after, inventories):
+        self.trial.parent.pid = 99
+        self.trial.parent.wait.return_value = 0
+        self.trial.scratch = None
+        self.trial.wait_for = mock.Mock(return_value={"launched": 0})
+        self.trial.drain = mock.Mock()
+        self.trial.cleanup = mock.Mock()
+        events = iter([events_at_kill, events_at_kill, *([events_after] * 10)])
+        self.trial.events = lambda: next(events)
+        with mock.patch("run.Run", return_value=self.trial), mock.patch("run.os.kill") as kill, \
+                mock.patch("run.xpc_processes", side_effect=inventories), mock.patch("run.time.sleep"):
+            return run.early_death("early"), kill
+
+    def test_early_death_has_the_owning_parent_end_its_child(self):
+        started = [{"event": "started"}]
+        trial, kill = self.early(started, started, [{(30, 1): 1}, {}])
+        kill.assert_called_once_with(99, run.signal.SIGUSR2)
+        self.assertTrue(run.early_death_passed(trial))
+
+    def test_early_death_requires_an_unnamed_candidate_through_termination(self):
+        started = [{"event": "started"}]
+        named = started + [{"event": "attributed", "vm": 30}]
+        passing = dict(refused=False, namedBeforeKill=False, namedThroughEnd=False, candidatesAtKill=1, confirmedMs=1.0)
+        self.assertTrue(run.early_death_passed(passing))
+        for change in [dict(namedBeforeKill=True), dict(namedThroughEnd=True), dict(candidatesAtKill=0),
+                       dict(refused=True, confirmedMs=None)]:
+            self.assertFalse(run.early_death_passed({**passing, **change}), change)
+        trial, _ = self.early(started, named, [{(30, 1): 1}, {}])
+        self.assertTrue(trial["namedThroughEnd"])
+        self.assertFalse(run.early_death_passed(trial))
+        trial, _ = self.early(started, started, [{}, {}])
+        self.assertEqual(trial["candidatesAtKill"], 0)
+        self.assertFalse(run.early_death_passed(trial))
 
     def test_surviving_unrelated_vm_makes_the_result_inconclusive(self):
         self.trial.xpc = 30
@@ -668,6 +725,145 @@ class Results(unittest.TestCase):
             self.assertFalse(completed.parent_removed)
             self.assertTrue(completed.recovered)
             self.assertFalse(trial.scratch.exists())
+
+    ADAPTER_HASHES = {"owner": "o", "kernel": "k", "root": "r"}
+    ADAPTER_SOURCES = {"shared/src/jvmMain/kotlin/app/renkan/source/MacGuestLauncher.kt": "adapter",
+                       "shared/src/jvmTest/kotlin/app/renkan/source/MacGuestLiveTest.kt": "test"}
+    ADAPTER_EXPECTED = dict(hashes=ADAPTER_HASHES, sources=ADAPTER_SOURCES, invocation="nonce", macOS="26.5.2",
+                            arch="aarch64")
+    ADAPTER_TRIALS = {
+        "gracefulEnd": dict(helloMs=230, endConfirmedMs=4, confirmed=True),
+        "appKilled": dict(recoveredMs=22, scratchFileLeftBeforeRecovery=False, confirmed=True),
+        "appAndOwnerKilled": dict(recoveredMs=18, scratchFileLeftBeforeRecovery=True, confirmed=True),
+        "ownerSurvivedRestart": dict(recoveredMs=30, ownerGone=True, vmGone=True, secondRecordKept=True),
+    }
+
+    def adapter_cases(self, **changes):
+        cases = [dict(case=name, hashes=self.ADAPTER_HASHES, sources=self.ADAPTER_SOURCES, invocation="nonce",
+                      macOS="26.5.2", arch="aarch64", trials=[dict(trial)] * 5)
+                 for name, trial in self.ADAPTER_TRIALS.items()]
+        for key, value in changes.items():
+            cases[0][key] = value
+        return cases
+
+    def test_adapter_results_pass_only_for_this_build_adapter_host_and_invocation(self):
+        result = run.adapter_result(self.adapter_cases(), self.ADAPTER_EXPECTED)
+        self.assertTrue(result["checks"])
+        self.assertTrue(all(result["checks"].values()))
+        self.assertEqual(result["macOS"], "26.5.2")
+        for change in [dict(hashes={**self.ADAPTER_HASHES, "owner": "other"}),
+                       dict(sources={**self.ADAPTER_SOURCES, next(iter(self.ADAPTER_SOURCES)): "edited"}),
+                       dict(invocation="earlier"), dict(macOS="26.6"), dict(arch="x86_64")]:
+            with self.subTest(change=change), self.assertRaises(run.Inconclusive):
+                run.adapter_result(self.adapter_cases(**change), self.ADAPTER_EXPECTED)
+
+    def test_adapter_results_need_exactly_five_valid_trials_of_each_case_once(self):
+        cases = self.adapter_cases()
+        for broken in [cases + [cases[0]], cases[1:], self.adapter_cases(trials=[]),
+                       self.adapter_cases(trials=cases[0]["trials"][:4]),
+                       self.adapter_cases(trials=cases[0]["trials"] * 2),
+                       self.adapter_cases(trials=[{}] * 5),
+                       self.adapter_cases(trials=[dict(helloMs=230, endConfirmedMs=4, confirmed="yes")] * 5),
+                       self.adapter_cases(case="unknown")]:
+            with self.subTest(cases=[(case["case"], len(case["trials"])) for case in broken]), \
+                    self.assertRaises(run.Inconclusive):
+                run.adapter_result(broken, self.ADAPTER_EXPECTED)
+
+    def test_a_failed_adapter_trial_fails_its_check(self):
+        cases = self.adapter_cases()
+        cases[3]["trials"] = [dict(cases[3]["trials"][0], secondRecordKept=False)] * 5
+        result = run.adapter_result(cases, self.ADAPTER_EXPECTED)
+        self.assertFalse(all(result["checks"].values()))
+
+    def test_adapter_gate_goes_stale_when_the_adapter_or_its_test_changes(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("run.os.chdir"), \
+                mock.patch("run.MEASUREMENT", Path(directory) / "measurement.json"), \
+                mock.patch("run.sys.argv", ["run.py"]), mock.patch("sys.stdout", new_callable=io.StringIO) as output, \
+                mock.patch("run.build_inputs", return_value={"guest/Probe.java": "measured"}), \
+                mock.patch("run.gate_inputs", return_value={"MacGuestLauncher.kt": "measured"}) as inputs:
+            data = dict(host="mac", owner={"cdhash": "o"}, guestBuilds={}, buildInputs={"guest/Probe.java": "measured"})
+            run.MEASUREMENT.write_text(json.dumps(data))
+            run.save(data, "gate11adapter", dict(checks={"passed": True}))
+            run.main()
+            self.assertIn("gate11adapter: PASS", output.getvalue())
+            inputs.return_value = {"MacGuestLauncher.kt": "edited"}
+            output.truncate(0)
+            run.main()
+            self.assertIn("gate11adapter STALE", output.getvalue())
+            self.assertNotIn("PASS", output.getvalue())
+
+    def test_adapter_gate_runs_one_fresh_invocation(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("run.LIVE", Path(directory) / "live"), \
+                mock.patch("run.subprocess.run") as gradle, mock.patch("run.artifacts", return_value=self.ADAPTER_HASHES), \
+                mock.patch("run.adapter_sources", return_value=self.ADAPTER_SOURCES), \
+                mock.patch("run.host_version", return_value=("26.5.2", "aarch64")):
+            run.LIVE.mkdir()
+            (run.LIVE / "gracefulEnd.json").write_text(json.dumps(self.adapter_cases()[0]))
+
+            def write(command, **kwargs):
+                self.assertFalse(any(run.LIVE.iterdir()), "results of an earlier run were left in place")
+                invocation = next(arg for arg in command if str(arg).startswith("-Prenkan.macGuestRun=")).split("=", 1)[1]
+                for case in self.adapter_cases():
+                    (run.LIVE / f"{case['case']}.json").write_text(json.dumps(dict(case, invocation=invocation)))
+                return mock.Mock(returncode=0)
+
+            gradle.side_effect = lambda command, **kwargs: mock.Mock(returncode=0)
+            with self.assertRaises(run.Inconclusive):
+                run.gate_adapter()
+            gradle.side_effect = write
+            result = run.gate_adapter()
+            self.assertTrue(all(result["checks"].values()))
+            invocations = {next(a for a in call.args[0] if str(a).startswith("-Prenkan.macGuestRun="))
+                           for call in gradle.call_args_list}
+            self.assertEqual(len(invocations), 2)
+
+    def tcc(self, control, outcome):
+        events = [outcome] if outcome else []
+        return dict(controlErrno=control, host=1, owner=2), events
+
+    def test_tcc_outcomes_need_evidence_specific_to_a_denial(self):
+        booted = {"event": "attributed", "vm": 3}
+        denied = {"event": "start-failed", "error": "Error Domain=VZErrorDomain Code=2 UserInfo={NSUnderlyingError="
+                                                    "Error Domain=NSPOSIXErrorDomain Code=1 \"Operation not permitted\"}"}
+        unrelated = {"event": "start-failed", "error": "Error Domain=VZErrorDomain Code=1 \"Internal error\""}
+        attachment = {"event": "invalid", "error": "Error Domain=NSCocoaErrorDomain Code=257"}
+        self.assertEqual(run.classify_tcc(*self.tcc(0, booted)), dict(control="allowed", vm="booted"))
+        self.assertEqual(run.classify_tcc(*self.tcc(1, denied)), dict(control="denied", vm="vzDenied"))
+        self.assertEqual(run.classify_tcc(*self.tcc(1, unrelated))["vm"], "inconclusive")
+        self.assertEqual(run.classify_tcc(*self.tcc(1, attachment))["vm"], "ownerAttachmentFailed")
+        self.assertEqual(run.classify_tcc(*self.tcc(1, None))["vm"], "inconclusive")
+        self.assertEqual(run.classify_tcc(*self.tcc(2, booted))["control"], "inconclusive")
+        self.assertTrue(run.tcc_conclusive("allow", dict(control="allowed", vm="booted")))
+        self.assertTrue(run.tcc_conclusive("deny", dict(control="denied", vm="vzDenied")))
+        self.assertTrue(run.tcc_conclusive("deny", dict(control="denied", vm="booted")))
+        for decision, classified in [("allow", dict(control="denied", vm="vzDenied")),
+                                     ("deny", dict(control="denied", vm="ownerAttachmentFailed")),
+                                     ("deny", dict(control="denied", vm="inconclusive")),
+                                     ("deny", dict(control="allowed", vm="booted")),
+                                     ("allow", dict(control="allowed", vm="inconclusive"))]:
+            self.assertFalse(run.tcc_conclusive(decision, classified), (decision, classified))
+
+    def test_tcc_keeps_both_decisions(self):
+        booted = {"event": "attributed", "vm": 3}
+        denied = {"event": "start-failed", "error": "NSPOSIXErrorDomain Code=1 Operation not permitted"}
+        with tempfile.TemporaryDirectory() as directory, mock.patch("run.os.chdir"), \
+                mock.patch("run.MEASUREMENT", Path(directory) / "measurement.json"), mock.patch("builtins.print"), \
+                mock.patch("run.host", return_value="mac"), mock.patch("run.build_owner", return_value={"cdhash": "o"}), \
+                mock.patch("run.stage_assets", return_value={}), mock.patch("run.tcc_trial") as trial:
+            trial.return_value = (*self.tcc(0, booted), {"Removable": True})
+            with mock.patch("run.sys.argv", ["run.py", "--live", "tcc", "--tcc-decision", "allow"]), \
+                    self.assertRaises(SystemExit):
+                run.main()
+            trial.return_value = (*self.tcc(1, denied), {"Removable": True})
+            with mock.patch("run.sys.argv", ["run.py", "--live", "tcc", "--tcc-decision", "deny"]):
+                run.main()
+            recorded = json.loads(run.MEASUREMENT.read_text())["gate10tcc"]
+            self.assertEqual(set(recorded["decisions"]), {"allow", "deny"})
+            self.assertTrue(all(recorded["checks"].values()))
+            self.assertTrue(recorded["vzUsesAppGrant"])
+            with mock.patch("run.sys.argv", ["run.py", "--live", "tcc"]), self.assertRaises(SystemExit), \
+                    mock.patch("sys.stderr"):
+                run.main()
 
     def test_recorded_checks_are_booleans(self):
         if not run.MEASUREMENT.exists():
