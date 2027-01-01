@@ -108,15 +108,12 @@ class TreeScheduleDeviceTest {
                 assertEquals(CopyResult.NotDue, schedule.onForeground(source))
                 now += day
                 source.write { it.markRead(chapter.chapterId, chapter.manifestRevisionId, 0) }
-                // The provider moves run 1 into the claim folder, where it reads back as recorded and is deleted. The folder stays.
+                // The provider moves run 1 into a claim folder, where it reads back as recorded and is deleted.
                 assertEquals(CopyResult.Saved, schedule.onForeground(source))
                 withBlockingCalls { calls ->
-                    val documents = AndroidTreeDocuments(resolver, reference, calls) { volume.usableSpace }
-                    val entries = documents.children(capacity.maxFiles)
-                    assertEquals(3, entries.size)
-                    val folder = entries.entries.single { it.value.endsWith("/") }
-                    assertEquals("$CLAIM_FOLDER/", folder.value)
-                    assertTrue(documents.children(folder.key, capacity.maxFiles).isEmpty())
+                    val entries = AndroidTreeDocuments(resolver, reference, calls) { volume.usableSpace }.children(capacity.maxFiles)
+                    assertEquals(2, entries.size)
+                    assertTrue(entries.values.none { it.endsWith("/") })
                 }
                 val lastSuccess = now
                 grants.releaseWrite(reference)

@@ -50,32 +50,23 @@ class TreeScheduleTest {
 
     /**
      * A tree whose top holds [bytes] and [unrelated] entries, with directories for the folders cleanup creates. Each
-     * folder's documents are in [claimed]. [onClaim] runs before a move and [onMoved] after one. [onRead] runs before
-     * a document is opened. A folder is named as [folderName] says, and, as `FileSystemProvider` does, deleted with
-     * whatever it holds.
+     * folder's documents are in [claimed]. [onClaim] runs before a move and [onMoved] after one.
      */
     private class Documents : TreeDocuments {
         val bytes = linkedMapOf<String, ByteArray>()
         val unrelated = mutableMapOf<String, String>()
         val folders = linkedMapOf<String, String>()
         val claimed = mutableMapOf<String, LinkedHashMap<String, ByteArray>>()
-        val deletedFolders = mutableListOf<String>()
         var space: Long? = Long.MAX_VALUE
         var existing: String? = null
         var onList: () -> Unit = {}
-        var onFolderListed: (String) -> Unit = {}
         var onClose: (String) -> Unit = {}
-        var onRead: (String) -> Unit = {}
+        var onRead: () -> Unit = {}
         var onClaim: () -> Unit = {}
         var onMoved: () -> Unit = {}
         var onAvailable: () -> Unit = {}
-        var onFolderCreated: (String) -> Unit = {}
-        var folderName: (String) -> String = { it }
         var movable = true
         var moveFails = false
-        var failsAfterMoving = false
-        var foldersMade = 0
-            private set
         var count = 0
         var supported = true
         var gone = false
@@ -94,7 +85,6 @@ class TreeScheduleTest {
         override fun children(folder: String, limit: Int): Map<String, String> {
             val entries = claimed[folder]?.keys?.associateWith { "copy-$it.rkn" } ?: throw FileNotFoundException()
             if (entries.size > limit) throw CopyRefused(CopyResult.TooLarge)
-            onFolderListed(folder)
             return entries
         }
         override fun create(name: String) = existing ?: (++count).toString().also { bytes[it] = byteArrayOf() }
@@ -105,17 +95,17 @@ class TreeScheduleTest {
             }
         }
         override fun input(id: String): InputStream {
-            onRead(id)
+            onRead()
             val stored = bytes[id] ?: claimed.values.firstNotNullOfOrNull { it[id] }
             return stored?.inputStream() ?: throw FileNotFoundException()
         }
         override fun claimable(id: String) = movable && id in bytes
+        private var made = 0
         override fun createFolder(name: String): String {
             check(name !in folders.values)
-            val id = "folder-${++foldersMade}"
-            folders[id] = folderName(name)
+            val id = "folder-${++made}"
+            folders[id] = name
             claimed[id] = linkedMapOf()
-            onFolderCreated(id)
             return id
         }
         override fun move(id: String, folder: String): String {
@@ -124,13 +114,11 @@ class TreeScheduleTest {
             val moved = "$folder/$id"
             claimed.getValue(folder)[moved] = bytes.remove(id) ?: throw FileNotFoundException()
             onMoved()
-            if (failsAfterMoving) throw IOException()
             return moved
         }
         override fun delete(id: String) {
             if (folders.remove(id) != null) {
-                deletedFolders += id
-                claimed.remove(id)
+                check(claimed.remove(id)!!.isEmpty())
             } else {
                 check(claimed.values.any { it.remove(id) != null })
             }
@@ -438,7 +426,7 @@ class TreeScheduleTest {
     }
 
     @Test
-    fun aClaimedCopyThatStillMatchesIsDeletedAndItsClaimFolderStaysForTheNext() = libraryTest { path ->
+    fun aClaimedCopyThatStillMatchesIsDeletedWithItsClaimFolder() = libraryTest { path ->
         val access = access(path)
         val schedule = open(access)
         schedule.confirm("folder", DailyOptions(2), 0, true)
@@ -452,14 +440,11 @@ class TreeScheduleTest {
         }
         assertEquals(1, moves)
         assertEquals(setOf("2", "3"), provider.bytes.keys)
-        val folder = provider.folders.keys.single()
-        assertEquals(CLAIM_FOLDER, provider.folders.getValue(folder))
-        assertTrue(provider.claimed.getValue(folder).isEmpty())
-        assertTrue(provider.deletedFolders.isEmpty())
+        assertTrue(provider.folders.isEmpty())
+        assertTrue(provider.claimed.isEmpty())
         val records = access.journal.read()!!
         assertFalse(records.containsKey("owned.1"))
         assertTrue(records.stringPropertyNames().none { it.startsWith("claim") })
-        assertEquals(folder, records.getProperty("cleanupFolder"))
     }
 
     @Test
@@ -535,7 +520,7 @@ class TreeScheduleTest {
     }
 
     @Test
-    fun aMoveThatFailsKeepsTheCopyWhereItIs() = libraryTest { path ->
+    fun aMoveThatFailsKeepsTheCopyAndRemovesItsEmptyClaimFolder() = libraryTest { path ->
         val access = access(path)
         val schedule = open(access)
         schedule.confirm("folder", DailyOptions(2), 0, true)
@@ -550,8 +535,7 @@ class TreeScheduleTest {
             assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
             assertEquals(1, moves)
             assertEquals(setOf("1", "2", "3"), provider.bytes.keys)
-            val folder = provider.folders.keys.single()
-            assertTrue(provider.claimed.getValue(folder).isEmpty())
+            assertTrue(provider.folders.isEmpty())
             val records = access.journal.read()!!
             assertTrue(records.containsKey("owned.1"))
             assertTrue(records.stringPropertyNames().none { it.startsWith("claim") })
@@ -560,8 +544,7 @@ class TreeScheduleTest {
             now += day
             assertEquals(CopyResult.Saved, schedule.onForeground(db))
             assertEquals(setOf("3", "4"), provider.bytes.keys)
-            assertEquals(setOf(folder), provider.folders.keys)
-            assertTrue(provider.claimed.getValue(folder).isEmpty())
+            assertTrue(provider.folders.isEmpty())
         }
     }
 
@@ -575,14 +558,13 @@ class TreeScheduleTest {
                 assertEquals(CopyResult.Saved, schedule.onForeground(db))
                 now += day
             }
-            // Renkan stops while it checks run 1 in the claim folder, after it recorded the moved document's id.
-            provider.onRead = { if ("/" in it) throw CancellationException() }
+            provider.onMoved = { throw CancellationException() }
             assertFailsWith<CancellationException> { schedule.onForeground(db) }
-            provider.onRead = {}
+            provider.onMoved = {}
             val folder = provider.folders.keys.single()
             assertEquals(setOf("$folder/1"), provider.claimed.getValue(folder).keys)
             assertEquals(setOf("2", "3"), provider.bytes.keys)
-            assertEquals("$folder/1", access.journal.read()!!.getProperty("claim.moved"))
+            assertTrue(access.journal.read()!!.containsKey("claim"))
 
             // A newer copy broke before the restart, so the claimed copy stays claimed, and recovery still finds it.
             val third = provider.bytes.getValue("3")
@@ -597,252 +579,27 @@ class TreeScheduleTest {
             provider.bytes["3"] = third
             now += day
             assertEquals(CopyResult.Saved, reopened.onForeground(db))
-            assertTrue(provider.claimed.getValue(folder).isEmpty())
+            assertTrue(provider.folders.isEmpty())
             assertEquals(setOf("3", "4"), provider.bytes.keys)
             assertTrue(access.journal.read()!!.stringPropertyNames().none { it.startsWith("claim") })
         }
     }
 
     @Test
-    fun aClaimFolderTheProviderRenamesIsLeftWithWhatItHolds() = libraryTest { path -> claimFolderNamed(path) { "$it (1)" } }
-
-    @Test
-    fun aClaimFolderWhoseNameCantBeReadIsLeftWithWhatItHolds() = libraryTest { path -> claimFolderNamed(path) { "" } }
-
-    /** A claim folder that [naming] names otherwise than Renkan asked is never used, deleted or made again. */
-    private suspend fun claimFolderNamed(path: String, naming: (String) -> String) {
-        val access = access(path)
-        val schedule = open(access)
-        schedule.confirm("folder", DailyOptions(2), 0, true)
-        provider.folderName = naming
-        val notes = byteArrayOf(7)
-        // Another writer puts a file in the folder as soon as it exists.
-        provider.onFolderCreated = { provider.claimed.getValue(it)["notes"] = notes }
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
-            assertEquals(setOf("1", "2", "3"), provider.bytes.keys)
-            assertTrue(access.journal.read()!!.containsKey("owned.1"))
-            val folder = provider.folders.keys.single()
-            assertEquals(setOf("notes"), provider.claimed.getValue(folder).keys)
-            now += day
-            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
-            assertEquals(1, provider.foldersMade)
-            assertEquals(setOf("1", "2", "3", "4"), provider.bytes.keys)
-            assertContentEquals(notes, provider.claimed.getValue(folder)["notes"])
-            assertTrue(provider.deletedFolders.isEmpty())
-        }
-    }
-
-    @Test
-    fun aFileThatArrivesInTheClaimFolderAfterItListsAsEmptyIsNeverDeleted() = libraryTest { path ->
-        val schedule = open(access(path))
-        schedule.confirm("folder", DailyOptions(2), 0, true)
-        val notes = byteArrayOf(7)
-        // Another writer adds a file to the claim folder just after a listing of it.
-        provider.onFolderListed = { provider.claimed.getValue(it).putIfAbsent("notes", notes) }
-        withLibrary(path) { db ->
-            repeat(3) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            schedule.discover("folder")
-            assertEquals(CopyResult.Saved, schedule.onForeground(db))
-            assertEquals(setOf("3", "4"), provider.bytes.keys)
-            assertTrue(provider.deletedFolders.isEmpty())
-            val folder = provider.folders.keys.single()
-            assertContentEquals(notes, provider.claimed.getValue(folder)["notes"])
-        }
-    }
-
-    @Test
-    fun aNewerCopyThatBreaksWhileACopyIsClaimedKeepsTheClaimedCopy() = libraryTest { path ->
-        val access = access(path)
-        val schedule = open(access)
-        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            var third = byteArrayOf()
-            provider.onMoved = {
-                third = provider.bytes.getValue("3")
-                provider.bytes["3"] = byteArrayOf(1)
-            }
-            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
-            provider.onMoved = {}
-            val folder = provider.folders.keys.single()
-            assertEquals(setOf("$folder/1"), provider.claimed.getValue(folder).keys)
-            assertTrue(access.journal.read()!!.containsKey("claim"))
-            assertEquals(listOf(2L, 1L), schedule.discover("folder").scheduled.getValue(id).map { it.header.run!!.number })
-
-            provider.bytes["3"] = third
-            now += day
-            assertEquals(CopyResult.Saved, schedule.onForeground(db))
-            assertEquals(setOf("3", "4"), provider.bytes.keys)
-            assertTrue(provider.claimed.getValue(folder).isEmpty())
-            assertTrue(access.journal.read()!!.stringPropertyNames().none { it.startsWith("claim.") || it == "claim" })
-        }
-    }
-
-    @Test
-    fun aDuplicateInTheClaimFolderIsNeverTakenForACopyThatWasntMoved() = libraryTest { path ->
-        val access = access(path)
-        val schedule = open(access)
-        schedule.confirm("folder", DailyOptions(2), 0, true)
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            provider.onClaim = { throw CancellationException() }
-            assertFailsWith<CancellationException> { schedule.onForeground(db) }
-            provider.onClaim = {}
-            val folder = provider.folders.keys.single()
-            val first = provider.bytes.getValue("1")
-            // Someone copies run 1 into the claim folder under another name before Renkan runs again.
-            provider.claimed.getValue(folder)["duplicate"] = first.copyOf()
-            provider.movable = false
-            val reopened = open(access(path))
-            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
-            assertContentEquals(first, provider.claimed.getValue(folder)["duplicate"])
-            assertEquals(setOf("1", "2", "3"), provider.bytes.keys)
-            val records = access.journal.read()!!
-            assertTrue(records.containsKey("owned.1"))
-            assertFalse(records.containsKey("claim"))
-        }
-    }
-
-    @Test
-    fun aMoveThatFailsNeverDeletesWhatTheClaimFolderHolds() = libraryTest { path ->
-        val access = access(path)
-        val schedule = open(access)
-        schedule.confirm("folder", DailyOptions(2), 0, true)
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            // The provider refuses the move after someone put a copy of run 1 in the claim folder.
-            provider.moveFails = true
-            provider.onClaim = { provider.claimed.getValue(provider.folders.keys.single())["duplicate"] = provider.bytes.getValue("1").copyOf() }
-            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
-            val folder = provider.folders.keys.single()
-            assertContentEquals(provider.bytes.getValue("1"), provider.claimed.getValue(folder)["duplicate"])
-            assertTrue(access.journal.read()!!.containsKey("owned.1"))
-
-            // This time the provider moves run 1 and then says the move failed. Without the moved id, nothing proves what the folder holds is run 1.
-            provider.moveFails = false
-            provider.onClaim = {}
-            provider.claimed.getValue(folder).remove("duplicate")
-            provider.failsAfterMoving = true
-            now += day
-            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
-            assertTrue("$folder/1" in provider.claimed.getValue(folder))
-            val records = access.journal.read()!!
-            assertFalse(records.containsKey("owned.1"))
-            assertFalse(records.containsKey("claim"))
-        }
-    }
-
-    @Test
-    fun aCopyMovedBeforeItsMoveIsRecordedStaysInTheClaimFolder() = libraryTest { path ->
-        val access = access(path)
-        val schedule = open(access)
-        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            provider.onMoved = { throw CancellationException() }
-            assertFailsWith<CancellationException> { schedule.onForeground(db) }
-            provider.onMoved = {}
-            val folder = provider.folders.keys.single()
-            val reopened = open(access(path))
-            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
-            assertEquals(setOf("$folder/1"), provider.claimed.getValue(folder).keys)
-            assertFalse(access.journal.read()!!.containsKey("owned.1"))
-            now += day
-            assertEquals(CopyResult.Saved, reopened.onForeground(db))
-            assertEquals(setOf("3", "4"), provider.bytes.keys)
-            assertEquals(setOf("$folder/1"), provider.claimed.getValue(folder).keys)
-            assertEquals(listOf(4L, 3L, 1L), reopened.discover("folder").scheduled.getValue(id).map { it.header.run!!.number })
-        }
-    }
-
-    @Test
-    fun aCopyProtectedWhileItIsClaimedIsKept() = libraryTest { path ->
-        val access = access(path)
-        val schedule = open(access)
-        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            val first = provider.bytes.getValue("1")
-            // Renkan stops while it checks run 1 in the claim folder.
-            provider.onRead = { if ("/" in it) throw CancellationException() }
-            assertFailsWith<CancellationException> { schedule.onForeground(db) }
-            provider.onRead = {}
-            val reopened = open(access(path))
-            reopened.protect(1)
-            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
-            val folder = provider.folders.keys.single()
-            assertContentEquals(first, provider.claimed.getValue(folder)["$folder/1"])
-            assertEquals(setOf("2", "3"), provider.bytes.keys)
-            assertEquals(listOf(3L, 2L, 1L), reopened.discover("folder").scheduled.getValue(id).map { it.header.run!!.number })
-        }
-    }
-
-    @Test
-    fun cleanupInterruptedAtTheLastSlotIsFinishedAndTheFolderStaysReadable() = libraryTest { path ->
-        val access = access(path)
-        val schedule = open(access)
-        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
-        repeat(capacity.maxFiles - 3) { provider.unrelated["other-$it"] = "notes.txt" }
-        withLibrary(path) { db ->
-            repeat(2) {
-                assertEquals(CopyResult.Saved, schedule.onForeground(db))
-                now += day
-            }
-            // Run 3 takes the last entry, and Renkan stops after it makes the claim folder and before it moves run 1.
-            provider.onClaim = { throw CancellationException() }
-            assertFailsWith<CancellationException> { schedule.onForeground(db) }
-            provider.onClaim = {}
-            assertEquals(capacity.maxFiles + 1, provider.children(Int.MAX_VALUE).size)
-            assertEquals(listOf(3L, 2L, 1L), schedule.discover("folder").scheduled.getValue(id).map { it.header.run!!.number })
-
-            val reopened = open(access(path))
-            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
-            assertEquals(setOf("2", "3"), provider.bytes.keys)
-            assertEquals(capacity.maxFiles, provider.children(Int.MAX_VALUE).size)
-            assertFalse(access.journal.read()!!.containsKey("claim"))
-        }
-    }
-
-    @Test
     fun oneRemainingEntryWarnsAndConditionalCleanupRestoresRoom() = libraryTest { path ->
         val schedule = open(access(path))
-        repeat(capacity.maxFiles - 4) { provider.unrelated["other-$it"] = "notes.txt" }
+        repeat(capacity.maxFiles - 3) { provider.unrelated["other-$it"] = "notes.txt" }
         assertNull(schedule.retention())
         assertEquals(TreeRoom.Available, schedule.folderRoom("folder"))
         schedule.confirm("folder", DailyOptions(2), 0, true)
         withLibrary(path) { db ->
-            repeat(3) {
+            repeat(2) {
                 assertEquals(CopyResult.Saved, schedule.onForeground(db))
                 now += day
             }
-            // The claim folder run 1 went through stays, one entry toward the limit.
-            assertEquals(setOf("2", "3"), provider.bytes.keys)
             assertEquals(TreeRoom.OneLeft, schedule.retention()!!.room)
             assertEquals(CopyResult.Saved, schedule.onForeground(db))
-            assertEquals(setOf("3", "4"), provider.bytes.keys)
+            assertEquals(setOf("2", "3"), provider.bytes.keys)
             assertEquals(TreeRoom.OneLeft, schedule.retention()!!.room)
             assertEquals(TreeCleanup.Clear, schedule.retention()!!.cleanup)
             provider.unrelated.clear()

@@ -23,9 +23,7 @@ import kotlinx.coroutines.CancellationException
  *
  * SAF has no conditional delete, so cleanup moves a copy into a private claim folder with
  * [DocumentsContract.moveDocument] and checks the moved document before it deletes it. A document without
- * [Document.FLAG_SUPPORTS_MOVE] and [Document.FLAG_SUPPORTS_DELETE] isn't claimed, and its copy stays. No directory
- * is ever deleted: [DocumentsContract.deleteDocument] has no form that refuses a directory that isn't empty, and
- * `FileSystemProvider` deletes a directory's contents with it.
+ * [Document.FLAG_SUPPORTS_MOVE] and [Document.FLAG_SUPPORTS_DELETE] isn't claimed, and its copy stays.
  */
 internal class AndroidTreeDocuments(
     private val resolver: ContentResolver,
@@ -137,7 +135,20 @@ internal class AndroidTreeDocuments(
         val uri = DocumentsContract.createDocument(resolver, document(root), Document.MIME_TYPE_DIR, name) ?: throw IOException()
         val id = DocumentsContract.getDocumentId(uri)
         valid(id != root && uri == document(id))
+        // A provider may rename a document it creates. A claim folder is found again only by its own name.
+        if (displayName(id) != name) {
+            DocumentsContract.deleteDocument(resolver, uri)
+            throw IOException()
+        }
         return id
+    }
+
+    private fun displayName(id: String): String? {
+        val signal = CancellationSignal()
+        val columns = arrayOf(Document.COLUMN_DISPLAY_NAME)
+        return calls.run(signal::cancel) { resolver.query(document(id), columns, null, null, null, signal) }?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
     }
 
     override fun move(id: String, folder: String): String {
