@@ -120,8 +120,9 @@ internal class AndroidTreeDocuments(
 }
 
 /**
- * Whether a tree's folder is gone for good: [locate] throws [FileNotFoundException] while the volume reads as mounted
- * before and after it. [locate] stands for [DocumentsContract.findDocumentPath] on the tree's own document. A
+ * Whether a tree's folder reads as missing: [locate] throws [FileNotFoundException] while the volume reads as mounted
+ * before and after it. `ExternalStorageProvider` also throws it for a failed `stat` or, from Android 15, a path it
+ * failed to resolve, so this doesn't prove the folder is gone. [locate] stands for [DocumentsContract.findDocumentPath] on the tree's own document. A
  * `DocumentsProvider` answers that call with the exception only when its own lookup throws it. `ContentResolver.query`
  * can't tell: the provider turns a missing document into a null cursor, as the resolver does a provider that died. A
  * path, no answer, a provider that failed or a volume that isn't known to be mounted leaves it undetermined.

@@ -49,9 +49,8 @@ interface ScheduledBackups {
 
     /**
      * Stops the schedule. Its copies stay in the folder, and none of them is deleted later. While a copy left unfinished
-     * can't be checked yet, the schedule stays on and [ScheduleProblem.CopyUnfinished] says so. When the folder or key is
-     * gone for good, as [CopyOutcome.FolderGone] and [CopyOutcome.KeyLost] say, the unfinished copy can never be checked,
-     * so the schedule stops and leaves it in place.
+     * can't be checked yet, the schedule stays on and [ScheduleProblem.CopyUnfinished] says so, whatever the latest
+     * outcome, [CopyOutcome.FolderGone] and [CopyOutcome.KeyLost] included.
      */
     fun turnOff()
 
@@ -188,12 +187,16 @@ enum class CopyOutcome {
     /** The folder's storage can't report its free space, so no copy is made there. Another folder is needed. */
     FolderUnsupported,
 
-    /** The folder no longer exists. Unlike [LostAccess], renewed access can't bring it back, so another folder is needed. */
+    /**
+     * The folder's provider says the folder no longer exists. Unlike [LostAccess], renewed access can't help, so another
+     * folder is needed. A provider can answer a temporary failure this way, so an unfinished copy is kept.
+     */
     FolderGone,
 
     /**
-     * The schedule's key is gone from this device's secret store, so no encrypted copy can be made. Unlike
-     * [KeyUnavailable], waiting or unlocking the store can't bring it back, so the schedule has to be set up again.
+     * The device's secret store answered without the schedule's key, so no encrypted copy can be made. Unlike
+     * [KeyUnavailable], unlocking the store doesn't help, so the schedule has to be set up again. An unfinished copy is
+     * kept, since the store's answer can't be checked.
      */
     KeyLost,
 }
@@ -211,9 +214,6 @@ private val failedOutcomes = setOf(
     CopyOutcome.KeyUnavailable, CopyOutcome.TooLarge, CopyOutcome.Full, CopyOutcome.LostAccess, CopyOutcome.Invalid, CopyOutcome.Failed,
     CopyOutcome.FolderUnsupported, CopyOutcome.FolderGone, CopyOutcome.KeyLost,
 )
-
-/** Outcomes that no wait or renewed access can fix, so an unfinished copy they leave can never be checked. */
-internal val lostForGood = setOf(CopyOutcome.FolderGone, CopyOutcome.KeyLost)
 
 /**
  * The notice the library shows for [schedule] at [now], after the one shown [before]. A copy waiting for other work or

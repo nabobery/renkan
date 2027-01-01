@@ -918,18 +918,21 @@ class TreeScheduledBackupsTest {
                 records[field] = checkNotNull(records.remove("$saved.1"))
             }
             journal.save(records)
+            also()
         }
     }
 
     @Test
-    fun aFolderGoneForGoodKeepsTheLastSaveSaysSoAndLetsTheScheduleStop() = libraryTest { path ->
+    fun aFolderReadAsGoneKeepsItsUnfinishedCopyAndTheScheduleUntilTheCopyIsChecked() = libraryTest { path ->
         val opened = open(path)
         val backups = opened.backups
         try {
-            opened.setUp()
+            opened.setUp(encrypted = true)
             visible.value = true
             settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            val secret = keys.saved.toMap()
             now += day
+            // A provider on a mounted volume can answer a temporary I/O failure as a missing folder.
             documents.gone = true
             backups.foreground()
             val gone = settled(backups) { it.schedule?.latest == CopyOutcome.FolderGone }
@@ -939,8 +942,18 @@ class TreeScheduledBackupsTest {
             visible.value = false
             opened.leaveRunOneUnfinished(path)
             backups.turnOff()
+            val refused = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+            assertTrue(refused.scheduled)
+            assertEquals(CopyOutcome.FolderGone, refused.schedule?.latest)
+            assertTrue(refused.schedule!!.unfinished)
+            assertEquals(secret, keys.saved)
+            assertEquals(setOf("1"), documents.bytes.keys)
+
+            documents.gone = false
+            backups.turnOff()
             val off = settled(backups) { !it.scheduled && !it.working }
             assertNull(off.problem)
+            assertTrue(keys.saved.isEmpty())
             assertTrue(grants.writes.isEmpty())
             assertEquals(1, documents.created)
             assertEquals(setOf("1"), documents.bytes.keys)
@@ -950,13 +963,14 @@ class TreeScheduledBackupsTest {
     }
 
     @Test
-    fun aKeyGoneForGoodIsToldApartFromOneThatCantBeReadYetAndLetsTheScheduleStop() = libraryTest { path ->
+    fun aKeyReadAsLostIsToldApartFromOneThatCantBeReadYetAndKeepsItsUnfinishedCopy() = libraryTest { path ->
         val opened = open(path)
         val backups = opened.backups
         try {
             opened.setUp(encrypted = true)
             visible.value = true
             settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
+            val secret = keys.saved.toMap()
             now += day
             keys.failLoad = true
             backups.foreground()
@@ -973,8 +987,18 @@ class TreeScheduledBackupsTest {
             visible.value = false
             opened.leaveRunOneUnfinished(path)
             backups.turnOff()
+            val refused = settled(backups) { it.problem == ScheduleProblem.CopyUnfinished && !it.working }
+            assertTrue(refused.scheduled)
+            assertEquals(CopyOutcome.KeyLost, refused.schedule?.latest)
+            assertTrue(refused.schedule!!.unfinished)
+            assertEquals(setOf("1"), documents.bytes.keys)
+
+            // A store that answered without the key but still holds it lets the copy be checked.
+            keys.saved.putAll(secret)
+            backups.turnOff()
             val off = settled(backups) { !it.scheduled && !it.working }
             assertNull(off.problem)
+            assertTrue(keys.saved.isEmpty())
             assertEquals(setOf("1"), documents.bytes.keys)
         } finally {
             opened.close()

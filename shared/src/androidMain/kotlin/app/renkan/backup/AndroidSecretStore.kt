@@ -158,8 +158,9 @@ internal class AndroidBackupKeys(private val prefix: String) : BackupKeys {
         }
 
     /**
-     * From Android 12, keystore2's `getKey` answers null only for `KEY_NOT_FOUND` and throws on any other error. On
-     * Android 11, `getKey`, `containsAlias` and `aliases` answer null, false or nothing when the Keystore service fails.
+     * From Android 12, `getKey` answers null when the alias is absent or holds only a certificate, and throws when the
+     * lookup fails. This store never saves a certificate under its aliases. On Android 11, `getKey`, `containsAlias` and
+     * `aliases` answer null, false or nothing when the Keystore service fails.
      */
     override val reportsMissing get() = Build.VERSION.SDK_INT >= 31
 

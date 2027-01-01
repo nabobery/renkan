@@ -558,8 +558,8 @@ internal class TreeScheduledBackups(
         if (current?.unfinished == true) {
             val result = schedule.onForeground(library.openDatabase())
             report(epoch, result)
-            // A copy in a folder or under a key that is gone for good can never be checked, so it is left in place.
-            if (schedule.status()?.unfinished == true && outcomeOf(result) !in lostForGood) return ScheduleProblem.CopyUnfinished
+            // A folder or key read as missing can be a temporary failure, so it never lets the copy go.
+            if (schedule.status()?.unfinished == true) return ScheduleProblem.CopyUnfinished
         }
         val name = current?.secretId?.let(::keyName)
         if (name != null && !withContext(Dispatchers.IO) { removals.record(name) }) return ScheduleProblem.SettingsFailed

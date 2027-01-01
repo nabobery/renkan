@@ -74,17 +74,17 @@ class TreeScheduleScreenTest {
     }
 
     @Test
-    fun aFolderOrKeyGoneForGoodSaysWhatToDoAndKeepsTheLastSave() = runComposeUiTest {
-        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderGone, unfinished = true))
+    fun aFolderOrKeyReadAsMissingSaysWhatToDoAndKeepsTheLastSave() = runComposeUiTest {
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderGone))
         setContent { ScheduledBackupsScreen(backups, onBack = {}) }
         onNodeWithText("The backup folder no longer exists", substring = true).assertExists()
         onNodeWithText("set it up again with another folder.", substring = true).assertExists()
         onNodeWithText("Last saved and verified Monday.").assertExists()
-        onNodeWithText("An unfinished copy is checked before the next one.").assertDoesNotExist()
         onNodeWithText("Change folder", substring = true).assertDoesNotExist()
         backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.KeyLost))
         waitForIdle()
         onNodeWithText("This schedule's key is gone from the device's secret store", substring = true).assertExists()
+        onNodeWithText("Turn the schedule off, then set it up again.", substring = true).assertExists()
         onNodeWithText("Last saved and verified Monday.").assertExists()
         backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.FolderUnsupported))
         waitForIdle()
@@ -92,6 +92,28 @@ class TreeScheduleScreenTest {
         backups.state.value = ScheduleState(loaded = true, folder = "A folder from another app", manualCleanup = ManualCleanup.Unknown, problem = ScheduleProblem.FolderUnsupported)
         waitForIdle()
         onNodeWithText("That folder's storage can't say how much space is free", substring = true).assertExists()
+    }
+
+    @Test
+    fun anUnfinishedCopyInAFolderOrUnderAKeyReadAsMissingNeverSaysToTurnOff() = runComposeUiTest {
+        backups.state.value = running.copy(
+            schedule = daily.copy(latest = CopyOutcome.FolderGone, unfinished = true),
+            problem = ScheduleProblem.CopyUnfinished,
+        )
+        setContent { ScheduledBackupsScreen(backups, onBack = {}) }
+        onNodeWithText("The schedule stays on until Renkan can check the unfinished copy.").assertExists()
+        onNodeWithText("A copy is still being checked.", substring = true).assertDoesNotExist()
+        onNodeWithText("Renkan can't find the backup folder", substring = true).assertExists()
+        onNodeWithText("The unfinished copy there is kept", substring = true).assertExists()
+        onNodeWithText("Turn the schedule off", substring = true).assertDoesNotExist()
+        onNodeWithText("An unfinished copy is checked before the next one.").assertDoesNotExist()
+        onNodeWithText("Last saved and verified Monday.").assertExists()
+        backups.state.value = running.copy(schedule = daily.copy(latest = CopyOutcome.KeyLost, unfinished = true))
+        waitForIdle()
+        onNodeWithText("This schedule's key is gone from the device's secret store", substring = true).assertExists()
+        onNodeWithText("The unfinished copy is kept", substring = true).assertExists()
+        onNodeWithText("Turn the schedule off", substring = true).assertDoesNotExist()
+        onNodeWithText("An unfinished copy is checked before the next one.").assertDoesNotExist()
     }
 
     @Test

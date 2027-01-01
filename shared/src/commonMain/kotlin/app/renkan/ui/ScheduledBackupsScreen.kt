@@ -58,7 +58,6 @@ import app.renkan.backup.ScheduleProblem
 import app.renkan.backup.ScheduleState
 import app.renkan.backup.ScheduledBackups
 import app.renkan.backup.UNENCRYPTED_COPY_WARNING
-import app.renkan.backup.lostForGood
 
 internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
@@ -105,10 +104,11 @@ internal fun ScheduledBackupsScreen(
             state.recoverySecret?.let { RecoverySecretShown(it, backups::secretSaved) }
             state.problem?.let { problem ->
                 Text(
-                    if (problem == ScheduleProblem.CopyUnfinished && state.needsFolderAccess) {
-                        "Restore folder access before turning off the schedule."
-                    } else {
-                        problem.text()
+                    when {
+                        problem != ScheduleProblem.CopyUnfinished -> problem.text()
+                        state.needsFolderAccess -> "Restore folder access before turning off the schedule."
+                        state.schedule?.latest in readAsMissing -> "The schedule stays on until Renkan can check the unfinished copy."
+                        else -> problem.text()
                     },
                     Modifier.repositoryContent().announceWhen(state.recovery == RecoveryState.Idle),
                     color = MaterialTheme.colorScheme.error,
@@ -183,7 +183,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             folderFull -> "The latest copy wasn't saved because this folder had too many files."
             state.manualCleanup == ManualCleanup.Blocked && schedule.latest == CopyOutcome.TooLarge && schedule.limit == null ->
                 "The latest copy wasn't saved."
-            else -> schedule.latest.text(offered)
+            else -> schedule.latest.text(offered, schedule.unfinished)
         }
         val status = Modifier.repositoryContent().testTag(LATEST_COPY_TAG).announceWhen(state.problem == null && state.recovery == RecoveryState.Idle)
         if (warning == null) {
@@ -203,7 +203,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
             OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
                 Text("Restore folder access")
             }
-        } else if (schedule.unfinished && schedule.latest !in lostForGood) {
+        } else if (schedule.unfinished && schedule.latest !in readAsMissing) {
             Line("An unfinished copy is checked before the next one.")
         }
         if (state.backingUp) Line("Making a copy now…")
@@ -423,8 +423,18 @@ private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     return "${if (total == 1) "1 file" else "$total files"} in this folder can't be used: ${parts.joinToString(", ")}."
 }
 
-/** How [this] outcome reads where only the [offered] controls are shown. */
-internal fun CopyOutcome.text(offered: Set<ScheduleControl>) = when {
+/** Outcomes whose own text says that an unfinished copy keeps the schedule on. */
+private val readAsMissing = setOf(CopyOutcome.FolderGone, CopyOutcome.KeyLost)
+
+/** How [this] outcome reads where only the [offered] controls are shown, with a copy left [unfinished] or not. */
+internal fun CopyOutcome.text(offered: Set<ScheduleControl>, unfinished: Boolean = false) = when {
+    this == CopyOutcome.FolderGone && unfinished ->
+        "Renkan can't find the backup folder, so no new copy can be made. The last saved copy was in that folder. The " +
+            "unfinished copy there is kept, and the schedule stays on until Renkan can check it. Renkan tries again while it's open."
+    this == CopyOutcome.KeyLost && unfinished ->
+        "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted " +
+            "copy was written. Earlier copies still open with the recovery secret shown at setup. The unfinished copy is " +
+            "kept, and the schedule stays on until Renkan can check it. Renkan tries again while it's open."
     this == CopyOutcome.KeyUnavailable && ScheduleControl.BackUpNow !in offered ->
         "The latest copy wasn't made because this schedule's recovery secret can't be read from the device's secret store. " +
             "No unencrypted copy was written. Unlock or allow the secret store, and Renkan tries again while it's open. If the " +
