@@ -55,6 +55,29 @@ Use trusted fixtures only. Run the checks on the distribution build with the sig
 - Repeat ADR 0041's state and descendant checks. Show that the next source cannot recover state, including through host services. Have an outside observer confirm that the whole VM stops after cancellation or parent death, including during a blocked call.
 - Show that the guest has no usable host bridge to system DNS outside the broker, files covered by picker grants or an Apple Event target. Document the configured and observed devices. For each check, show that a host control can reach the target, attempt access through the interfaces the guest has and independently observe the refusal. The prototype's bounded port scan leaves these checks open.
 
+### Stage 1 results
+
+Stage 1 ran on one Mac, macOS 26.5.2 (25F84), with trusted synthetic code only, and not on the distribution build. The [prototype guide](../../macHost/vm/README.md#gate-results) holds the evidence for gates 8 to 11.
+
+| Condition | State | Evidence |
+| --- | --- | --- |
+| Attribute the VZ service in production | Mechanism measured. The distribution-build run and the per-version list remain. | VZ hands the owner the guest's stream as a local socket whose peer is the VZ service. The owner reads that peer with `LOCAL_PEERPID` and `LOCAL_PEERTOKEN`, which the public `sys/un.h` declares. It checks the process in the `sysctl` table, and refuses the connection unless the process is the service and started after the owner. Gate 8 ran 40 trials beside a decoy VM of ours and Docker's VM. The owner named the only new VZ process every time, and the private responsible PID agreed wherever it could tell. No document promises the socket's peer, so each run tests it. |
+| `awaitExit` confirms both exits | Met in the unwired adapter | `MacGuestLauncher` keeps the guest's stream shut until the VM is named. It confirms the owner's exit, then the named VM's absence in the process table, then removes the run's scratch. An owner that ends before naming its VM leaves the exit unconfirmed while any VZ process that started during the run remains. In gate 8 that rule refused while a decoy started inside the window, and cleared once the decoy ended. |
+| Decide how to launch the owner and measure TCC grants | Responsibility measured. TCC and the decision remain. | Started as a child of the app, the owner and its VM are attributed to the app. The private disclaim attributes them to the owner. A helper app that LaunchServices starts is its own responsible process, and its child owner and that owner's VM are attributed to it. The VZ service checks only `kTCCServiceSystemPolicyRemovableVolumes` against its responsible process. Gate 10 measures whether the VM then uses the app's grant. It needs the Mac's owner to answer a prompt and has not run. |
+| Startup recovery | Met in the unwired adapter | The adapter records each run in a file it replaces whole, before the owner starts. The next start ends an earlier owner only if its PID, start time and executable match. It waits for that owner and its VM, removes all run scratch, and refuses while anything stays unconfirmed. Gate 11 ran it against the real guest: 5 app kills, 5 kills of app and owner together, and 5 restarts while the earlier owner still ran. Every start accounted for the earlier guest within 38 ms. |
+
+The remaining conditions above were not part of stage 1.
+
+#### Proposed: how to start the owner
+
+Renkan must choose how to start the owner before the TCC result can settle the TCC condition.
+
+- **A child of the JVM**, as `MacGuestLauncher` does now. It is the simplest option. The VM is attributed to Renkan, so it uses whatever removable-volume grant Renkan holds, if gate 10 confirms that.
+- **A nested helper app that LaunchServices starts** (`NSWorkspace.openApplication`). It is public, and gate 9 measured the attribution. The VM is attributed to the helper, whose only grants would be its own. The helper is not the JVM's child, so the adapter needs a socket in place of inherited pipes and one more signed and notarized bundle. It already confirms exits through the process table rather than `waitpid`.
+- **The private disclaim** stays probe-only.
+
+Recommendation: start the owner from a nested helper app if gate 10 shows that the VM uses the starting app's grant, and as a child of the JVM otherwise. Either way, list verified macOS versions in code, and enable sources on a version only after a trusted guest passes attribution and exit there. The owner's refusal of an unnamed peer is the runtime check.
+
 ### Before any third-party extension runs
 
 After acceptance, a controlled compatibility trial needs the project owner's explicit approval. Public execution stays off.
@@ -88,7 +111,7 @@ Revert to ADR 0041 if any of the following happens.
 - A VM outlives its owner and its exit remains unconfirmed past ADR 0043's deadline.
 - A clean install requires disabling Gatekeeper, removing quarantine by hand, installing privileged components or approving the app or owner repeatedly.
 - The guest reaches any host endpoint beyond the owner's listener, or a macOS update adds devices by default.
-- The VZ service holds Renkan's TCC grants and no public API can prevent it.
+- The VZ service holds Renkan's TCC grants and no public API can prevent it. Gate 9 found LaunchServices to change the responsible process, and gate 10 has yet to show whether that keeps the grant away.
 - Renkan cannot keep the guest reproducible and patched.
 - Real extensions need host networking, shared folders or credentials in the guest.
 
