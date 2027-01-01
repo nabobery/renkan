@@ -847,12 +847,12 @@ class TreeScheduledBackupsTest {
             opened.setUp()
             visible.value = true
             settled(backups) { it.schedule?.latest == CopyOutcome.Saved }
-            visible.value = false
-            opened.leaveRunOneUnfinished(path)
-            grants.reads.clear()
-            grants.writes.clear()
+            opened.leaveRunOneUnfinished(path) {
+                grants.reads.clear()
+                grants.writes.clear()
+            }
             now += day
-            visible.value = true
+            backups.foreground()
             val lost = settled(backups) { it.needsFolderAccess }
             assertEquals(now + FIRST_RETRY_MILLIS, lost.schedule!!.nextDue.epochMillis)
             assertEquals("1", journal.read()?.getProperty("failures"))
@@ -909,8 +909,11 @@ class TreeScheduledBackupsTest {
         assertEquals(0, documents.created)
     }
 
-    /** Turns the saved copy of run 1 back into an attempt that was never checked, keeping the last success. */
-    private suspend fun Opened.leaveRunOneUnfinished(path: String) {
+    /**
+     * Turns the saved copy of run 1 back into an attempt that was never checked, keeping the last success. [also] runs
+     * under the same lock, so no copy or check sees one change without the other.
+     */
+    private suspend fun Opened.leaveRunOneUnfinished(path: String, also: () -> Unit = {}) {
         val journal = TreeJournal(Path.of("$path.backup-tree"))
         checkNotNull(library.backupTrees).operations.withLock {
             val records = checkNotNull(journal.read())
