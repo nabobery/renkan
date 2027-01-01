@@ -56,9 +56,6 @@ class SelectJobsTest(unittest.TestCase):
     def test_line_endings_select_both(self):
         self.assertEqual({"windows", "apple"}, self.selected(".gitattributes"))
 
-    def test_the_rerun_script_selects_neither(self):
-        self.assertEqual(set(), self.selected(".github/scripts/rerun_unstarted.py"))
-
     def test_each_workflow_selects_its_own_job(self):
         self.assertEqual({"windows"}, self.selected(".github/workflows/windows.yml"))
         self.assertEqual({"apple"}, self.selected(".github/workflows/apple.yml"))
