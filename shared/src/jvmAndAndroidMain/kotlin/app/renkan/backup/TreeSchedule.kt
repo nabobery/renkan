@@ -44,11 +44,11 @@ private fun Properties.treeStatus(): DailyStatus? {
 
 /**
  * What names the copy these records leave unfinished: the schedule with its attempt, or with the cleanup left after a
- * verified copy. Null when they leave none.
+ * verified copy, which has an id of its own. Null when they leave none.
  */
 internal fun Properties.unfinishedAttempt(): String? {
     val status = statusOfSchedule()?.takeIf { it.unfinished } ?: return null
-    return "${status.id}/${getProperty("attempt") ?: "cleanup"}"
+    return "${status.id}/${getProperty("attempt") ?: "cleanup/${getProperty("pruning")}"}"
 }
 
 /** The records no longer name the unfinished copy a person agreed to forget. */
@@ -316,7 +316,7 @@ internal class TreeSchedule(
         next: NextTry = nextTryAfter(result),
     ): CopyResult {
         for (key in listOf("attempt", "time", "document", "expected")) remove(key)
-        if (pruning) setProperty("pruning", "true") else remove("pruning")
+        if (pruning) setProperty("pruning", Uuid.random().toString()) else remove("pruning")
         return report(result, sizeLimit, next)
     }
 

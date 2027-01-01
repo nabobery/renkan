@@ -1099,9 +1099,22 @@ class TreeScheduledBackupsTest {
                 grants.writes.clear()
             }
             backups.turnOff()
+            val earlier = settled(backups) { it.forgetUnfinished != null && !it.working }.forgetUnfinished!!
+
+            // The cleanup the question named is replaced by another before the answer arrives.
+            checkNotNull(opened.library.backupTrees).operations.withLock {
+                journal.save(checkNotNull(journal.read()).apply { setProperty("pruning", Uuid.random().toString()) })
+            }
+            backups.forgetUnfinished(earlier)
+            val refused = settled(backups) { it.problem == ScheduleProblem.UnfinishedCopyChanged && !it.working }
+            assertTrue(refused.scheduled)
+            assertTrue(journal.read()!!.containsKey("pruning"))
+
+            backups.turnOff()
             val asked = settled(backups) { it.forgetUnfinished != null && !it.working }
             assertEquals(CopyOutcome.LostAccess, asked.schedule?.latest)
             assertEquals(UnfinishedCopy(incomplete = false, encrypted = false, asked.forgetUnfinished!!.attempt), asked.forgetUnfinished)
+            assertTrue(asked.forgetUnfinished!!.attempt != earlier.attempt)
             backups.forgetUnfinished(asked.forgetUnfinished!!)
             settled(backups) { !it.scheduled && !it.working }
             assertNull(journal.read())
