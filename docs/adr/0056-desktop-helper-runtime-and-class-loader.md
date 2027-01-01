@@ -24,7 +24,7 @@ Proposed. Keep Windows sources off, as [ADR 0038](./0038-confining-the-windows-s
 - Published desktop JARs are built against more of Android than the library offers: see [the phase 2 scope](#phase-2-scope). Providing those shims, `jsoup`, OkHttp's Brotli and Zstandard decoders and kotlinx serialization's Okio support comes with real Keiyoushi JARs in phase 2. Until then such a package fails its trial as incompatible, naming the first class it lacks.
 - The memory limits are chosen, not measured with a real extension. ADR 0043 measured that `HelperCodeReader` can exhaust a 64 MiB heap with the largest code its bounds allow, which no package `JarPackageInspector` accepts can be. Phase 2 has to measure a real package's trial and source calls.
 - The helper's JAR holds more of the `app.renkan.source` package than the host uses, because the task selects by package. Classes the host never touches are never loaded, and none of them holds a secret, since the helper's process has none.
-- The Mac and Linux desktop have no confinement adapter. `DesktopHelperChainTest` runs the host from `helper.jar` in a plain child JVM, and only with a calm fixture built from this repository's test classes.
+- The Mac and Linux desktop have no confinement adapter, so no helper host runs there, not even in a test. `DesktopHelperChainTest` runs the host from `helper.jar` with a calm fixture built from this repository's test classes only in the Windows integration test, confined by the launcher's helper mode. Elsewhere `DesktopTrialTest` covers the parent's side against scripted helpers that run none of the code they receive, and `HelperHostTest` covers the host's frames and `HelperClassLoader` in the test's own JVM with code that no JVM can define.
 
 ## Phase 2 scope
 
