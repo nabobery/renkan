@@ -268,6 +268,17 @@ providers.gradleProperty("renkan.realKeychain").orNull?.let { realKeychain ->
     }
 }
 
+// The macOS guest tests boot the owner and guest that macHost/vm/run.py signs and stages, on trusted synthetic code
+// only, so they run only when asked for and never stand in for an earlier run.
+providers.gradleProperty("renkan.macGuest").orNull?.let { build ->
+    tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+        systemProperty("renkan.macGuest", build)
+        providers.gradleProperty("renkan.macGuestOut").orNull?.let { systemProperty("renkan.macGuestOut", it) }
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 // Measurements run in one JVM so other test classes stay off the measured run.
 if (providers.environmentVariable("RENKAN_CAPACITY_SQLITE").isPresent ||
     providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
