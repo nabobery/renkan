@@ -43,11 +43,12 @@ inline Accounting settle(unsigned long long jobWrites, unsigned long long relaye
     return jobWrites > relayed ? Accounting::Stored : Accounting::Inconclusive;
 }
 
-// Whether every byte the launcher read from the helper reached Renkan. A write to Renkan that failed, once Renkan's
-// end was gone, leaves bytes the launcher counted as relayed that Renkan never saw, so nothing it read can vouch for
-// them. That is inconclusive, never a pass.
-inline bool deliveredAll(unsigned long long relayed, unsigned long long delivered) {
-    return delivered == relayed;
+// Whether the launcher read the helper's output to its end and every byte it read reached Renkan. A read that failed
+// or was stopped leaves unread whatever the helper still wrote, and a write to Renkan that failed, once Renkan's end
+// was gone, leaves bytes the launcher counted as relayed that Renkan never saw. Either way nothing the launcher read
+// can vouch for all the helper wrote, even when the counts match. That is inconclusive, never a pass.
+inline bool deliveredAll(bool readToEnd, unsigned long long relayed, unsigned long long delivered) {
+    return readToEnd && delivered == relayed;
 }
 
 // Whether the process that started the launcher started strictly before it, by their creation times. A process that
@@ -68,6 +69,45 @@ inline std::string verdict(const std::string& refused, const std::string& inconc
 inline int verdictStatus(const std::string& refused, const std::string& inconclusive) {
     return !refused.empty() ? 2 : !inconclusive.empty() ? 4 : 0;
 }
+
+// What the launcher found on one helper: the first check that failed, the first that could not be decided, and how
+// many scans finished.
+struct Findings {
+    std::string refused, inconclusive;
+    unsigned scans = 0;
+
+    void refuse(const std::string& why) {
+        if (refused.empty()) refused = why;
+    }
+
+    void undecided(const std::string& why) {
+        if (inconclusive.empty()) inconclusive = why;
+    }
+
+    // Records one scan. Its refusal counts also when Renkan died while it ran, and then it does not count as finished.
+    void scanned(const std::string& scanRefused, bool parentGone) {
+        refuse(scanRefused);
+        if (!parentGone) ++scans;
+    }
+
+    // Records the relay's counts once the helper ended and its output was drained.
+    void ended(unsigned long long jobWrites, unsigned long long relayed, unsigned long long delivered, bool readToEnd) {
+        switch (settle(jobWrites, relayed)) {
+        case Accounting::Exact:
+            break;
+        case Accounting::Stored:
+            refuse("storage write");
+            break;
+        case Accounting::Inconclusive:
+            undecided("storage accounting");
+            break;
+        }
+        if (!deliveredAll(readToEnd, relayed, delivered)) undecided("output delivery");
+    }
+
+    std::string verdict() const { return relay::verdict(refused, inconclusive); }
+    int status() const { return verdictStatus(refused, inconclusive); }
+};
 
 // A file or registry key that the helper's token must be denied. A registry path is below the user's own hive.
 struct Target {

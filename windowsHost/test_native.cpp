@@ -145,8 +145,9 @@ bool relayChecks() {
     expect(relay::settle(1000, 1000) == relay::Accounting::Exact, "relayed bytes must not count as stored");
     expect(relay::settle(1001, 1000) == relay::Accounting::Stored, "one byte beyond the relayed ones must count as stored");
     expect(relay::settle(999, 1000) == relay::Accounting::Inconclusive, "fewer written than relayed must not pass");
-    expect(relay::deliveredAll(1000, 1000), "bytes that all reached Renkan must count as delivered");
-    expect(!relay::deliveredAll(1000, 999), "a byte that never reached Renkan must not count as delivered");
+    expect(relay::deliveredAll(true, 1000, 1000), "bytes that all reached Renkan must count as delivered");
+    expect(!relay::deliveredAll(true, 1000, 999), "a byte that never reached Renkan must not count as delivered");
+    expect(!relay::deliveredAll(false, 1000, 1000), "output not read to its end must not count as delivered");
     expect(relay::startedBefore(999, 1000), "a parent that started first must be taken");
     expect(!relay::startedBefore(1000, 1000), "a parent that started in the launcher's tick must be refused");
     expect(!relay::startedBefore(1001, 1000), "a parent that started after the launcher must be refused");
@@ -182,6 +183,43 @@ bool relayChecks() {
     auto written = before;
     written[1].written = 5;
     expect(relay::changes(before, written) == std::vector<std::wstring>{L"a\\b"}, "missed a changed entry");
+    return passed;
+}
+
+// How the launcher judges a helper from its scans and its relay's counts once it ended.
+bool findingsChecks() {
+    bool passed = true;
+    auto expect = [&](const relay::Findings& found, const std::string& verdict, int status, const char* what) {
+        if (found.verdict() != verdict || found.status() != status) {
+            std::cerr << "Findings " << what << ": expected \"" << verdict << "\" " << status << ", got \"" << found.verdict()
+                      << "\" " << found.status() << "\n";
+            passed = false;
+        }
+    };
+    relay::Findings whole;
+    whole.scanned("", false);
+    whole.ended(1000, 1000, 1000, true);
+    expect(whole, "pass", 0, "of a helper read to its end");
+
+    relay::Findings unread;
+    unread.scanned("", false);
+    unread.ended(1000, 1000, 1000, false);
+    expect(unread, "inconclusive output delivery", 4, "of a final read that failed with matching counts");
+
+    relay::Findings interrupted;
+    interrupted.scanned("", false);
+    interrupted.scanned("scan interrupted", true);
+    interrupted.ended(1000, 1000, 1000, true);
+    expect(interrupted, "fail scan interrupted", 2, "of Renkan dying during a later scan");
+    if (interrupted.scans != 1) {
+        std::cerr << "Findings: an interrupted scan counted as finished\n";
+        passed = false;
+    }
+
+    relay::Findings stored;
+    stored.scanned("", false);
+    stored.ended(1001, 1000, 999, false);
+    expect(stored, "fail storage write", 2, "of a write to storage whatever the delivery");
     return passed;
 }
 
@@ -224,6 +262,7 @@ int main() {
     passed = handleChecks() && passed;
     passed = gateChecks() && passed;
     passed = relayChecks() && passed;
+    passed = findingsChecks() && passed;
     PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
     strict.RaiseExceptionOnInvalidHandleReference = strict.HandleExceptionsPermanentlyEnabled = 1;
     if (!SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict, sizeof(strict))) {
@@ -237,6 +276,6 @@ int main() {
         }
     }
     if (!passed) return 1;
-    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan, lowering gate, helper relay rules and AC child rules\n";
+    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan, lowering gate, helper relay rules, helper findings and AC child rules\n";
     return 0;
 }

@@ -541,13 +541,15 @@ Handle manualEvent(const char* what) {
 }
 
 // Copies Renkan's input to the helper's input pipe and the helper's output pipe to Renkan's output, counting both, and
-// counting apart what of the helper's output reached Renkan.
+// counting apart what of the helper's output reached Renkan. readToEnd says the helper's output ended at its end, not
+// because a read failed or was stopped.
 struct Link {
     HANDLE control, data;
     Handle stopForward = manualEvent("relay stop"), stopBackward = manualEvent("relay stop");
     Handle inputEnded = manualEvent("input ended"), outputEnded = manualEvent("output ended");
     Handle drained = manualEvent("output drained");
     std::atomic<unsigned long long> toHelper{0}, fromHelper{0}, delivered{0};
+    std::atomic<bool> readToEnd{false};
     std::thread forward, backward;
 
     Link(HANDLE controlPipe, HANDLE dataPipe) : control(controlPipe), data(dataPipe) {}
@@ -587,6 +589,7 @@ struct Link {
             bool delivering = true;
             for (;;) {
                 auto moved = transfer(data, false, buffer.data(), relayChunk, stopBackward.get());
+                if (moved.state == Moved::Ended) readToEnd = true;
                 if (moved.state != Moved::Bytes) break;
                 fromHelper += moved.bytes;
                 for (DWORD at = 0; delivering && at < moved.bytes;) {
@@ -1108,11 +1111,7 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
               CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),
               &info.StartupInfo, &pi), "create suspended");
     Handle process(pi.hProcess), thread(pi.hThread);
-    string refused, inconclusive;
-    auto refuse = [&](const string& why) {
-        if (refused.empty()) refused = why;
-    };
-    unsigned scans = 0;
+    relay::Findings findings;
     std::vector<relay::Entry> scratchBefore, storageBefore;
     Link link(control.parent.get(), data.parent.get());
     bool linked = false;
@@ -1139,7 +1138,7 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
             DWORD which = WaitForMultipleObjects(inputClosed ? 3u : 4u, waits, FALSE, 25);
             require(which != WAIT_FAILED, "wait for the helper", GetLastError());
             auto io = query<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>(owner, JobObjectBasicAndIoAccountingInformation);
-            if (!relay::withinRunningBound(io.IoInfo.WriteTransferCount, link.fromHelper.load())) refuse("storage write");
+            if (!relay::withinRunningBound(io.IoInfo.WriteTransferCount, link.fromHelper.load())) findings.refuse("storage write");
             if (which == WAIT_OBJECT_0) break;
             // Renkan's process is gone, whether or not its pipes ended, so the helper ends now.
             if (which == WAIT_OBJECT_0 + 1) {
@@ -1156,23 +1155,22 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
                 inputDeadline = now + gracefulMillis;
             }
             if (inputClosed && now >= inputDeadline) break;
-            if (refused.empty() && link.fromHelper.load() > 0 && now >= nextScan) {
+            if (findings.refused.empty() && link.fromHelper.load() > 0 && now >= nextScan) {
                 auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get(),
                                         targets, parent, stall);
+                findings.scanned(found.refused, found.parentGone);
                 if (found.parentGone) {
                     std::cerr << "helper parent gone" << std::endl;
                     break;
                 }
-                ++scans;
-                std::cerr << "helper scan " << scans << " threads=" << found.threads << " impersonating="
+                std::cerr << "helper scan " << findings.scans << " threads=" << found.threads << " impersonating="
                           << found.impersonating << " handles=" << found.handles << " keys=" << found.keys
                           << " tokens=" << found.tokens << " capable=" << found.capable << " pipes=" << found.pipes
                           << " otherPipes=" << found.otherPipes << " canaries=" << found.canaries << " denied="
                           << found.denied << (found.refused.empty() ? "" : " refused=" + found.refused) << std::endl;
-                refuse(found.refused);
                 nextScan = now + scanMillis;
             }
-            if (!refused.empty()) break;
+            if (!findings.refused.empty()) break;
         }
     } catch (...) {
         reap(owner, pi.hProcess);
@@ -1199,26 +1197,16 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
     std::cerr << "helper exit=" << status << "\nhelper job total=" << io.BasicInfo.TotalProcesses
               << " active=" << io.BasicInfo.ActiveProcesses << " writes=" << writes << " relayed=" << relayed
               << " delivered=" << delivered << " exact=" << (writes == relayed) << " toHelper=" << link.toHelper.load()
-              << "\n";
-    if (io.BasicInfo.TotalProcesses != 1) refuse("processes");
-    switch (relay::settle(writes, relayed)) {
-    case relay::Accounting::Exact:
-        break;
-    case relay::Accounting::Stored:
-        refuse("storage write");
-        break;
-    case relay::Accounting::Inconclusive:
-        inconclusive = "storage accounting";
-        break;
-    }
-    if (!relay::deliveredAll(relayed, delivered) && inconclusive.empty()) inconclusive = "output delivery";
+              << " readToEnd=" << link.readToEnd.load() << "\n";
+    if (io.BasicInfo.TotalProcesses != 1) findings.refuse("processes");
+    findings.ended(writes, relayed, delivered, link.readToEnd.load());
     auto scratchChanges = relay::changes(scratchBefore, tree(cwd));
     auto storageChanges = relay::changes(storageBefore, tree(storage));
     std::cerr << "helper folders scratch=" << scratchChanges.size() << " AC=" << storageChanges.size() << "\n";
-    if (!scratchChanges.empty() || !storageChanges.empty()) refuse("folder changed");
-    if (!scans) refuse("never scanned");
-    std::cerr << "helper scans=" << scans << "\nhelper verdict=" << relay::verdict(refused, inconclusive) << std::endl;
-    return relay::verdictStatus(refused, inconclusive);
+    if (!scratchChanges.empty() || !storageChanges.empty()) findings.refuse("folder changed");
+    if (!findings.scans) findings.refuse("never scanned");
+    std::cerr << "helper scans=" << findings.scans << "\nhelper verdict=" << findings.verdict() << std::endl;
+    return findings.status();
 }
 
 }  // namespace helper

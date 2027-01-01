@@ -109,7 +109,7 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         assertTrue("helper profile removed" in helper.launcherLines, lines)
         val job = helper.launcherLines.single { it.startsWith("helper job ") }
         assertTrue("total=1 active=0" in job, job)
-        if (verdict.passed) assertTrue("exact=1" in job, job)
+        if (verdict.passed) assertTrue("exact=1" in job && "readToEnd=1" in job, job)
         val session = assertNotNull(helper.session)
         assertTrue(!Path(System.getenv("LOCALAPPDATA"), "Packages", session).exists(), "The profile of $session remains.")
     }
