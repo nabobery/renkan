@@ -51,8 +51,9 @@ fun interface BackupTreePicker {
  * copy reserves its heap from [memory], the budget backup previews use, so the two never hold the same heap.
  *
  * Only setup, retention, turning off and recovery are offered: the schedule can't be paused, moved or asked for a copy
- * at once. A document provider can't delete a file only while it still matches the verified copy, so older copies are
- * never removed and the person moves them, as [ScheduleState.manualCleanup] explains.
+ * at once. A document provider can't delete a file only while it still matches the verified copy, so an older copy is
+ * removed only after it is moved into a claim folder and checked there, and where the provider can't move it the person
+ * moves it, as [ScheduleState.manualCleanup] explains.
  *
  * An encrypted schedule's recovery secret is kept in [keys] under a name taken from the secret's identifier, which the
  * schedule's records hold, and [removals] records each name before a step that can't be undone stops using it. While a

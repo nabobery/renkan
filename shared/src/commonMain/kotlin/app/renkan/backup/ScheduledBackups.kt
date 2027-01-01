@@ -109,7 +109,8 @@ data class Moment(val epochMillis: Long, val text: String)
  * is the schedule's folder, or otherwise the folder chosen for a new one. [encryptionAvailable] holds when this device
  * has a secret store for a recovery secret, and [recoverySecret] is the secret of a new encrypted schedule until the
  * person says they saved it. Set [manualCleanup] before folder selection and while running for destinations where
- * Renkan can't safely remove old copies. A null value keeps the automatic cleanup presentation.
+ * Renkan can remove an old copy only when the folder's storage lets it move the copy aside and check it first. A null
+ * value keeps the automatic cleanup presentation.
  */
 data class ScheduleState(
     val loaded: Boolean = false,

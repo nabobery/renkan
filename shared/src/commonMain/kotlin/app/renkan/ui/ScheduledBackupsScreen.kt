@@ -62,7 +62,7 @@ import app.renkan.backup.UNENCRYPTED_COPY_WARNING
 internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
 private const val SUGGESTED_KEPT = 7
-private const val MANUAL_CLEANUP = "Renkan can't safely remove old copies automatically. You'll need to move them yourself."
+private const val MANUAL_CLEANUP = "Renkan removes an older copy only after it moves the copy aside and checks it. Where this folder's storage can't move copies, you'll need to move older copies yourself."
 private const val MOVE_OLD_COPIES = "Keep at least two verified copies from this schedule here. " +
     "Use your file manager to move only older copies from this schedule to another folder. If you're unsure, leave the files in place."
 internal const val BACK_UP_NOW_EXPLANATION =

@@ -346,26 +346,64 @@ internal class TreeSchedule(
             val header = CopyHeader(Uuid.parse(getProperty("id.$number")), getProperty("time.$number").toLong(), ScheduledRun(schedule.id, number))
             return TreeCopy(getProperty("tree"), getProperty("owned.$number"), header, getProperty("digest.$number"))
         }
+        /** Whether [keep] intact copies newer than run [number] remain. */
+        fun retained(number: Long) = numbers.asSequence().filter { it > number }.map(::owned).filter(folder::matches).take(keep).count() >= keep
         var outcome = CopyResult.Saved
+        try {
+            getProperty("claim")?.let { claim ->
+                // An earlier cleanup stopped after it claimed a copy. Its records decide what may be deleted.
+                val number = getProperty("claim.number")?.toLongOrNull()
+                val result = folder.reconcile(Uuid.parse(claim), getProperty("claim.digest")) { number != null && retained(number) }
+                if (result == Claim.Waiting) return CopyResult.CleanupIncomplete
+                if (result == Claim.Mismatched) outcome = CopyResult.CleanupIncomplete
+                if (result == Claim.Deleted && number != null) forget(number)
+                unclaim()
+            }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return CopyResult.CleanupIncomplete
+        }
         for (index in numbers.lastIndex downTo keep) {
             val number = numbers[index]
             if (containsKey("protected.$number")) continue
             try {
-                val newer = numbers.asSequence().take(index).map(::owned).filter(folder::matches).take(keep)
                 val candidate = owned(number)
-                if (newer.count() < keep || !folder.matches(candidate)) {
+                if (!retained(number) || !folder.matches(candidate)) {
                     outcome = CopyResult.CleanupIncomplete
                     continue
                 }
-                if (!folder.remove(candidate)) return CopyResult.CleanupIncomplete
-                forget(number)
+                if (!folder.claimable(candidate)) return CopyResult.CleanupIncomplete
+                val cleanup = Uuid.random()
+                setProperty("claim", cleanup.toString())
+                setProperty("claim.number", number.toString())
+                setProperty("claim.digest", candidate.digest)
                 journal.save(this)
+                when (folder.remove(candidate, cleanup)) {
+                    Claim.Deleted -> forget(number)
+                    Claim.Unclaimed -> {
+                        unclaim()
+                        return CopyResult.CleanupIncomplete
+                    }
+                    Claim.Mismatched, Claim.Waiting -> {
+                        // Whatever was claimed stays in the claim folder, where recovery finds it.
+                        forget(number)
+                        unclaim()
+                        return CopyResult.CleanupIncomplete
+                    }
+                }
+                unclaim()
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 return CopyResult.CleanupIncomplete
             }
         }
         return outcome
+    }
+
+    /** Saves that no copy is claimed. */
+    private fun Properties.unclaim() {
+        for (key in listOf("claim", "claim.number", "claim.digest")) remove(key)
+        journal.save(this)
     }
 
     suspend fun discover(tree: String) = access.operations.withLock {

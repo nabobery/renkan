@@ -101,30 +101,36 @@ class TreeScheduleDeviceTest {
                 }
                 val schedule = open("schedule", key)
                 assertEquals(CopyResult.Saved, schedule.onForeground(source))
-                val first = schedule.discover(reference).scheduled.getValue(id).single()
                 now += 5 * day
                 source.write { it.setBookmark(chapter.chapterId, true) }
                 assertEquals(CopyResult.Saved, schedule.onForeground(source))
+                val second = schedule.discover(reference).scheduled.getValue(id).first()
                 assertEquals(CopyResult.NotDue, schedule.onForeground(source))
                 now += day
                 source.write { it.markRead(chapter.chapterId, chapter.manifestRevisionId, 0) }
-                assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(source))
+                // The provider moves run 1 into a claim folder, where it reads back as recorded and is deleted.
+                assertEquals(CopyResult.Saved, schedule.onForeground(source))
+                withBlockingCalls { calls ->
+                    val entries = AndroidTreeDocuments(resolver, reference, calls) { volume.usableSpace }.children(capacity.maxFiles)
+                    assertEquals(2, entries.size)
+                    assertTrue(entries.values.none { it.endsWith("/") })
+                }
                 val lastSuccess = now
                 grants.releaseWrite(reference)
                 now += day
                 assertEquals(CopyResult.LostAccess, schedule.onForeground(source))
                 assertEquals(lastSuccess, assertNotNull(schedule.status()).lastSuccess)
-                assertEquals(first, schedule.discover(reference).scheduled.getValue(id).last())
-                Log.i("TreeScheduleTest", "One catch-up, cleanup incomplete, lost write access, first copy intact")
+                assertEquals(second, schedule.discover(reference).scheduled.getValue(id).last())
+                Log.i("TreeScheduleTest", "One catch-up, run 1 claimed and deleted, lost write access, run 2 intact")
                 source.backupSnapshot(limits.snapshot)
             }
 
             val locked = open("fresh", null).discover(reference)
             assertTrue(locked.scheduled.isEmpty())
-            assertEquals(List(3) { CopyProblem.Locked }, locked.problems.values.toList())
+            assertEquals(List(2) { CopyProblem.Locked }, locked.problems.values.toList())
             val fresh = open("fresh", RecoverySecret.parse(key.export()))
             val copies = fresh.discover(reference).scheduled.getValue(id)
-            assertEquals(listOf(3L, 2L, 1L), copies.map { it.header.run!!.number })
+            assertEquals(listOf(3L, 2L), copies.map { it.header.run!!.number })
             database(work.resolve("target.db")) { target ->
                 val latest = copies.first()
                 assertEquals(RecoveryResult.Applied, fresh.recover(target, latest, "restore"))
@@ -133,7 +139,7 @@ class TreeScheduleDeviceTest {
                 assertEquals(RecoveryResult.Applied, open("fresh", null).recover(target, latest, "restore"))
             }
             assertEquals(0L, memory.inUse)
-            Log.i("TreeScheduleTest", "Three encrypted copies, restored run 3, ${expected.size} matching rows, receipt retry passed")
+            Log.i("TreeScheduleTest", "Two encrypted copies kept, restored run 3, ${expected.size} matching rows, receipt retry passed")
         } finally {
             instrumentation.runOnMainSync { activity.finishPicking() }
             if (tree.toString() in grants.heldWrites()) grants.releaseWrite(tree.toString())

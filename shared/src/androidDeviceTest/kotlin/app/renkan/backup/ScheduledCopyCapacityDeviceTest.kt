@@ -62,10 +62,16 @@ class ScheduledCopyCapacityDeviceTest {
                 override fun input(id: String) = provider.input(trialFolder.requireCreated(id))
                 override fun output(id: String) = provider.output(trialFolder.requireCreated(id))
 
-                override fun deleteIfUnchanged(id: String, digest: String): Boolean {
+                // The trial keeps every copy it writes, so cleanup never claims one.
+                override fun claimable(id: String): Boolean {
                     check(id == trialFolder.documents.first() && trialFolder.documents.size == 3)
-                    return provider.deleteIfUnchanged(id, digest).also { cleanupDeclined = !it }
+                    cleanupDeclined = true
+                    return false
                 }
+
+                override fun createFolder(name: String): String = error("The trial creates no claim folder")
+                override fun move(id: String, folder: String): String = error("The trial moves no copy")
+                override fun delete(id: String) = error("The trial deletes no document")
             }
         }
 
