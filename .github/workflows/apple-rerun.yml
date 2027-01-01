@@ -6,8 +6,9 @@ name: Apple rerun
 # jobs of CI, which runs the Apple workflow, and of the Desktop release
 # workflow. Rerun those jobs once; a job that started and failed is left for a
 # person to read. CI's Required checks job fails whenever another job did, so
-# it counts only when it never started itself, and rerunning the failed jobs
-# reruns it too. .github/scripts/rerun_unstarted.py makes the decision.
+# it is left out when only its check of the other jobs failed, and rerunning
+# the failed jobs reruns it too. .github/scripts/rerun_unstarted.py makes the
+# decision, and checks again that the run is still its failed first attempt.
 
 on:
   workflow_run:
@@ -41,6 +42,11 @@ jobs:
           gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs" --paginate --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"
           decision=$(python3 .github/scripts/rerun_unstarted.py < "$RUNNER_TEMP/jobs.jsonl")
           echo "$decision"
-          if [ "$decision" = rerun=true ]; then
+          [ "$decision" = rerun=true ] || exit 0
+          # Someone may have rerun the run since it failed. Rerun it only if it is still the failed first attempt.
+          gh api "repos/$REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+          current=$(python3 .github/scripts/rerun_unstarted.py --run < "$RUNNER_TEMP/run.json")
+          echo "$current"
+          if [ "$current" = current=true ]; then
             gh run rerun "$RUN_ID" --repo "$REPO" --failed
           fi
