@@ -54,6 +54,11 @@ kotlin {
 
     applyDefaultHierarchyTemplate()
 
+    compilerOptions {
+        // The extension library's page type is Android's own class there and a stand-in on the desktop.
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
     sourceSets {
         // Tests that open the bundled SQLite library. The Android host test JVM cannot load its
         // Android native library, so these run on the desktop JVM and the iOS simulator.
@@ -69,6 +74,8 @@ kotlin {
             dependencies {
                 implementation(libs.commons.compress)
                 implementation(libs.okhttp)
+                // The extension library's models name its JSON type.
+                implementation(libs.kotlinx.serialization.json)
             }
         }
         jvmMain.get().dependsOn(jvmAndAndroidMain)
@@ -100,11 +107,10 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.annotation)
             implementation(libs.androidx.webkit)
-            // Extensions find these libraries and OkHttp from jvmAndAndroidMain in the app.
+            // Extensions find these libraries, and OkHttp and JSON from jvmAndAndroidMain, in the app.
             implementation(libs.jsoup)
             implementation(libs.okhttp.brotli)
             implementation(libs.okhttp.zstd)
-            implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.serialization.json.okio)
         }
         commonTest.dependencies {

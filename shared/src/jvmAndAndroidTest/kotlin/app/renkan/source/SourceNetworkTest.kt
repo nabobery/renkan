@@ -168,7 +168,8 @@ internal class SourceNetworkTest : SourceNetworkFixture() {
     @Test
     fun stalledServerEndsAtTheDeadline() {
         val release = CountDownLatch(1)
-        respond = { release.await(20, TimeUnit.SECONDS) }
+        // Stopping the fixture's server interrupts this should the test end before releasing it.
+        respond = { release.await() }
         val failure = assertFailsWith<IOException> { client(broker(deadline = 300.milliseconds)).newCall(get("/").build()).execute() }
         assertEquals(SourceProblem.TimedOut, failure.problem())
         release.countDown()
@@ -177,7 +178,7 @@ internal class SourceNetworkTest : SourceNetworkFixture() {
     @Test
     fun cancellingReleasesAReadOfABodyThatStalls() {
         val release = CountDownLatch(1)
-        respond = { it.sendResponseHeaders(200, 0); it.responseBody.write(1); it.responseBody.flush(); release.await(20, TimeUnit.SECONDS) }
+        respond = { it.sendResponseHeaders(200, 0); it.responseBody.write(1); it.responseBody.flush(); release.await() }
         val call = client().newCall(get("/").build())
         val reading = CountDownLatch(1)
         var failure: Throwable? = null
