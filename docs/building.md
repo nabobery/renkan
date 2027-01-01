@@ -79,7 +79,9 @@ Tests in `shared/src/androidDeviceTest` need a connected device or emulator. The
 ./gradlew :shared:connectedAndroidDeviceTest
 ```
 
-`PublishedExtensionTest` there also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
+In `WebsiteSourceTest`, the server returns 401 for `/private` and 403 for `/forbidden`, both with empty bodies. To repeat just that check against a local server with those responses, forward its port with `adb reverse tcp:8080 tcp:8080` and pass `-Pandroid.testInstrumentationRunnerArguments.class=app.renkan.source.WebsiteSourceTest#serverRefusalsAreRecordedOnlyForTheirOwnRequests -Pandroid.testInstrumentationRunnerArguments.renkan.refusalPort=8080` to the connected test task. Remove the mapping with `adb reverse --remove tcp:8080` afterwards. Without the port argument, the server runs inside the test.
+
+`PublishedExtensionTest` also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
 
 ```sh
 adb push komga.apk /data/local/tmp/komga.apk
@@ -110,6 +112,18 @@ It allows each further site the source asks for, and logs every step it reached 
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
+### Physical Android checks
+
+On a Nothing Phone (A142), Android 17 (API 37), with WebView 159, the connected suite finished with 116 passes, no failures and two picker tests skipped without folder arguments. Some tests return immediately without their opt-in arguments. The sign-in checks used local pages. A local server reached through USB returned 401 and 403 in successive calls. Only 401 requested sign-in, and only 403 supported a permission refusal. The two bind tests simulated a thrown `SecurityException` and a false return from `bindService`. A real account sign-in remains unchecked.
+
+With TalkBack 17 enabled, a temporary test activity showed the Compose screens with synthetic state. Keyboard focus moved through the grouped source actions and from Back through Sites, Add to library and the first chapter. The title stayed scrolled when the refused-site count changed. The reader offered no Retry for an empty action set and focused Retry when available. The title layout dialog exposed the three layouts and enabled direction choices for paged reading. Canceling Add and Rename by touch returned to Categories. TalkBack focus returned to the heading. With TalkBack off, neither button took keyboard focus on touch dismissal.
+
+The title sent accessibility content changes for a new refusal but none for an identical repeat. Two consecutive, identical repository failures each produced content changes. The logs did not expose the words spoken for these screens. Spoken order and announcement counts still need a listener.
+
+In the debug app the system picker granted access to a folder of three synthetic CBZ chapters. After one file moved, Rescan identified that chapter. Relinking it through the file picker and restarting kept read access to the document and the tree needed by the other two chapters. Moving and relinking the same file again released the previous document grant and preserved the saved place.
+
+In continuous mode an injected short swipe saved a position on page 1. A fling reached page 4. With a simulated drag still down, switching the system rotation to landscape and back preserved the settled position. A subsequent backward scroll changed the resume position without reducing furthest progress. Physical rotation by hand remains unchecked.
+
 ## Helper scripts
 
 `tools/gradle.sh` runs the Gradle wrapper with a JDK 21, offline unless you pass `--online`, with two workers and a plain console. It writes the whole output to a log in `build/gradle-logs/`, prints the failing tasks, compiler errors, test counts and the result, and returns Gradle's own exit status. Arguments reach Gradle unchanged.
@@ -118,6 +132,8 @@ Run each task once with network access to cache its dependencies. Then repeat th
 tools/gradle.sh :shared:jvmTest --tests 'app.renkan.reader.ReaderSessionTest'
 tools/gradle.sh --online -- :androidApp:assembleDebug
 ```
+
+Test tasks run their classes in parallel JVMs, one per processor, but never more than Gradle's workers, so two through `tools/gradle.sh`. Pass `-Prenkan.testForks=<count>` to choose the number, and `-Prenkan.testForks=1` to run one class at a time.
 
 To set up your own shell the same way, source `tools/device/env.sh`. It sets `JAVA_HOME` to a JDK 21 that is not from Homebrew, keeping the one you have if it already is, and sets `ANDROID_HOME` with `platform-tools` and `emulator` first on `PATH` when it finds the SDK.
 
@@ -194,7 +210,7 @@ On Android and desktop, open **Check a backup** under **More** or from an empty 
 
 ### Restore, merge and linked chapters
 
-The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written, and before it prepares an import and again before it writes it, it needs at least 72 MiB free on the disk that holds your library. It refuses when there is less or the free space can't be read. Android stops at the preview for now, because the [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
+The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written, and before it prepares an import and again before it writes it, it needs at least 72 MiB free on the disk that holds your library. It refuses when there is less or the free space can't be read. Android stops at the preview for now. The [capacity measurements](capacity/restore-and-merge.md) have phone results for write times and native memory, including SQLite's page cache, but no phone limit or native reserve has been set from them.
 
 On the desktop, a fresh restore puts the selected records into an empty library. If Renkan says the library changed after you reviewed the backup, nothing was imported. Choose the file again to review it. If the library already has content, even removed titles, a merge lets you choose an existing collection or start a new one. For an existing collection, check that the backup came from the same library and say whether it came from the same device. **Compare** shows the changes before you review and confirm them.
 
@@ -429,6 +445,7 @@ If you choose **Use new pages**, Renkan can release the earlier copy once the ne
 - Renkan deletes everything the sign-in page stored on the device before and after each use. A web view that is too old for that shows no page: update Android System WebView or Chrome in your app store, then try again. You can go on reading without signing in.
 - If the app ends while the sign-in page is open, Renkan stores no sign-in and removes what the page kept the next time it starts.
 - A website that no longer accepts how you are signed in offers **Sign in again…**. **Sign out** deletes the cookies. Each source has its own.
+- When a website ends your sign-in by itself, Renkan says so once and shows the source signed out. What you were browsing there goes: the source lists its popular titles again as you are now, a title you had open closes, and a title you opened from a search of all sources goes back to that search, without the source's results. Renkan does not link a title it found before the sign-in ended.
 - A website you allowed can learn what you search for and read there, and can tell the extension who is signed in.
 
 ### What website sources cannot do
@@ -488,13 +505,19 @@ You can also open `iosApp/iosApp.xcodeproj` in Xcode, select the shared `iosApp`
 
 ## Continuous integration
 
-Each pull request and each push to `main` run these workflows:
+Each pull request, each merge queue group and each push to `main` run the CI workflow. Its Linux job always runs; it calls the Apple and Windows workflows for every merge queue group and push to `main`, and for a pull request whose changes can affect them, which `.github/scripts/select_jobs.py` decides from the merge of the pull request into its base:
 
-| Workflow | Runner | Checks | Runs when these change |
+| Jobs | Runner | Checks | Run on a pull request that changes |
 | --- | --- | --- | --- |
-| CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
-| Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
-| Windows | Windows | Shared JVM tests and an upgrade between two MSIs that differ only in version, described below | `shared`, `desktopApp`, Gradle files, the workflow or its scripts |
+| Build and test | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
+| Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared` other than its JVM and Android source sets, `iosApp`, Gradle files including the app build scripts, `.gitattributes`, `ci.yml`, `apple.yml`, the test report script or the selection script |
+| Windows | Windows | Shared JVM tests in two shards, and an upgrade between two MSIs that differ only in version, described below | `shared`, `desktopApp`, Gradle files including the app build scripts, `.gitattributes`, `ci.yml`, `windows.yml`, its scripts, the shard list, the skip list, the test report script or the selection script |
+
+The **Required checks** job always reports. It passes only when every job passed, or was skipped because the pull request does not need it, and fails when a job failed, was cancelled or was skipped although it was needed. With `.github/scripts/check_test_shards.py` it also checks the JVM test results. Every test that skips itself through an assumption, on Linux or in the Windows shards, must be listed with the reason in `.github/jvm-test-skips.txt`, and every test listed there must skip, so a new skip fails until someone lists it and an entry that runs again fails until someone removes it. Every class the shard list names must exist, and when Windows ran, its two shards together must have run every test of the Linux run exactly once. The first shard runs the classes `.github/windows-jvm-test-shard.txt` lists, through `-Prenkan.jvmTestOnly`, and the second every other class, through `-Prenkan.jvmTestExcept`, so a new class runs in the second shard until someone lists it to rebalance them. A newer push to a pull request cancels its older run; every push to `main` runs to the end in its own group. `.github/workflows/apple-rerun.yml` reruns a failed Apple or Desktop release run once when every unsuccessful job never started. It does not watch CI, which now runs the Apple jobs, so a macOS job of a pull request, merge queue or `main` run that no runner picks up is not rerun automatically: rerun its failed jobs by hand from the Actions tab.
+
+Every test job uploads its JUnit results, passing or not, and `.github/scripts/report_tests.py` lists each failed test in the job summary with the file and line the failure points at and a `./gradlew … --tests` command that runs that test alone. When two source sets have a file of that name, it names the one the failed task runs. Kotlin/Native failures name no line, so a simulator failure names only the test's file. A results file that is not whole XML, as a test JVM that died while writing leaves, is named in the summary and the other files still report. The summary also gives the job's time against the budget in its `TIME_BUDGET_MINUTES`, which is reported and never fails the job. Linux runs its tests with `--continue` and runs Android lint even when tests failed, as long as every failed task was a test task, as `.github/scripts/check_compiled.py` decides, so one run reports every failing test task and any lint error.
+
+Every Gradle job uses the enhanced cache provider of `gradle/actions/setup-gradle`, which stops the Gradle daemons before it saves, so Windows can save too. Only runs on `main` save the cache; pull requests, tags and other branches restore it without writing. Once the repository has a `GRADLE_ENCRYPTION_KEY` secret (`openssl rand -base64 16`), the cache also keeps Gradle's configuration cache, encrypted with that key. Without the secret the jobs run the same and only rebuild the configuration. The Apple job also keeps `~/.konan`, the Kotlin/Native compiler and the compiled caches of the libraries it links, under a key made of the runner's OS and architecture, the Kotlin version, the Xcode build version and a hash of `gradle/libs.versions.toml`. A push to `main` that finds no entry with that key starts from an empty `~/.konan` and saves it, so caches of older library versions are not carried forward. Pull requests only restore it, from the same key or else the newest entry for that OS, architecture, Kotlin and Xcode.
 
 The Windows workflow builds an MSI at version 1.0.0 and one at 1.0.1 from the same commit, and writes the SHA-256 of each, the commit and the runner's Windows version and architecture to the job summary. It checks that each MSI installs for the current user: its Property table sets no `ALLUSERS`, the Word Count in its summary information says it needs no elevation, and its Manufacturer is Renkan. It then:
 

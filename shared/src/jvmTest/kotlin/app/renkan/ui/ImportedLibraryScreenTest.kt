@@ -29,6 +29,7 @@ import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.EditionId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -61,6 +62,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.nio.file.Files
 import java.nio.file.Path
@@ -522,6 +524,33 @@ class ImportedLibraryScreenTest {
                 onNodeWithText("Delete").performClick()
                 waitUntil(timeoutMillis = 10_000) { library.state.value.let { it.categoriesCurrent && it.categories.isEmpty() } }
                 onAllNodes(hasContentDescription("Hide Private")).assertCountEquals(0)
+                onNodeWithText("Done").performClick()
+                onNode(hasText("Moonlit") and isHeading()).assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
+    fun confirmingADeleteGoesBackToCategoriesAlsoWhenTheDeleteShowsBeforeTheClickEnds() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            library.categorized("Reading")
+            // The library takes up the delete while the click that confirmed it still runs, as a busy machine allows.
+            val window = object : LocalLibrary by library {
+                override fun confirmCategoryChange(impact: CategoryImpact, delete: Boolean) {
+                    val before = library.state.value.listingVersion
+                    library.confirmCategoryChange(impact, delete)
+                    runBlocking { withTimeout(10_000) { library.state.first { it.updatingPrivacy || it.listingVersion != before } } }
+                }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Categories").performClick()
+                onNodeWithContentDescription("Delete Reading").performClick()
+                waitUntil(timeoutMillis = 10_000) {
+                    onAllNodesWithText("Titles stay in or outside your library as before.").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("Delete").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.let { it.categoriesCurrent && it.categories.isEmpty() } }
                 onNodeWithText("Done").performClick()
                 onNode(hasText("Moonlit") and isHeading()).assertIsDisplayed()
             }

@@ -91,7 +91,11 @@ internal class FakeSecrets : SourceSecrets {
     /** How many reads asked the store, which reads of a source with nothing kept never do. */
     val storeReads = java.util.concurrent.atomic.AtomicInteger()
 
+    /** Runs on the reading thread before each read, without suspending, so what reads cannot be cancelled meanwhile. */
+    @Volatile var reading: () -> Unit = {}
+
     override suspend fun read(id: SourceInstanceId): String? {
+        reading()
         // As DesktopSourceSecrets does, a source with nothing kept reads as none without asking the store.
         val secret = kept[id] ?: return null
         storeReads.incrementAndGet()
