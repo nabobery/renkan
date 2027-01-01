@@ -115,6 +115,24 @@ class AndroidSecretStoreTest {
     }
 
     @Test
+    fun aKeyStoreWhoseEmptyAnswerCanMeanAFailureNeverReportsTheKeyLost() = runBlocking {
+        val secret = RecoverySecret.generate()
+        store().save(name, secret)
+        // On Android 11 the Keystore answers a lookup that failed in the service the same way as one that found nothing.
+        keys.reportsMissing = false
+        keys.answerNothing = true
+        assertFailsWith<SecretStoreFailed> { store().load(name) }
+        assertNull(store().supplier(name)())
+        assertFailsWith<SecretStoreFailed> { store().save(name, RecoverySecret.generate()) }
+        keys.entries.clear()
+        assertFailsWith<SecretStoreFailed> { store().load(name) }
+        keys.answerNothing = false
+        keys.reportsMissing = true
+        assertNull(store().load(name))
+        assertTrue(directory.listFiles()!!.single().isFile)
+    }
+
+    @Test
     fun failedSetupRemovesTheNewKeyAndStagedFile() {
         var failedReadBack = false
         keys.onRead = {
@@ -215,11 +233,13 @@ class AndroidSecretStoreTest {
         val entries = mutableMapOf<String, SecretKey>()
         var onRead: () -> Unit = {}
         var retainOnDelete = false
+        var answerNothing = false
         override val available = true
+        override var reportsMissing = true
 
         override fun read(name: String): SecretKey? {
             onRead()
-            return entries[name]
+            return if (answerNothing) null else entries[name]
         }
 
         override fun create(name: String): SecretKey {

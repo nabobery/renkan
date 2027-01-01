@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import java.io.FileNotFoundException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -33,5 +34,30 @@ class AndroidScheduleSupportTest {
         assertNull(treeVolumeMounted("1A2B-3C4D", volumes + card))
         assertNull(treeVolumeMounted("primary", emptyList()))
         assertNull(treeVolumeMounted("1A2B-3C4D", listOf(StoredVolume("1A2B-3C4D", primary = true, mounted = true))))
+    }
+
+    @Test
+    fun onlyAProviderThatSaysTheFolderIsMissingOnAMountedVolumeMakesItGone() {
+        val missing = { throw FileNotFoundException() }
+        assertTrue(treeFolderGone({ true }, missing))
+        // A provider whose process died: ContentResolver.call answers null, and findDocumentPath then throws.
+        assertFalse(treeFolderGone({ true }) { throw NullPointerException() })
+        // A provider that answered without a path, as an empty result or a target before Android 8 reads.
+        assertFalse(treeFolderGone({ true }) { null })
+        assertFalse(treeFolderGone({ true }) { throw IllegalStateException() })
+        assertFalse(treeFolderGone({ true }) { throw SecurityException() })
+        assertFalse(treeFolderGone({ true }) { "primary:Backups" })
+        assertFalse(treeFolderGone({ false }, missing))
+        assertFalse(treeFolderGone({ null }, missing))
+        var mounted = true
+        assertFalse(treeFolderGone({ mounted }) { mounted = false; throw FileNotFoundException() })
+    }
+
+    @Test
+    fun askingWhetherAFolderIsGoneMakesNoProviderCallOffAMountedVolume() {
+        var asked = false
+        assertFalse(treeFolderGone({ null }) { asked = true })
+        assertFalse(treeFolderGone({ false }) { asked = true })
+        assertFalse(asked)
     }
 }

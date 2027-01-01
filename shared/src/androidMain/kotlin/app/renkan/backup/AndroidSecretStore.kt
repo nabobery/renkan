@@ -1,6 +1,7 @@
 package app.renkan.backup
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import app.renkan.library.access.syncDirectoryIfSupported
@@ -41,10 +42,13 @@ internal class AndroidSecretStore(
         withContext(Dispatchers.IO) { loadOrNull(name) }
     }
 
-    /** Null when the entry or its key is gone. A key store that answers without the key can't bring it back. */
+    /**
+     * Null when the entry is gone, or when its key is and [BackupKeys.reportsMissing] holds, since a key store that answers
+     * without the key can't bring it back. Otherwise a missing key throws [SecretStoreFailed], which reads as temporary.
+     */
     override fun load(name: String): RecoverySecret? = access(name) { file ->
         if (Files.notExists(file, NOFOLLOW_LINKS)) return@access null
-        val key = keys.read(name) ?: return@access null
+        val key = keys.read(name) ?: if (keys.reportsMissing) return@access null else throw SecretStoreFailed()
         read(file, name, key)
     }
 
@@ -133,6 +137,9 @@ internal class AndroidSecretStore(
 
 internal interface BackupKeys {
     val available: Boolean
+
+    /** Whether [read] answers null only when no key is kept under the name, and never when the lookup failed. */
+    val reportsMissing: Boolean
     fun read(name: String): SecretKey?
     fun create(name: String): SecretKey
     fun delete(name: String)
@@ -149,6 +156,12 @@ internal class AndroidBackupKeys(private val prefix: String) : BackupKeys {
         } catch (_: Exception) {
             false
         }
+
+    /**
+     * From Android 12, keystore2's `getKey` answers null only for `KEY_NOT_FOUND` and throws on any other error. On
+     * Android 11, `getKey`, `containsAlias` and `aliases` answer null, false or nothing when the Keystore service fails.
+     */
+    override val reportsMissing get() = Build.VERSION.SDK_INT >= 31
 
     override fun read(name: String) = store().getKey(prefix + name, null) as SecretKey?
 

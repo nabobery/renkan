@@ -15,10 +15,11 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.coroutines.CancellationException
 
 /**
  * A scheduled copy's folder on a document provider. [volumeMounted] says whether the tree's volume is mounted, or null
- * when it can't tell, and only a mounted volume whose provider no longer finds the folder reports it [FolderGone].
+ * when it can't tell. A failed space check or listing reports [FolderGone] only as [treeFolderGone] decides.
  */
 internal class AndroidTreeDocuments(
     private val resolver: ContentResolver,
@@ -48,18 +49,8 @@ internal class AndroidTreeDocuments(
         return null
     }
 
-    /** A provider answers a query for a document it no longer has with nothing, or with [FileNotFoundException]. */
-    private fun gone(): Boolean {
-        if (volumeMounted(tree) != true) return false
-        val signal = CancellationSignal()
-        val found = try {
-            calls.run(signal::cancel) {
-                resolver.query(document(root), arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null, signal)?.use { it.count == 1 }
-            }
-        } catch (_: FileNotFoundException) {
-            null
-        }
-        return found != true
+    private fun gone(): Boolean = treeFolderGone({ volumeMounted(tree) }) {
+        calls.run({}) { DocumentsContract.findDocumentPath(resolver, document(root)) }
     }
 
     override fun children(limit: Int): Map<String, String> {
@@ -126,4 +117,23 @@ internal class AndroidTreeDocuments(
 
     // SAF has no conditional delete. A provider can replace the document after the last read.
     override fun deleteIfUnchanged(id: String, digest: String) = false
+}
+
+/**
+ * Whether a tree's folder is gone for good: [locate] throws [FileNotFoundException] while the volume reads as mounted
+ * before and after it. [locate] stands for [DocumentsContract.findDocumentPath] on the tree's own document. A
+ * `DocumentsProvider` answers that call with the exception only when its own lookup throws it. `ContentResolver.query`
+ * can't tell: the provider turns a missing document into a null cursor, as the resolver does a provider that died. A
+ * path, no answer, a provider that failed or a volume that isn't known to be mounted leaves it undetermined.
+ */
+internal fun treeFolderGone(volumeMounted: () -> Boolean?, locate: () -> Any?): Boolean {
+    if (volumeMounted() != true) return false
+    try {
+        locate()
+    } catch (_: FileNotFoundException) {
+        return volumeMounted() == true
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+    }
+    return false
 }
