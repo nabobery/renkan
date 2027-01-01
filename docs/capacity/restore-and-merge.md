@@ -424,8 +424,9 @@ and PSS, and say nothing about the phone's cache. The earlier phone runs have no
 
 On a designated test phone, compare separate ordinary and diagnostic batches at 1,000 and
 20,000 chapters. Check which statement groups, commit and residual costs repeat across shapes
-before choosing a change. Preparation no longer repeats per row on any platform, as the next
-section shows, but the phone has not been measured since. A decision on the 2 s target and a
+before choosing a change. Changes written through `SqlImportRows` are no longer prepared per
+row, as the next section shows. Bookmark and category changes still prepare their statements
+each time. The phone has not been measured since. A decision on the 2 s target and a
 measured native reserve are both still pending. Android restore and merge remain unavailable.
 
 ### Statement reuse
@@ -442,6 +443,11 @@ ordinary after, ordinary before, diagnostic before, diagnostic after. Other buil
 concurrently. All 192 runs of the four batches and the 12 of the repeat below passed their
 correctness checks, including counts, integrity and foreign keys. Times are in ms. Each range
 covers the three runs.
+
+An earlier pass of the same batches, 144 runs that all passed, was discarded. It ran while another
+job kept every core busy, so its timings measured that contention as well: 20,000 chapter
+diagnostic writes after the change took 700–5,186 ms. The comparison was run again, alternating
+the batches, once that job had finished. Only the rerun is reported below.
 
 Ordinary runs, without the SQLite profile:
 
