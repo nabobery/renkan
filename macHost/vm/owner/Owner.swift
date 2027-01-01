@@ -26,6 +26,70 @@ func emit(_ event: String, _ extra: [String: Any] = [:]) {
     FileHandle.standardError.write(data + Data("\n".utf8))
 }
 
+let servicePath = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+    + "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+
+struct ProcessRecord: Equatable {
+    let pid: pid_t
+    let startSec: Int
+    let startUsec: Int
+    let path: String
+
+    static func == (a: ProcessRecord, b: ProcessRecord) -> Bool {
+        a.pid == b.pid && a.startSec == b.startSec && a.startUsec == b.startUsec && a.path == b.path
+    }
+
+    func startsBefore(_ other: ProcessRecord) -> Bool {
+        (startSec, startUsec) < (other.startSec, other.startUsec)
+    }
+}
+
+/// The start time and executable path of [pid] from the public `sysctl` process table, or nil once it is gone.
+func processRecord(_ pid: pid_t) -> ProcessRecord? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var table: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&table, 4, &info, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.stride,
+          info.kp_proc.p_pid == pid else { return nil }
+    var arguments: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+    var length = 0
+    guard sysctl(&arguments, 3, nil, &length, nil, 0) == 0, length > MemoryLayout<Int32>.size else { return nil }
+    var bytes = [UInt8](repeating: 0, count: length)
+    guard sysctl(&arguments, 3, &bytes, &length, nil, 0) == 0 else { return nil }
+    let path = bytes[MemoryLayout<Int32>.size..<length].prefix { $0 != 0 }
+    let start = info.kp_proc.p_un.__p_starttime
+    return ProcessRecord(pid: pid, startSec: Int(start.tv_sec), startUsec: Int(start.tv_usec),
+                         path: String(decoding: path, as: UTF8.self))
+}
+
+enum Attribution {
+    case service(ProcessRecord, pidVersion: Int32)
+    case refused(String)
+}
+
+/// The VZ service process that holds the other end of the guest's stream, named by the socket's own peer
+/// credentials. VZ hands the owner one end of a local socket whose other end the service holds.
+func attribute(_ fd: Int32, owner: ProcessRecord) -> Attribution {
+    var address = sockaddr_storage()
+    var addressLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let named = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &addressLength) }
+    }
+    guard named == 0, address.ss_family == sa_family_t(AF_UNIX) else { return .refused("not a local socket") }
+    var pid: pid_t = 0
+    var length = socklen_t(MemoryLayout<pid_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 else { return .refused("no peer pid") }
+    var token = audit_token_t()
+    length = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0 else { return .refused("no peer token") }
+    guard audit_token_to_pid(token) == pid, pid > 1, pid != owner.pid else { return .refused("peer is not another process") }
+    guard let first = processRecord(pid) else { return .refused("peer gone") }
+    guard first.path == servicePath else { return .refused("peer is not the VZ service") }
+    guard !first.startsBefore(owner) else { return .refused("peer started before the owner") }
+    guard processRecord(pid) == first else { return .refused("peer replaced during attribution") }
+    return .service(first, pidVersion: audit_token_to_pidversion(token))
+}
+
 func badArguments() -> Never {
     emit("bad-arguments")
     exit(64)
@@ -103,9 +167,11 @@ func watchParentInput(_ fd: Int32, closed: @escaping () -> Void) -> DispatchSour
 
 final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate {
     let machine: VZVirtualMachine
+    let record: ProcessRecord
 
-    init(machine: VZVirtualMachine) {
+    init(machine: VZVirtualMachine, record: ProcessRecord) {
         self.machine = machine
+        self.record = record
     }
 
     var connection: VZVirtioSocketConnection?
@@ -148,9 +214,18 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
             emit("refused", ["sourcePort": connection.sourcePort, "count": refused])
             return false
         }
+        emit("connected", ["sourcePort": connection.sourcePort, "destinationPort": connection.destinationPort])
+        switch attribute(connection.fileDescriptor, owner: self.record) {
+        case .refused(let reason):
+            emit("attribution-failed", ["reason": reason])
+            finish("attribution-failed")
+            return false
+        case .service(let service, let pidVersion):
+            emit("attributed", ["vm": service.pid, "vmStartSec": service.startSec, "vmStartUsec": service.startUsec,
+                                "vmPidVersion": pidVersion])
+        }
         self.connection = connection
         inputWatch?.cancel()
-        emit("connected", ["sourcePort": connection.sourcePort, "destinationPort": connection.destinationPort])
         relay(from: FileHandle.standardInput.fileDescriptor, to: connection.fileDescriptor, end: "parent-closed")
         relay(from: connection.fileDescriptor, to: FileHandle.standardOutput.fileDescriptor, end: "guest-closed")
         return true
@@ -178,7 +253,8 @@ final class Owner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDel
     }
 }
 
-emit("launch", ["pid": getpid(), "parent": getppid()])
+guard let ownRecord = processRecord(getpid()) else { emit("no-process-record"); exit(70) }
+emit("launch", ["pid": getpid(), "parent": getppid(), "startSec": ownRecord.startSec, "startUsec": ownRecord.startUsec])
 signal(SIGPIPE, SIG_IGN)
 let options = parse()
 createScratch(options.scratch, mib: options.scratchMiB)
@@ -225,7 +301,7 @@ emit("configured", [
 ])
 
 let machine = VZVirtualMachine(configuration: configuration)
-let owner = Owner(machine: machine)
+let owner = Owner(machine: machine, record: ownRecord)
 machine.delegate = owner
 let listener = VZVirtioSocketListener()
 listener.delegate = owner

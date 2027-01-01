@@ -119,13 +119,15 @@ def main():
     parser.add_argument("--input-pipe", nargs=2, type=int)
     parser.add_argument("--memory-mib", default="256")
     parser.add_argument("--cpus", default="2")
+    parser.add_argument("--no-disclaim", action="store_true",
+                        help="Start the owner directly, as the app would, instead of through the probe launcher")
     args = parser.parse_args()
 
     scratch_dir = Path(tempfile.mkdtemp(prefix="run-", dir=args.runs))
     cancel = threading.Event()
     signal.signal(signal.SIGUSR1, lambda *_: cancel.set())
-    command = [str(Path(__file__).resolve().parent / "build/bin/launch"), args.owner, "--kernel", args.kernel,
-               "--root", args.root, "--scratch", str(scratch_dir / "scratch.img"),
+    launcher = [] if args.no_disclaim else [str(Path(__file__).resolve().parent / "build/bin/launch")]
+    command = [*launcher, args.owner, "--kernel", args.kernel, "--root", args.root, "--scratch", str(scratch_dir / "scratch.img"),
                "--memory-mib", args.memory_mib, "--cpus", args.cpus]
     try:
         with open(args.events, "wb") as events:

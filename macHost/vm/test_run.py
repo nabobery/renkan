@@ -393,28 +393,70 @@ class Observer(unittest.TestCase):
         self.trial.owner_path = "owner"
         self.trial.scratch = self.trial.xpc = None
         self.trial.keeper = None
+        self.trial.others = set()
+        self.trial.kq = None
+
+    VM = ("/" + run.XPC, (1000, 0, 250, 0))
+
+    def named(self, pid=30, sec=1000, usec=250):
+        return [{"event": "attributed", "vm": pid, "vmStartSec": sec, "vmStartUsec": usec}]
+
+    def attribute(self, inventory, events, identities, responsible=20):
+        with mock.patch("run.xpc_processes", return_value=inventory), \
+                mock.patch.object(run.Run, "events", return_value=events), \
+                mock.patch("run.identity", side_effect=identities), \
+                mock.patch("run.responsible_pid", return_value=responsible), \
+                mock.patch("run.bsd_info", return_value=(1, (1000, 0, 250, 0))), \
+                mock.patch("run.exit_watch", return_value=(None, set())):
+            return self.trial.find_vm(timeout=0.01)
 
     @mock.patch("run.os.kill")
-    def test_unrelated_vm_is_inconclusive_and_never_signalled(self, kill):
-        with mock.patch("run.xpc_processes", return_value={(10, 41): 1, (30, 44): 1}), \
-                mock.patch("run.identity", side_effect=[("owner", 42), ("/" + run.XPC, 44)] * 2), \
-                mock.patch("run.responsible_pid", return_value=99):
-            with self.assertRaises(run.Inconclusive):
-                self.trial.find_vm()
-            self.trial.cleanup()
+    def test_owner_names_its_vm_beside_a_decoy_and_nothing_is_signalled(self, kill):
+        self.trial.others = {(10, 41)}
+        current = lambda pid: ("owner", 42) if pid == 20 else self.VM
+        ppid = self.attribute({(10, 41): 1, (30, (1000, 0, 250, 0)): 1}, self.named(), current)
+        self.assertEqual(ppid, 1)
+        self.assertEqual(self.trial.xpc, 30)
+        self.assertEqual(self.trial.link, "socket-peer")
+        self.assertTrue(self.trial.cross_check["onlyNewVMIsNamed"])
+        self.trial.cleanup()
+        kill.assert_not_called()
+
+    def test_a_second_new_vm_is_recorded_but_does_not_change_the_named_vm(self):
+        current = lambda pid: ("owner", 42) if pid == 20 else self.VM
+        self.attribute({(30, (1000, 0, 250, 0)): 1, (40, (1001, 0, 0, 0)): 1}, self.named(), current)
+        self.assertEqual(self.trial.xpc, 30)
+        self.assertFalse(self.trial.cross_check["onlyNewVMIsNamed"])
+
+    def test_owner_that_cannot_name_its_vm_is_inconclusive(self):
+        with self.assertRaisesRegex(run.Inconclusive, "could not name"):
+            self.attribute({}, [{"event": "attribution-failed", "reason": "peer gone"}], lambda pid: None)
         self.assertIsNone(self.trial.xpc)
-        self.trial.parent.kill.assert_called_once()
-        kill.assert_not_called()
 
-    @mock.patch("run.os.kill")
-    def test_even_an_attributed_vm_is_never_signalled(self, kill):
-        with mock.patch("run.xpc_processes", return_value={(10, 41): 1, (30, 44): 1}), \
-                mock.patch("run.responsible_pid", return_value=20), \
-                mock.patch("run.identity", side_effect=[("owner", 42), ("/" + run.XPC, 44)] * 2):
-            self.assertEqual(self.trial.find_vm(), 1)
-            self.assertEqual(self.trial.xpc, 30)
-            self.trial.cleanup()
-        kill.assert_not_called()
+    def test_named_vm_with_another_start_time_is_inconclusive(self):
+        current = lambda pid: ("owner", 42) if pid == 20 else self.VM
+        with self.assertRaisesRegex(run.Inconclusive, "start time"):
+            self.attribute({}, self.named(usec=251), current)
+
+    def test_named_process_that_is_not_a_vz_service_is_inconclusive(self):
+        current = lambda pid: ("owner", 42) if pid == 20 else ("/usr/bin/true", (1000, 0, 250, 0))
+        with self.assertRaisesRegex(run.Inconclusive, "not this owner"):
+            self.attribute({}, self.named(), current)
+
+    def test_vm_replaced_during_attribution_is_inconclusive(self):
+        seen = iter([("owner", 42), self.VM, ("owner", 42), ("/" + run.XPC, (1000, 0, 251, 0))])
+        with self.assertRaisesRegex(run.Inconclusive, "replaced"):
+            self.attribute({}, self.named(), lambda pid: next(seen))
+
+    def test_exit_watch_refuses_a_pid_reused_before_registration(self):
+        with mock.patch("run.identity", return_value=("other", (1, 0, 0, 0))):
+            with self.assertRaisesRegex(run.Inconclusive, "replaced"):
+                run.exit_watch([(os.getpid(), ("self", (0, 0, 0, 0)))])
+
+    def test_unnamed_vm_rule_counts_only_vms_started_since_the_run(self):
+        with mock.patch("run.xpc_processes", return_value={(10, (999, 0, 0, 0)): 1, (30, (1000, 0, 500_000, 0)): 1}):
+            self.assertEqual(run.vz_started_since(1_000_000), [30])
+            self.assertEqual(run.vz_started_since(1_000_600), [])
 
     def test_surviving_unrelated_vm_makes_the_result_inconclusive(self):
         self.trial.xpc = 30
@@ -422,23 +464,6 @@ class Observer(unittest.TestCase):
         with mock.patch("run.xpc_processes", return_value={(10, 41): 1, (40, 45): 1}):
             with self.assertRaises(run.Inconclusive):
                 self.trial.check_inventory()
-
-    def test_vm_replaced_during_responsibility_lookup_is_inconclusive(self):
-        start = 44
-
-        def lookup(pid):
-            nonlocal start
-            start += 1
-            return self.trial.owner
-
-        def current(pid):
-            return ("owner", 42) if pid == self.trial.owner else ("/" + run.XPC, start)
-
-        with mock.patch("run.xpc_processes", return_value={(30, start): 1}), \
-                mock.patch("run.identity", side_effect=current), mock.patch("run.responsible_pid", side_effect=lookup):
-            with self.assertRaisesRegex(run.Inconclusive, "replaced"):
-                self.trial.find_vm()
-        self.assertIsNone(self.trial.xpc)
 
     def test_baseline_pid_with_a_new_start_time_is_a_new_vm(self):
         with mock.patch("run._libproc") as lib, mock.patch("run.pid_path", return_value="/" + run.XPC), \
@@ -452,11 +477,6 @@ class Observer(unittest.TestCase):
             self.trial.before = set(run.xpc_processes())
             with self.assertRaises(run.Inconclusive):
                 self.trial.check_inventory()
-
-    def test_multiple_vms_are_inconclusive(self):
-        with mock.patch("run.xpc_processes", return_value={(10, 41): 1, (30, 44): 20, (40, 45): 1}):
-            with self.assertRaises(run.Inconclusive):
-                self.trial.find_vm()
 
     def test_owner_exit_alone_does_not_confirm_termination(self):
         self.trial.owner_identity = ("owner", 1)
@@ -494,7 +514,10 @@ class Results(unittest.TestCase):
             self.assertIn("gate1", json.loads(run.MEASUREMENT.read_text()))
             owner.return_value = {"cdhash": "second"}
             run.main()
-            self.assertNotIn("gate1", json.loads(run.MEASUREMENT.read_text()))
+            recorded = json.loads(run.MEASUREMENT.read_text())
+            self.assertNotIn("gate1", recorded)
+            self.assertEqual(recorded["superseded"][0]["owner"], {"cdhash": "first"})
+            self.assertEqual(recorded["superseded"][0]["gates"]["gate1"]["checks"], {"old": True})
 
     def test_host_change_alone_drops_prior_passes(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -525,6 +548,19 @@ class Results(unittest.TestCase):
             run.main()
             self.assertNotIn("PASS", output.getvalue())
             self.assertEqual(output.getvalue().count("STALE"), 2)
+
+    def test_report_marks_every_gate_stale_when_the_checkout_drifted(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("run.os.chdir"), \
+                mock.patch("run.MEASUREMENT", Path(directory) / "measurement.json"), \
+                mock.patch("run.sys.argv", ["run.py"]), mock.patch("sys.stdout", new_callable=io.StringIO) as output, \
+                mock.patch("run.build_inputs", return_value={"guest/Probe.java": "edited"}):
+            data = dict(host="mac", owner={"cdhash": "o"}, guestBuilds={}, buildInputs={"guest/Probe.java": "measured"})
+            data["gate1"] = dict(checks={"passed": True}, fingerprint=run.fingerprint(data))
+            run.MEASUREMENT.write_text(json.dumps(data))
+            run.main()
+            self.assertNotIn("PASS", output.getvalue())
+            self.assertIn("guest/Probe.java", output.getvalue())
+            self.assertIn("gate1 STALE", output.getvalue())
 
     def test_fingerprint_covers_each_build_component(self):
         build = dict(host="mac", owner={"cdhash": "owner"}, guestBuilds={"Image": {"first": "k"}, "root.img": {"first": "r"}},
@@ -622,6 +658,7 @@ class Results(unittest.TestCase):
             trial.scratch.mkdir()
             trial.parent = mock.Mock()
             trial.keeper = None
+            trial.kq = None
             trial.samples = []
             trial.launched = 0
             trial.wait_for = mock.Mock(return_value=dict(exit=0, scratchFileLeft=False))

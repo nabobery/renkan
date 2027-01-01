@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import queue
 import re
+import select
 import shutil
 import signal
 import statistics
@@ -75,9 +76,9 @@ def sign(path, entitlements, identifier=None):
     return detail
 
 
-def swift(source, output, entitlements, identifier=None):
+def swift(source, output, entitlements, identifier=None, libraries=()):
     output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["xcrun", "swiftc", "-O", "-warnings-as-errors", source, "-o", output], check=True)
+    subprocess.run(["xcrun", "swiftc", "-O", "-warnings-as-errors", source, *libraries, "-o", output], check=True)
     return sign(output, entitlements, identifier)
 
 
@@ -154,7 +155,7 @@ def build_owner():
     """Compiles and signs the owner with only the virtualization entitlement, and checks the signature."""
     BIN.mkdir(parents=True, exist_ok=True)
     subprocess.run(["xcrun", "clang", "-Wall", "-Werror", ROOT / "launch.c", "-o", BIN / "launch"], check=True)
-    detail = swift(ROOT / "owner/Owner.swift", BIN / "owner", {VIRTUALIZATION: True}, OWNER_ID)
+    detail = swift(ROOT / "owner/Owner.swift", BIN / "owner", {VIRTUALIZATION: True}, OWNER_ID, ["-lbsm"])
     print("owner", detail["cdhash"], signed_entitlements(BIN / "owner"))
     return detail
 
@@ -225,6 +226,31 @@ def identity(pid):
     return (path, info[1]) if info else None
 
 
+def start_of(original):
+    """The (seconds, microseconds) start of an identity from libproc's bsdinfo words."""
+    sec_lo, sec_hi, usec_lo, usec_hi = original[1]
+    return sec_lo + (sec_hi << 32), usec_lo + (usec_hi << 32)
+
+
+def exit_watch(pids):
+    """A kqueue with NOTE_EXIT registered for each (pid, identity), checked against reuse after registering.
+
+    Returns the queue and the PIDs whose process was already gone when it registered."""
+    kq = select.kqueue()
+    gone_already = set()
+    for pid, original in pids:
+        try:
+            kq.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      select.KQ_NOTE_EXIT)], 0)
+        except ProcessLookupError:
+            gone_already.add(pid)
+            continue
+        if identity(pid) != original:
+            kq.close()
+            raise Inconclusive("process replaced before its exit watch was registered")
+    return kq, gone_already
+
+
 def gone(pid, original):
     current = identity(pid)
     if not original or (current and current != original):
@@ -275,10 +301,15 @@ def owner_paths():
 class Run:
     """One parent.py process and the owner and VM process it started, watched from outside."""
 
-    def __init__(self, mode="hello", marker="", block=False, label="run", hold_input=False, paths=None):
+    def __init__(self, mode="hello", marker="", block=False, label="run", hold_input=False, paths=None,
+                 disclaim=True, others=()):
         paths = paths or owner_paths()
         self.owner_path = str(paths["owner"].resolve())
         self.before = set(xpc_processes())
+        self.others = set(others)
+        self.disclaim = disclaim
+        self.kq = None
+        self.kq_gone = set()
         runs = BUILD / "runs"
         runs.mkdir(exist_ok=True)
         self.events_path = runs / f"{label}-{time.time_ns()}.events"
@@ -287,6 +318,8 @@ class Run:
                    "--events", str(self.events_path), "--mode", mode, "--marker", marker]
         if block:
             command.append("--block")
+        if not disclaim:
+            command.append("--no-disclaim")
         self.keeper = None
         inherited = ()
         if hold_input:
@@ -339,37 +372,48 @@ class Run:
                 return record
         raise TimeoutError(f"no {event} within {timeout} s: {self.records} {self.events()}")
 
-    def find_vm(self, timeout=10):
+    def attribution_event(self, timeout=10):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            inventory = xpc_processes()
-            new = inventory.keys() - self.before
-            if not new:
-                time.sleep(0.001)
-                continue
-            if len(new) != 1:
-                raise Inconclusive("multiple new VM processes")
-            (pid, started), = new
-            ppid = inventory[pid, started]
-            owner, vm = identity(self.owner), identity(pid)
-            if not owner or not vm:
-                raise Inconclusive("lost owner or VM during attribution")
-            if owner[0] != self.owner_path or not vm[0].endswith("/" + XPC) or vm[1] != started:
-                raise Inconclusive("process replaced before attribution")
-            linked = ppid == self.owner or responsible_pid(pid) == self.owner
-            if (owner, vm) != (identity(self.owner), identity(pid)):
-                raise Inconclusive("process replaced during attribution")
-            if not linked:
-                raise Inconclusive("new VM has no verified link to the owner")
-            self.owner_identity, self.xpc_identity = owner, vm
-            self.xpc = pid
-            self.link = "parent" if ppid == self.owner else "responsible"
-            return ppid
-        raise Inconclusive("no VM observed")
+            for record in self.events():
+                if record["event"] in ("attributed", "attribution-failed"):
+                    return record
+            time.sleep(0.001)
+        raise Inconclusive("owner named no VM")
+
+    def find_vm(self, timeout=10):
+        """Takes the VM the owner named from its socket peer, then checks it against the table and, as research
+        evidence only, against the private responsible PID and the inventory of new VZ processes."""
+        named = self.attribution_event(timeout)
+        if named["event"] != "attributed":
+            raise Inconclusive(f"owner could not name its VM: {named.get('reason')}")
+        pid = named["vm"]
+        owner, vm = identity(self.owner), identity(pid)
+        if not owner or not vm:
+            raise Inconclusive("lost owner or VM during attribution")
+        if owner[0] != self.owner_path or not vm[0].endswith("/" + XPC):
+            raise Inconclusive("named process is not this owner's VZ service")
+        if start_of(vm) != (named["vmStartSec"], named["vmStartUsec"]):
+            raise Inconclusive("named VM's start time differs from the owner's report")
+        self.kq, self.kq_gone = exit_watch([(self.owner, owner), (pid, vm)])
+        if self.kq_gone:
+            raise Inconclusive("owner or VM gone before its exit watch")
+        new = set(xpc_processes()) - self.before - self.others
+        self.owner_identity, self.xpc_identity = owner, vm
+        self.xpc = pid
+        self.link = "socket-peer"
+        self.responsible = dict(vm=responsible_pid(pid), owner=responsible_pid(self.owner),
+                                parent=responsible_pid(self.parent.pid), runner=responsible_pid(os.getpid()))
+        self.cross_check = dict(responsibleIsOwner=self.responsible["vm"] == self.owner,
+                                newVMs=sorted(p for p, _ in new), onlyNewVMIsNamed=[p for p, _ in new] == [pid])
+        info = bsd_info(pid)
+        if (owner, vm) != (identity(self.owner), identity(pid)) or not info:
+            raise Inconclusive("process replaced during attribution")
+        return info[0]
 
     def check_inventory(self):
         attributed = {(self.xpc, self.xpc_identity[1])} if self.xpc is not None else set()
-        if xpc_processes().keys() - self.before - attributed:
+        if xpc_processes().keys() - self.before - self.others - attributed:
             raise Inconclusive("unattributed VM survived the run")
 
     def sample(self):
@@ -387,19 +431,30 @@ class Run:
         return gone(self.owner, self.owner_identity), gone(self.xpc, self.xpc_identity)
 
     def wait_for_exit(self, start):
+        """Times each exit twice: the kqueue NOTE_EXIT registered at attribution, and a libproc poll."""
         owner_ms = xpc_ms = None
+        self.kq_ms = {}
         while time.monotonic() - start < 5:
+            if self.kq is not None:
+                for ev in self.kq.control(None, 2, 0.0005):
+                    if ev.fflags & select.KQ_NOTE_EXIT:
+                        self.kq_ms.setdefault("owner" if ev.ident == self.owner else "vm",
+                                              (time.monotonic() - start) * 1000)
+            else:
+                time.sleep(0.0005)
             if owner_ms is None and gone(self.owner, self.owner_identity):
                 owner_ms = (time.monotonic() - start) * 1000
             if xpc_ms is None and gone(self.xpc, self.xpc_identity):
                 xpc_ms = (time.monotonic() - start) * 1000
-            if owner_ms is not None and xpc_ms is not None:
+            if owner_ms is not None and xpc_ms is not None and (self.kq is None or len(self.kq_ms) == 2):
                 self.check_inventory()
                 return owner_ms, xpc_ms
-            time.sleep(0.0005)
         raise Inconclusive("owner or VM exit unconfirmed within 5 s")
 
     def cleanup(self):
+        if self.kq is not None:
+            self.kq.close()
+            self.kq = None
         if self.parent.poll() is None:
             self.parent.kill()
             self.parent.wait()
@@ -467,7 +522,7 @@ def event(run, name):
 
 def build_inputs():
     files = ["pins.json", "images.py", "builder/Builder.swift", "owner/Owner.swift", "launch.c",
-             "package/probe-resources.gradle", *(f"guest/{name}" for name in GUEST_FILES)]
+             "package/probe-resources.gradle", "responsibility/host.c", *(f"guest/{name}" for name in GUEST_FILES)]
     return {name: fetch.sha256(ROOT / name) for name in files}
 
 
@@ -475,6 +530,16 @@ def fingerprint(data):
     identity = dict(host=data["host"], ownerCDHash=data["owner"]["cdhash"], guestBuilds=data["guestBuilds"],
                     buildInputs=data["buildInputs"])
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def checkout_drift(data):
+    """Recorded build inputs whose file in this checkout differs or is missing, so the results do not describe it."""
+    recorded = data.get("buildInputs", {})
+    try:
+        current = build_inputs()
+    except FileNotFoundError:
+        return ["build inputs missing"]
+    return sorted(name for name in recorded.keys() | current.keys() if recorded.get(name) != current.get(name))
 
 
 def measurements():
@@ -486,11 +551,20 @@ def write_measurements(data):
 
 
 def record_build():
+    """Starts the record for this build. Results for another build move to "superseded" with the build they describe."""
+    previous = measurements()
     data = dict(host=host(), owner=build_owner(), guestBuilds=stage_assets(), buildInputs=build_inputs())
     current = fingerprint(data)
-    for section, value in measurements().items():
-        if section.startswith("gate") and value.get("fingerprint") == current:
-            data[section] = value
+    stale = {}
+    for section, value in previous.items():
+        if section.startswith("gate"):
+            (data if value.get("fingerprint") == current else stale)[section] = value
+    superseded = list(previous.get("superseded", []))
+    if stale:
+        superseded.append(dict({key: previous.get(key) for key in ("host", "owner", "guestBuilds", "buildInputs")},
+                               gates=stale))
+    if superseded:
+        data["superseded"] = superseded
     write_measurements(data)
     return data
 
@@ -535,6 +609,8 @@ def gate_owner():
         "Owner signature is ad hoc with hardened runtime": detail["adhoc"] and detail["runtime"],
         "Framed answer to the open": hello_answer["answer"]["source"] == 1 and "error" not in hello_done,
         "One new VM process per run, owned by launchd": hello.vm_parent == 1 and scan.vm_parent == 1,
+        "Owner named its VM by the socket peer, the only new VZ process and its responsible PID's VM": all(
+            r.cross_check["onlyNewVMIsNamed"] and r.cross_check["responsibleIsOwner"] for r in (hello, scan)),
         "Owner configured no network, sharing, console, entropy, balloon, graphics, input, audio or USB":
             all(configured[k] == 0 for k in ["network", "sharing", "consoles", "entropy", "balloon",
                                              "graphics", "keyboards", "pointing", "audio", "usb"]),
@@ -596,6 +672,7 @@ def gate_termination(repeats=5):
                     scratchFileLeftByOwner=next((r["scratchFileLeft"] for r in run.records if r["event"] == "done"),
                                                 (run.scratch / "scratch.img").exists()),
                     ownerExit=next((r["exit"] for r in run.records if r["event"] == "done"), None),
+                    kqueueMs=run.kq_ms, crossCheck=run.cross_check,
                 ))
             finally:
                 run.cleanup()
@@ -619,6 +696,186 @@ def gate_termination(repeats=5):
         checks[f"No owner or VM left after {case}"] = all(not t["leftoverOwners"] and not t["newVMs"] for t in trials)
     result = dict(checks=checks, cases=cases)
     return result
+
+
+def blocked_run(label, **settings):
+    run = Run(mode="spawn", block=True, label=label, **settings)
+    try:
+        run.wait_for("hello")
+        run.find_vm()
+        answer = run.wait_for("answer")["answer"]
+        run.wait_for("blocked")
+    except BaseException:
+        run.cleanup()
+        raise
+    run.answer = answer
+    return run
+
+
+def end_blocked(run):
+    try:
+        run.parent.stdin.write("cancel\n")
+        run.parent.stdin.flush()
+        times = run.wait_for_exit(time.monotonic())
+        run.parent.wait(timeout=10)
+        return times
+    finally:
+        run.cleanup()
+
+
+def untouched(run):
+    return identity(run.owner) == run.owner_identity and identity(run.xpc) == run.xpc_identity
+
+
+def vz_started_since(wall_ms):
+    """VZ processes whose start is not before wall_ms, the rule a run that never named its VM must use."""
+    found = []
+    for (pid, started), _ in xpc_processes().items():
+        sec = started[0] | started[1] << 32
+        usec = started[2] | started[3] << 32
+        if sec * 1000 + usec / 1000 >= wall_ms:
+            found.append(pid)
+    return sorted(found)
+
+
+def early_death(label, margin_ms=2000, decoy_after=False, **settings):
+    """Kills the owner once its VM has started and before the guest connects, then applies the unnamed-VM rule."""
+    run = Run(mode="spawn", block=True, label=label, **settings)
+    decoy = None
+    try:
+        launched = run.wait_for("launched")
+        not_before = launched["launched"] - margin_ms
+        deadline = time.monotonic() + 10
+        while not any(r["event"] == "started" for r in run.events()):
+            if time.monotonic() > deadline:
+                raise Inconclusive("VM did not start")
+            time.sleep(0.0005)
+        named_before_kill = any(r["event"] == "attributed" for r in run.events())
+        candidates_at_kill = vz_started_since(not_before)
+        os.kill(run.owner, signal.SIGKILL)
+        start = time.monotonic()
+        if decoy_after:
+            decoy = blocked_run(f"{label}-decoy")
+        run.parent.wait(timeout=10)
+        cleared_ms = None
+        while time.monotonic() - start < 5:
+            if not vz_started_since(not_before):
+                cleared_ms = (time.monotonic() - start) * 1000
+                break
+            time.sleep(0.0005)
+        result = dict(namedBeforeKill=named_before_kill, candidatesAtKill=len(candidates_at_kill),
+                      confirmedMs=cleared_ms, refused=cleared_ms is None)
+        if decoy is not None:
+            result["decoyUntouched"] = untouched(decoy)
+            end_blocked(decoy)
+            decoy = None
+            start = time.monotonic()
+            while time.monotonic() - start < 5 and vz_started_since(not_before):
+                time.sleep(0.0005)
+            result["clearedAfterDecoyEnded"] = not vz_started_since(not_before)
+        run.drain()
+        result["scratchLeft"] = run.scratch.exists() if run.scratch else None
+        return result
+    finally:
+        if decoy is not None:
+            end_blocked(decoy)
+        run.cleanup()
+
+
+def gate_attribution(repeats=5):
+    """Stage 1: attribution by the socket peer and exit through kqueue beside a VM of our own and any bystander.
+
+    The bystanders are VZ processes this runner did not start. They are counted, never inspected beyond the
+    process table, and never signalled."""
+    bystanders = len(xpc_processes())
+    cases, concurrent, early = {}, {}, {}
+    for disclaim in (True, False):
+        launch = "probe" if disclaim else "app"
+        decoy = blocked_run(f"decoy-{launch}", disclaim=disclaim)
+        try:
+            others = {(decoy.xpc, decoy.xpc_identity[1])}
+            for case in ["cancellation", "parentKilled", "ownerKilled", "sigterm"]:
+                trials = []
+                for i in range(repeats):
+                    run = blocked_run(f"{case}-{launch}", disclaim=disclaim, others=others)
+                    try:
+                        start = time.monotonic()
+                        if case == "cancellation":
+                            run.parent.stdin.write("cancel\n")
+                        elif case == "parentKilled":
+                            run.parent.kill()
+                        else:
+                            run.parent.stdin.write("kill\n" if case == "ownerKilled" else "terminate\n")
+                        if case != "parentKilled":
+                            run.parent.stdin.flush()
+                        owner_ms, vm_ms = run.wait_for_exit(start)
+                        run.parent.wait(timeout=10)
+                        run.drain()
+                        trials.append(dict(ownerGoneMs=owner_ms, vmGoneMs=vm_ms, kqueueMs=run.kq_ms,
+                                           responsible=run.responsible, crossCheck=run.cross_check,
+                                           decoyUntouched=untouched(decoy), grandchildState=run.answer["grandchildState"]))
+                    finally:
+                        run.cleanup()
+                cases[f"{case}-{launch}"] = trials
+            cases[f"decoy-{launch}"] = [dict(responsible=decoy.responsible, untouched=untouched(decoy))]
+        finally:
+            owner_ms, vm_ms = end_blocked(decoy)
+        cases[f"decoy-{launch}"][0].update(ownerGoneMs=owner_ms, vmGoneMs=vm_ms, kqueueMs=decoy.kq_ms)
+
+        pair = []
+        for i in range(repeats):
+            a = Run(mode="spawn", block=True, label=f"pairA-{launch}", disclaim=disclaim)
+            b = Run(mode="spawn", block=True, label=f"pairB-{launch}", disclaim=disclaim)
+            try:
+                for run in (a, b):
+                    run.wait_for("hello")
+                for run, other in ((a, b), (b, a)):
+                    run.find_vm()
+                for run, other in ((a, b), (b, a)):
+                    run.others.add((other.xpc, other.xpc_identity[1]))
+                    run.wait_for("blocked")
+                trial = dict(distinct=a.xpc != b.xpc, responsible=[a.responsible["vm"], b.responsible["vm"]],
+                             owners=[a.owner, b.owner], bothNew=[a.cross_check["newVMs"], b.cross_check["newVMs"]])
+                a.parent.stdin.write("cancel\n")
+                a.parent.stdin.flush()
+                trial["firstGone"] = a.wait_for_exit(time.monotonic())
+                trial["secondUntouched"] = untouched(b)
+                b.parent.stdin.write("cancel\n")
+                b.parent.stdin.flush()
+                trial["secondGone"] = b.wait_for_exit(time.monotonic())
+                pair.append(trial)
+            finally:
+                for run in (a, b):
+                    run.cleanup()
+        concurrent[launch] = pair
+        early[launch] = [early_death(f"early-{launch}", disclaim=disclaim) for _ in range(repeats)]
+        early[f"{launch}-decoyDuringWindow"] = [early_death(f"earlyd-{launch}", disclaim=disclaim, decoy_after=True)]
+
+    timed = [t for trials in cases.values() for t in trials if "crossCheck" in t]
+    probe = [t for name, trials in cases.items() if name.endswith("-probe") for t in trials if "crossCheck" in t]
+    app = [t for name, trials in cases.items() if name.endswith("-app") for t in trials if "crossCheck" in t]
+    checks = {
+        "Every named VM was the only new VZ process beside our decoy": all(t["crossCheck"]["onlyNewVMIsNamed"] for t in timed),
+        "With the probe launcher the named VM's responsible PID is its owner": all(
+            t["crossCheck"]["responsibleIsOwner"] for t in probe),
+        "The decoy survived every trial untouched": all(t["decoyUntouched"] for t in timed),
+        "kqueue reported both exits in every trial": all(set(t["kqueueMs"]) == {"owner", "vm"} for t in timed),
+        "Both exits confirmed within 5 s in every trial": all(max(t["ownerGoneMs"], t["vmGoneMs"]) < 5000 for t in timed),
+        "Simultaneous owners named distinct VMs": all(t["distinct"] for pair in concurrent.values() for t in pair),
+        "Stopping one of two simultaneous runs left the other untouched": all(
+            t["secondUntouched"] for pair in concurrent.values() for t in pair),
+        "An owner killed before naming its VM was confirmed by the unnamed-VM rule": all(
+            not t["refused"] for name, trials in early.items() if "decoy" not in name for t in trials),
+        "A decoy started during the unnamed window made the rule refuse, then clear": all(
+            t["refused"] and t["decoyUntouched"] and t["clearedAfterDecoyEnded"]
+            for name, trials in early.items() if "decoy" in name for t in trials),
+    }
+    responsibility = dict(
+        probe=dict(vmIsOwner=all(t["responsible"]["vm"] == t["responsible"]["owner"] for t in probe)),
+        app=dict(vmIsRunnerChain=all(t["responsible"]["vm"] == t["responsible"]["runner"] for t in app),
+                 ownerIsRunnerChain=all(t["responsible"]["owner"] == t["responsible"]["runner"] for t in app)))
+    return dict(checks=checks, cases=cases, concurrent=concurrent, early=early, responsibility=responsibility,
+                bystandersAtStart=bystanders)
 
 
 def differing_properties(first, second):
@@ -705,6 +962,224 @@ def gate_startup(runs=12):
                   observedMaxFootprintBytes=max(t["footprintBytes"] for t in trials), idle=idle_memory,
                   checks={"Median first framed response within 1.5 s": median("answerMs") <= 1500})
     return result
+
+
+HOST_ID = "app.renkan.test.vmhost"
+VZ_BUNDLE = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/" + XPC + ".xpc"
+
+
+def build_host(work):
+    app = work / "VMHost.app"
+    (app / "Contents/MacOS").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
+        CFBundleExecutable="host", CFBundleIdentifier=HOST_ID, CFBundlePackageType="APPL", CFBundleVersion="1",
+        LSBackgroundOnly=True)))
+    subprocess.run(["xcrun", "clang", "-Wall", "-Werror", ROOT / "responsibility/host.c",
+                    "-o", app / "Contents/MacOS/host"], check=True)
+    sign(app, {})
+    return app
+
+
+def wait_json_lines(path, key, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            for line in path.read_text().splitlines():
+                if line.startswith("{"):
+                    record = json.loads(line)
+                    if key in record:
+                        return record
+        time.sleep(0.005)
+    raise Inconclusive(f"no {key} in {path.name}")
+
+
+def launch_services_trial(app, work, index):
+    """Starts the test helper app through LaunchServices; it starts the owner as its child."""
+    scratch = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD / "runs"))
+    events, report, stop = (work / f"{name}-{index}" for name in ("events", "report", "stop"))
+    paths = owner_paths()
+    try:
+        subprocess.run(["open", "-n", "-g", "-a", app, "--args", BIN / "owner", paths["kernel"], paths["root"],
+                        scratch / "scratch.img", events, report, stop], check=True)
+        pids = wait_json_lines(report, "owner")
+        named = None
+        deadline = time.monotonic() + 10
+        while named is None and time.monotonic() < deadline:
+            named = next((r for r in (json.loads(l) for l in events.read_text().splitlines() if l.startswith("{"))
+                          if r["event"] in ("attributed", "attribution-failed")), None) if events.exists() else None
+            time.sleep(0.005)
+        if not named or named["event"] != "attributed":
+            raise Inconclusive(f"owner under the test app named no VM: {named}")
+        host_pid, owner, vm = pids["host"], pids["owner"], named["vm"]
+        identities = {pid: identity(pid) for pid in (host_pid, owner, vm)}
+        if not identities[vm] or not identities[vm][0].endswith("/" + XPC) or \
+                start_of(identities[vm]) != (named["vmStartSec"], named["vmStartUsec"]):
+            raise Inconclusive("named VM does not check out")
+        trial = dict(hostParent=bsd_info(host_pid)[0], ownerParent=bsd_info(owner)[0],
+                     responsible=dict(host=responsible_pid(host_pid), owner=responsible_pid(owner),
+                                      vm=responsible_pid(vm), runner=responsible_pid(os.getpid())),
+                     pids=dict(host=host_pid, owner=owner, vm=vm))
+        kq, gone_already = exit_watch([(owner, identities[owner]), (vm, identities[vm])])
+        stop.write_text("stop\n")
+        start = time.monotonic()
+        seen = {}
+        try:
+            while time.monotonic() - start < 5 and len(seen) < 2:
+                for ev in kq.control(None, 2, 0.05):
+                    seen.setdefault("owner" if ev.ident == owner else "vm", (time.monotonic() - start) * 1000)
+        finally:
+            kq.close()
+        trial.update(kqueueMs=seen, confirmed=len(seen) == 2 and gone(owner, identities[owner])
+                     and gone(vm, identities[vm]), ownerStatus=wait_json_lines(report, "ownerStatus")["ownerStatus"])
+        return trial
+    finally:
+        stop.write_text("stop\n")
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def gate_responsibility(repeats=3):
+    """Which process macOS holds responsible for the VZ service under each way of starting the owner.
+
+    The probe launcher and a child of the app are measured by gate 8. This gate adds a test helper app that
+    LaunchServices starts, and reads which TCC services the VZ service checks against its responsible process."""
+    vz_entitlements = signed_entitlements(VZ_BUNDLE)
+    on_responsible = vz_entitlements.get("com.apple.private.tcc.check-allow-on-responsible-process", [])
+    work = BUILD / "responsibility"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    (BUILD / "runs").mkdir(exist_ok=True)
+    app = build_host(work)
+    try:
+        trials = [launch_services_trial(app, work, i) for i in range(repeats)]
+    finally:
+        subprocess.run([LSREGISTER, "-u", app], check=False)
+        time.sleep(0.5)
+        registered = subprocess.run([LSREGISTER, "-dump"], capture_output=True, text=True).stdout.count(str(app))
+        shutil.rmtree(work)
+    checks = {
+        "The VZ service checks removable-volume access against its responsible process":
+            "kTCCServiceSystemPolicyRemovableVolumes" in on_responsible,
+        "A LaunchServices-started helper app is its own responsible process": all(
+            t["responsible"]["host"] == t["pids"]["host"] and t["hostParent"] == 1 for t in trials),
+        "Its child owner and the owner's VM are attributed to that helper app": all(
+            t["responsible"]["owner"] == t["pids"]["host"] and t["responsible"]["vm"] == t["pids"]["host"]
+            for t in trials),
+        "Owner and VM exits confirmed through kqueue": all(t["confirmed"] for t in trials),
+        "Test helper app registration removed": registered == 0,
+    }
+    return dict(checks=checks, trials=trials, vzServiceChecksOnResponsible=on_responsible,
+                vzServiceVersion=plistlib.loads(Path(VZ_BUNDLE, "Contents/Info.plist").read_bytes())["CFBundleVersion"])
+
+
+TCC_VOLUME = "RenkanTCCProbe"
+
+
+def tcc_volume(work):
+    """A disposable APFS disk image volume holding a copy of the root image and a control file, nothing else."""
+    image, mount = work / "volume.dmg", work / "mnt"
+    subprocess.run(["hdiutil", "create", "-size", "64m", "-fs", "APFS", "-volname", TCC_VOLUME, image], check=True,
+                   stdout=subprocess.DEVNULL)
+    mount.mkdir()
+    subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", mount, image], check=True, stdout=subprocess.DEVNULL)
+    shutil.copy2(ASSETS / "root.img", mount / "root.img")
+    (mount / "control.txt").write_text("synthetic\n")
+    info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", mount]))
+    return image, mount, {key: info.get(key) for key in ("Removable", "RemovableMedia", "Ejectable", "Internal",
+                                                          "BusProtocol", "VirtualOrPhysical")}
+
+
+TCC_DRIVE = None
+
+
+def drive_folder(mount):
+    """A fresh folder of the probe's own on a drive the Mac's owner named, with the root image and a control file."""
+    folder = Path(mount) / "renkan-tcc-probe"
+    folder.mkdir()
+    shutil.copy2(ASSETS / "root.img", folder / "root.img")
+    (folder / "control.txt").write_text("synthetic\n")
+    info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", mount]))
+    return folder, {key: info.get(key) for key in ("Removable", "RemovableMedia", "Ejectable", "Internal", "BusProtocol")}
+
+
+def gate_tcc(prepare_only=False):
+    """Which TCC grant of the app the VZ service uses: the test helper app starts an owner whose root image sits on a
+    disposable removable volume. It may make macOS ask whether the test app can use files on a removable volume.
+    Only the Mac's owner answers that prompt; the grant is reset for the test app's identifier afterwards."""
+    work = BUILD / "tcc"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    (BUILD / "runs").mkdir(exist_ok=True)
+    app = build_host(work)
+    if TCC_DRIVE:
+        mount, volume = drive_folder(TCC_DRIVE)
+    else:
+        _, mount, volume = tcc_volume(work)
+    result = dict(volume=volume, prepared=True, drive=bool(TCC_DRIVE))
+    try:
+        if prepare_only:
+            return dict(checks={}, **result)
+        scratch = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD / "runs"))
+        events, report, stop = work / "events", work / "report", work / "stop"
+        try:
+            subprocess.run(["open", "-n", "-g", "-a", app, "--args", BIN / "owner", ASSETS / "Image", mount / "root.img",
+                            scratch / "scratch.img", events, report, stop, mount / "control.txt"], check=True)
+            pids = wait_json_lines(report, "owner", timeout=120)
+            deadline = time.monotonic() + 120
+            outcome = None
+            while outcome is None and time.monotonic() < deadline:
+                lines = [json.loads(l) for l in events.read_text().splitlines() if l.startswith("{")] if events.exists() else []
+                outcome = next((r for r in lines if r["event"] in ("attributed", "start-failed", "invalid",
+                                                                    "attribution-failed")), None)
+                time.sleep(0.05)
+            result.update(controlErrno=pids["controlErrno"], vmOutcome=outcome and outcome["event"],
+                          vmError=outcome.get("error") if outcome else None,
+                          responsible=dict(host=responsible_pid(pids["host"]), owner=responsible_pid(pids["owner"]),
+                                           vm=responsible_pid(outcome["vm"]) if outcome and "vm" in outcome else None))
+        finally:
+            stop.write_text("stop\n")
+            wait_json_lines(report, "ownerStatus", timeout=15)
+            shutil.rmtree(scratch, ignore_errors=True)
+    finally:
+        if TCC_DRIVE:
+            shutil.rmtree(mount, ignore_errors=True)
+        else:
+            subprocess.run(["hdiutil", "detach", mount], check=False, stdout=subprocess.DEVNULL)
+        subprocess.run(["tccutil", "reset", "SystemPolicyRemovableVolumes", HOST_ID], check=False, capture_output=True)
+        subprocess.run([LSREGISTER, "-u", app], check=False)
+        shutil.rmtree(work, ignore_errors=True)
+    checks = {"Test app's own control read and the VZ service's open agree":
+              (result["controlErrno"] == 0) == (result["vmOutcome"] == "attributed")}
+    return dict(checks=checks, **result)
+
+
+LIVE = BUILD / "live"
+LIVE_CASES = ("gracefulEnd", "appKilled", "appAndOwnerKilled", "ownerSurvivedRestart")
+
+
+def gate_adapter():
+    """Records MacGuestLiveTest's trials of the JVM adapter, which Gradle ran with -Prenkan.macGuestOut=build/live.
+
+    Each file must name the SHA-256 of the owner, kernel and root this build staged."""
+    hashes = artifacts()
+    cases = {}
+    for path in sorted(LIVE.glob("*.json")):
+        case = json.loads(path.read_text())
+        if case["hashes"] != hashes:
+            raise Inconclusive(f"{path.name} ran on another owner or guest")
+        cases[case["case"]] = case["trials"]
+    if set(cases) != set(LIVE_CASES):
+        raise Inconclusive(f"expected the trials {', '.join(LIVE_CASES)}, found {', '.join(sorted(cases)) or 'none'}")
+    checks = {
+        "Every graceful end was confirmed by the adapter": all(t["confirmed"] for t in cases["gracefulEnd"]),
+        "A fresh start accounted for the guest of a killed app": all(t["confirmed"] for t in cases["appKilled"]),
+        "A fresh start removed the scratch a killed owner left": all(
+            t["confirmed"] and t["scratchFileLeftBeforeRecovery"] for t in cases["appAndOwnerKilled"]),
+        "A restart ended a surviving earlier owner and confirmed its VM": all(
+            t["ownerGone"] and t["vmGone"] for t in cases["ownerSurvivedRestart"]),
+    }
+    return dict(checks=checks, cases=cases, macOS=sorted({json.loads(p.read_text())["macOS"] for p in LIVE.glob("*.json")}))
 
 
 RECEIVER_ID = "app.renkan.test.vmreceiver"
@@ -1005,9 +1480,15 @@ def main():
     group.add_argument("--fetch", action="store_true", help="Download and verify the pinned inputs")
     group.add_argument("--toolchain", nargs="+", metavar="STEP", help="Run one guest/build.sh step in the build guest")
     group.add_argument("--build-only", action="store_true", help="Sign the owner and stage the guest builds; launch nothing")
-    group.add_argument("--live", nargs="+", choices=["owner", "termination", "state", "events", "startup", "package"],
+    group.add_argument("--live", nargs="+",
+                       choices=["owner", "termination", "state", "events", "startup", "package", "attribution",
+                                "responsibility", "tcc", "adapter"],
                        help="Boot guests and record the named gates")
+    parser.add_argument("--tcc-volume", metavar="MOUNT",
+                        help="For --live tcc: a spare removable drive to use in place of a disk image")
     args = parser.parse_args()
+    global TCC_DRIVE
+    TCC_DRIVE = args.tcc_volume
     os.chdir(ROOT)
     if args.fetch:
         fetch.fetch()
@@ -1016,13 +1497,15 @@ def main():
     elif args.build_only or args.live:
         data = record_build()
         sections = dict(owner="gate1", termination="gate2", state="gate3", events="gate4",
-                        startup="gate6startup", package="gate5")
+                        startup="gate6startup", package="gate5", attribution="gate8attribution",
+                        responsibility="gate9responsibility", tcc="gate10tcc", adapter="gate11adapter")
         for gate in args.live or []:
             save(data, sections[gate], dict(status="INCONCLUSIVE", reason="gate did not finish", checks={}))
             try:
                 result = dict(owner=gate_owner, termination=gate_termination, state=gate_state,
-                              events=gate_events, package=gate_package,
-                              startup=gate_startup)[gate]()
+                              events=gate_events, package=gate_package, startup=gate_startup,
+                              attribution=gate_attribution, responsibility=gate_responsibility,
+                              tcc=gate_tcc, adapter=gate_adapter)[gate]()
             except Inconclusive as error:
                 save(data, sections[gate], dict(status="INCONCLUSIVE", reason=str(error), checks={}))
                 raise SystemExit(f"{gate}: INCONCLUSIVE: {error}")
@@ -1033,9 +1516,12 @@ def main():
     else:
         data = measurements()
         current = fingerprint(data) if "buildInputs" in data else None
+        drift = checkout_drift(data)
+        if drift:
+            print("The checkout differs from the recorded build inputs:", ", ".join(drift))
         for section, value in sorted(data.items()):
             if isinstance(value, dict) and "checks" in value:
-                if not current or value.get("fingerprint") != current:
+                if not current or drift or value.get("fingerprint") != current:
                     print(section, "STALE")
                     continue
                 if value.get("status") == "INCONCLUSIVE":
