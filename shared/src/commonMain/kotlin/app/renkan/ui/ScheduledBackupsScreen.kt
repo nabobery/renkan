@@ -429,7 +429,7 @@ private val readAsMissing = setOf(CopyOutcome.FolderGone, CopyOutcome.KeyLost)
 /** How [this] outcome reads where only the [offered] controls are shown, with a copy left [unfinished] or not. */
 internal fun CopyOutcome.text(offered: Set<ScheduleControl>, unfinished: Boolean = false) = when {
     this == CopyOutcome.FolderGone && unfinished ->
-        "Renkan can't find the backup folder, so no new copy can be made. The last saved copy was in that folder. The " +
+        "Renkan can't find the backup folder, so no new copy can be made. Any copy saved before was in that folder. The " +
             "unfinished copy there is kept, and the schedule stays on until Renkan can check it. Renkan tries again while it's open."
     this == CopyOutcome.KeyLost && unfinished ->
         "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted " +
@@ -445,7 +445,7 @@ internal fun CopyOutcome.text(offered: Set<ScheduleControl>, unfinished: Boolean
         "No copy is made in this folder because its storage can't say how much space is free. Turn the schedule off, then " +
             "set it up again with a folder on this device's own storage, on Android 11 or later."
     this == CopyOutcome.FolderGone && ScheduleControl.ChangeFolder !in offered ->
-        "The backup folder no longer exists, so no new copy can be made. The last saved copy was in that folder. Turn the " +
+        "The backup folder no longer exists, so no new copy can be made. Any copy saved before was in that folder. Turn the " +
             "schedule off, then set it up again with another folder."
     else -> text()
 }
@@ -468,7 +468,7 @@ internal fun CopyOutcome.text() = when (this) {
     CopyOutcome.FolderUnsupported ->
         "No copy is made in this folder because its storage can't say how much space is free. Choose another one with Change folder."
     CopyOutcome.FolderGone ->
-        "The backup folder no longer exists, so no new copy can be made. The last saved copy was in that folder. Choose another one with Change folder."
+        "The backup folder no longer exists, so no new copy can be made. Any copy saved before was in that folder. Choose another one with Change folder."
     CopyOutcome.KeyLost ->
         "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted copy " +
             "was written. Earlier copies still open with the recovery secret shown at setup. Turn the schedule off, then set it up again."
