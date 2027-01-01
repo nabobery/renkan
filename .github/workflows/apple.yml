@@ -50,6 +50,10 @@ jobs:
     name: iOS simulator build and test
     runs-on: macos-26
     timeout-minutes: 45
+    env:
+      # A fixed name, rather than the simulator's new UDID, keeps the Gradle properties the same from run to run,
+      # so the configuration cache can be reused.
+      SIMULATOR: renkan-ci
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,11 +117,21 @@ jobs:
           print(runtime["identifier"], iphone["identifier"])
           ')
           echo "Creating $device_type on $runtime"
-          udid=$(xcrun simctl create renkan-ci "$device_type" "$runtime")
+          if xcrun simctl list devices | grep -q "^ *$SIMULATOR ("; then
+            echo "::error::A simulator named $SIMULATOR exists already"
+            exit 1
+          fi
+          udid=$(xcrun simctl create "$SIMULATOR" "$device_type" "$runtime")
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
 
+      # Kotlin/Native links with 4 threads by default, more than the runner's processors.
+      - name: Give Kotlin/Native one thread per processor
+        run: |
+          mkdir -p ~/.gradle
+          echo "kotlin.native.parallelThreads=$(sysctl -n hw.ncpu)" >> ~/.gradle/gradle.properties
+
       - name: Run the shared tests on Kotlin/Native
-        run: ./gradlew --console=plain :shared:iosSimulatorArm64Test -Prenkan.iosSimulator=${{ steps.simulator.outputs.udid }}
+        run: ./gradlew --console=plain :shared:iosSimulatorArm64Test "-Prenkan.iosSimulator=$SIMULATOR"
 
       - name: Build the iOS app
         run: >-
