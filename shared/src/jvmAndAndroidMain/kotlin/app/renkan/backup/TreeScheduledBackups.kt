@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -254,9 +255,14 @@ internal class TreeScheduledBackups(
                 if (failure is CancellationException) throw failure
                 null
             }
+            var hidden = false
             val result = if (opened == null) CopyResult.Failed else withContext(NonCancellable) {
                 try {
-                    schedule.onForeground(opened) { admitted(current) }
+                    schedule.onForeground(opened) {
+                        val shown = visible.value
+                        hidden = !shown
+                        admitted(current, shown)
+                    }
                 } catch (_: Exception) {
                     CopyResult.Failed
                 }
@@ -264,6 +270,12 @@ internal class TreeScheduledBackups(
             // A reading cancelled when every window was hidden is made again once one is shown.
             if ((result != CopyResult.NotDue && report(current, result)) || first) refresh()
             first = false
+            // A window can be shown again before this loop hears that every one was hidden, which then goes unnoticed,
+            // so a check refused while hidden is made again once one is shown.
+            if (hidden) {
+                visible.first { it }
+                continue
+            }
             val next = try {
                 schedule.status()?.nextDue
             } catch (failure: Exception) {
@@ -281,8 +293,8 @@ internal class TreeScheduledBackups(
         }
     }
 
-    /** Whether a copy may still start for the schedule started at [current], once the operation lock is held. */
-    private fun admitted(current: Long) = !closed && visible.value && active.value == current
+    /** Whether a copy may still start for the schedule started at [current] while a window is [shown], once the operation lock is held. */
+    private fun admitted(current: Long, shown: Boolean) = !closed && shown && active.value == current
 
     /** A tree the person picked. A picker that fails counts as one they cancelled. */
     private suspend fun pick(): String? = try {
