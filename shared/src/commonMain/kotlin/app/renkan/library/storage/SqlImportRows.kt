@@ -14,14 +14,17 @@ internal class StoredCategory(val id: String, val live: CategoryId, val isHidden
 
 /**
  * Stores single records of one import into [collection], the same way whether it is the first or a merge. Uses
- * [library] for what an import shares with every other write.
+ * [library] for what an import shares with every other write. Each change is prepared once and kept until [close],
+ * which the write must call before its transaction ends.
  */
 internal class SqlImportRows(
     private val connection: SQLiteConnection,
     private val requireActive: () -> Unit,
     private val library: LibraryWriter,
     private val collection: ImportCollectionId,
-) {
+) : AutoCloseable {
+    private val changes = HashMap<String, SQLiteStatement>()
+
     fun storeCollection(format: ImportFormat) = executeOne("INSERT INTO import_collection (id, format) VALUES (?, ?)", collection.value, format.code)
 
     /** With [isShown], a title that may be shown came with [label]. */
@@ -146,7 +149,24 @@ internal class SqlImportRows(
 
     /** Runs [sql] and requires that it changed exactly one row, which SQLite alone doesn't report as an error. */
     fun executeOne(sql: String, vararg arguments: Any?) {
-        val changed = list("$sql RETURNING 1", *arguments) {}.size
+        requireActive()
+        val statement = changes.getOrPut(sql) { connection.prepare("$sql RETURNING 1") }
+        var changed = 0
+        try {
+            statement.bindAll(*arguments)
+            while (statement.step()) changed++
+            statement.reset()
+            statement.clearBindings()
+        } catch (failure: Throwable) {
+            // A statement that failed is not reused.
+            changes.remove(sql)
+            try {
+                statement.close()
+            } catch (closing: Throwable) {
+                failure.addSuppressed(closing)
+            }
+            throw failure
+        }
         check(changed == 1) { "One change of the import met $changed rows." }
     }
 
@@ -156,6 +176,19 @@ internal class SqlImportRows(
             statement.bindAll(*arguments)
             buildList { while (statement.step()) add(row(statement)) }
         }
+    }
+
+    override fun close() {
+        var failure: Throwable? = null
+        for (statement in changes.values) {
+            try {
+                statement.close()
+            } catch (closing: Throwable) {
+                failure?.addSuppressed(closing) ?: run { failure = closing }
+            }
+        }
+        changes.clear()
+        failure?.let { throw it }
     }
 
     private fun newId(): String = Uuid.random().toString()
