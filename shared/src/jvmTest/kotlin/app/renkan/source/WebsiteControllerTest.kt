@@ -1393,16 +1393,53 @@ class WebsiteControllerTest {
         signIn = { SiteCookies.signedIn(mapOf(site to "session=two")) }
         sources.signIn(source.id)
         withTimeout(20_000) { storing.await() }
+        // The new sign-in is current once it is stored, and signing in then still ends the source as it ran before.
+        val ending = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        runner.ending = { ending.complete(Unit); ended.await() }
 
-        // The source as it ran before answers meanwhile, and that ends the sign-in it ran as.
         try {
+            // That source answers meanwhile, and that ends the sign-in it ran as.
             assertTrue(before.renew(site, "session", null))
             until { it.notice == "Your sign-in to ${source.name} ended." }
             source { !it.website!!.signedIn }
+            val signedInAgain = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { sources.state.first { it.sources.single().website!!.signedIn } }
+            go.complete(Unit)
+            withTimeout(20_000) { ending.await() }
+            // Shown by what the sources published while signing in had not finished.
+            assertNull(withTimeout(20_000) { signedInAgain.await() }.notice)
         } finally {
             go.complete(Unit)
+            ended.complete(Unit)
         }
         source { it.website!!.signedIn }
+        assertNull(sources.state.value.notice)
+    }
+
+    @Test
+    fun noticeOfEndedSignInsThatWasDismissedIsNotShownAgainWhenOneOfThemSignsInAgain() = websiteTest {
+        val first = setUp()
+        val second = library.openDatabase().write {
+            val stored = it.remote.source(first.id)!!
+            it.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), it.activation.record(packageName).active!!.let { active -> SourceOrigin(active.repositoryId!!, active.signer) }, stored.labels.copy(name = "Second"), setOf(site))
+        }
+        sources.setEnabled(SourceInstanceId("none"), true)
+        notice()
+        val names = until { it.sources.size == 2 }.sources.associate { it.id to it.name }
+        signIn = { cookies }
+        for (source in listOf(first.id, second)) {
+            sources.signIn(source)
+            until { state -> state.sources.single { it.id == source }.website!!.signedIn }
+        }
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(emptyList(), hasMore = false) }
+        gateway.titles(first.id, SourceQuery.Popular, 1)
+        gateway.titles(second, SourceQuery.Popular, 1)
+        until { it.notice == "Your sign-ins to ${names.getValue(first.id)} and ${names.getValue(second)} ended." }
+        sources.dismissNotice()
+
+        // What comes of signing in again takes only a notice that is still shown.
+        sources.signIn(first.id)
+        until { state -> state.sources.single { it.id == first.id }.website!!.signedIn }
         assertNull(sources.state.value.notice)
     }
 

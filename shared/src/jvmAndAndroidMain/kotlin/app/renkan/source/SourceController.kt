@@ -151,9 +151,9 @@ class SourceController(
     /** The account each source of the search was asked as, once its first page was. Guarded by [lock]. */
     private val searchedAs = HashMap<SourceInstanceId, AccountStamp>()
 
-    /** The sources whose ended sign-in the notice names while it is shown, and the notice that names them. Guarded by [lock]. */
-    private var endedSources = emptyList<SourceInstanceId>()
-    private var endedNotice: String? = null
+    /** The sources whose ended sign-ins [text] names, as the notice said it last. Guarded by [lock]. */
+    private class EndedSignIns(val sources: List<SourceInstanceId>, val text: String)
+    private var endedSignIns: EndedSignIns? = null
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -340,7 +340,7 @@ class SourceController(
                 changingKeys.update { it - source }
             }
             // An answer of the sign-in before may have ended it while this one was stored.
-            synchronized(lock) { reconcileEnded() }
+            synchronized(lock) { publishWithEnded() }
             null
         }
     }
@@ -436,7 +436,8 @@ class SourceController(
     private fun revalidate() = synchronized(lock) {
         // Read before the visit is checked, so a sign-in shown as ended has ended what was found as it.
         val now = mutableState.value.sources.signedInNow()
-        endStale().also { if (now != mutableState.value.sources) mutableState.update { it.copy(sources = now) } }
+        // With the notice of ended sign-ins, so none is shown beside a source that is signed in again.
+        endStale().also { publishWithEnded { it.copy(sources = now) } }
     }.forEach { it() }
 
     /** These, each website signed in as its open session is now, which a later answer of the key store cannot undo. */
@@ -447,37 +448,36 @@ class SourceController(
     }
 
     /** Says once that the sign-ins of [ended] ended, with those the notice shown named, but not of one signed in again since. */
-    private fun sayEnded(ended: Set<SourceInstanceId>) = synchronized(lock) {
-        val now = ended.filter(::hasEnded)
-        if (now.isEmpty()) return@synchronized
-        showEnded((shownEnded().filter(::hasEnded) + now).distinct())
+    private fun sayEnded(ended: Set<SourceInstanceId>) = synchronized(lock) { publishWithEnded(ended) }
+
+    /**
+     * Publishes [change] with a notice of ended sign-ins that names [ended] and those it named as shown, but only the
+     * sources whose open session is still signed out, and with none once no source is left. Whether the notice still
+     * shows what it last said is seen in the same change, so a notice dismissed or said since stays as it is. Called
+     * under [lock].
+     */
+    private fun publishWithEnded(ended: Collection<SourceInstanceId> = emptyList(), change: (SourcesState) -> SourcesState = { it }) {
+        val before = endedSignIns
+        var after = before
+        mutableState.update { state ->
+            val changed = change(state)
+            val showing = before?.takeIf { state.notice == it.text }
+            if (showing == null && ended.isEmpty()) {
+                after = before
+                return@update changed
+            }
+            val now = endedSignIns((showing?.sources.orEmpty() + ended).distinct(), changed)
+            after = now
+            if (showing == null && now == null) changed else changed.copy(notice = now?.text)
+        }
+        endedSignIns = after
     }
 
-    /** Takes from the notice shown the sources signed in again since, and the notice itself once none is left. Called under [lock]. */
-    private fun reconcileEnded() {
-        val shown = shownEnded()
-        val still = shown.filter(::hasEnded)
-        if (still == shown) return
-        if (still.isNotEmpty()) return showEnded(still)
-        val notice = endedNotice
-        endedSources = emptyList()
-        endedNotice = null
-        mutableState.update { if (it.notice == notice) it.copy(notice = null) else it }
-    }
-
-    /** The sources the notice shown names as signed out, or none while it shows another. Called under [lock]. */
-    private fun shownEnded(): List<SourceInstanceId> = endedSources.takeIf { endedNotice != null && mutableState.value.notice == endedNotice }.orEmpty()
-
-    /** Whether [source] is still shown and its open session has no sign-in. Called under [lock]. */
-    private fun hasEnded(source: SourceInstanceId): Boolean = gateway.knownSignedIn(source) != true && mutableState.value.sources.any { it.id == source }
-
-    /** Says that the sign-ins of [sources] ended. Called under [lock]. */
-    private fun showEnded(sources: List<SourceInstanceId>) {
-        val shown = mutableState.value.sources
-        val notice = signInEnded(sources.mapNotNull { source -> shown.firstOrNull { it.id == source }?.name })
-        endedSources = sources
-        endedNotice = notice
-        say(notice)
+    /** Which of [sources] [state] shows while their open session has no sign-in, and the notice that names them, or null for none. */
+    private fun endedSignIns(sources: List<SourceInstanceId>, state: SourcesState): EndedSignIns? {
+        val still = sources.filter { source -> gateway.knownSignedIn(source) != true && state.sources.any { it.id == source } }
+        if (still.isEmpty()) return null
+        return EndedSignIns(still, signInEnded(still.mapNotNull { source -> state.sources.firstOrNull { it.id == source }?.name }))
     }
 
     /** Called under [lock]. Returns what to start once it is released. */
@@ -1363,7 +1363,7 @@ class SourceController(
             val shown = sources.signedInNow()
             val after = endStale()
             val checking = opened?.takeIf { mutableState.value.browsing?.opened?.matchLookup == MatchLookup.Checking }
-            mutableState.update { state ->
+            publishWithEnded { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
                 val browsing = state.browsing?.run {
                     val configured = sources.firstOrNull { it.id == source }
