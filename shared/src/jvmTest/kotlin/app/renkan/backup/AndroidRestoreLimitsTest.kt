@@ -132,6 +132,7 @@ class AndroidRestoreLimitsTest {
     fun aPhoneWithNoHeapLeftForBackupsRefusesAFileWithoutOfferingAMerge() {
         // A heap of 64 MiB leaves less than nothing once an open chapter and the native reserve are set aside.
         for (budget in listOf(0L, -16 * MIB)) phone(before = content, budget = budget) { path ->
+            driver.seesMerges = true
             val rows = libraryRows(path)
             val (w, refused) = chosen(proto(later))
             assertEquals(RestoreStep.Refused, refused.step, "budget $budget")
