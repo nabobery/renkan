@@ -294,6 +294,18 @@ class SummarizeTest(unittest.TestCase):
                 self.assertFalse(gates_of(lines)["passingRuns"], "a run that left the top counted as passing")
                 self.assertFalse(gates_of(lines)["noFailures"], "a run that left the top left the group clean")
 
+    def test_a_foreground_run_that_left_the_top_adds_nothing_to_the_passing_share_maxima(self):
+        lines = []
+        for run in range(1, 6):
+            line = normal_heap_run(run)
+            line["normalHeap"] = dict(line["normalHeap"], foreground=True)
+            line["scheduling"] = {"started": {}, "ended": {}}
+            lines.append(line)
+        report = summarize.ledger(summarize.rows_for(lines))
+        cells = self.cells(report, self.header(report, "native MiB"), "| 128 | 1000 | merge |")
+        for column in ("preview share MiB", "merge share MiB", "merge reserved peak MiB"):
+            self.assertEqual("-", cells[column], column)
+
     def test_normal_heap_counts_a_killed_attempt_in_either_order(self):
         killed = runner_line("merge", 6, "processEnded", False, "killed", platform="android", heap=128)
         passed = [normal_heap_run(i) for i in range(1, 6)]

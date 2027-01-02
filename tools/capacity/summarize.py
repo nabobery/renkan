@@ -421,7 +421,7 @@ def ledger(rows):
             cells += [mebibytes(row["memory"]["java"]), mebibytes(row["memory"]["native"]), mebibytes(row["memory"]["pages"])]
             if device:
                 for key in ("previewShareBytes", "mergeShareBytes", "mergeReservedPeakBytes"):
-                    values = [run[key] for run in row["runs"] if run["passed"]]
+                    values = [run[key] for run in row["runs"] if run_passed(run)]
                     cells.append(f"{max(values) / MIB:.1f}" if values else "-")
             out.append("| " + " | ".join(cells) + " |")
         out.append("")

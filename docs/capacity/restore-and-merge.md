@@ -504,7 +504,7 @@ On the desktop:
 On the phone, after statement reuse, in the quiet batches:
 
 - Every 1,000, 5,000 and 10,000 chapter restore and merge passed every defined gate, in all four shapes, and so did every 15,000 chapter merge. A 15,000 chapter merge wrote in at most 1,843 ms, and a reader's save asked for during it returned in at most 1,852 ms, both in batch G, under 2 s. Batch F's figures were 1,789 and 1,800 ms.
-- At 20,000 chapters, every restore and merge completed, and every one missed a 2 s gate: restores wrote in 1,586–2,318 ms and their category saves waited up to 3,171 ms, and merges wrote in 2,082–2,433 ms. Everything else held its gate.
+- At 20,000 chapters, every restore and merge completed, and every one missed a 2 s gate. In batch D, restores wrote in 1,586–2,318 ms and their category saves waited up to 3,171 ms, and merges wrote in 2,082–2,433 ms. In batch G, merges wrote in up to 2,483 ms. Everything else held its gate.
 - Preparing the chapter inserts took at most 0.02% of a 20,000 chapter write in the profiled runs, down from 31–38%.
 - On a busy phone, with the screen on, runs of every size were up to 14 times slower. Those batches are reported but set no cap.
 - With Renkan's test activity in front and the screen on, runs took as long as with the screen off: every group's median write was 1.00–1.05 times the screen-off batches'. With the launcher in front, a merge took as long too, so the earlier slowness was not from the test process running in the background.
