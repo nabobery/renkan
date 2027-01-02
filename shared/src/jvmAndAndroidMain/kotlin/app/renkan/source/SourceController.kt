@@ -105,6 +105,10 @@ class SourceController(
             val job = synchronized(lock) { opening } ?: return null
             return suspend { job.join() }
         }
+
+    /** Whether [job] is the latest opening of a title or action on it, which a later one replaces. */
+    internal fun isCurrentOpening(job: Job?): Boolean = job != null && synchronized(lock) { opening === job }
+
     private var failedBackupCheck: TitleListing? = null
 
     private sealed interface TitleAction {

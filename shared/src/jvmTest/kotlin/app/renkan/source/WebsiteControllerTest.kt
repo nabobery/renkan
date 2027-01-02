@@ -71,6 +71,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -1304,13 +1305,23 @@ class WebsiteControllerTest {
         val go = CompletableDeferred<Unit>()
         val armed = AtomicBoolean(true)
         // The first thing the opening asks of the library, before it holds the source. Whether the visit ending cancels it or the
-        // check once it holds the source refuses it depends on which comes first.
-        beforeLibrary = { if (armed.compareAndSet(true, false)) { holding.complete(Unit); go.await() } }
+        // check once it holds the source refuses it depends on which comes first. What else still reads the library, such as
+        // the visit asking what the source offers, a change settling or a cancelled call going on, is not held.
+        beforeLibrary = {
+            val context = currentCoroutineContext()
+            if (context.isActive && sources.isCurrentOpening(context[Job]) && armed.compareAndSet(true, false)) {
+                holding.complete(Unit)
+                go.await()
+            }
+        }
 
         sources.open(before.titles.single(), before.visit)
+        val openingEnd = checkNotNull(sources.currentOpeningEnd)
         withTimeout(20_000) { holding.await() }
         endSignIn()
         go.complete(Unit)
+        // Whether it was cancelled or refused, it asks nothing once it ended, and the visit after it may list before that.
+        withTimeout(20_000) { openingEnd() }
         assertNull(listedAfter(before.visit).opened)
         assertEquals(emptyList(), asked)
     }
