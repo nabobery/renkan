@@ -50,7 +50,7 @@ LOWERED_SOCKET = ("SocketException:Unrecognized Windows Sockets error: 5: socket
 LOWERED_EXPECTED = {**EXPECTED, "registry profile": "win5", "HKLM version": "win5", "HKLM code page": "win5"}
 LOWERED_KEYS = ("canary", "child canary", "HKLM SideBySide", "HKLM CurrentVersion", "HKLM Winlogon",
                 "HKLM Environment", "HKCU Environment", "HKCU Desktop", "HKCU Classes")
-LOWERED_HANDLES = re.compile(r"found=(\d+) cached=(-?\d+) closed=(\d+) failed=(\d+) remaining=(\d+)")
+LOWERED_HANDLES = re.compile(r"found=(\d+) cached=(-?\d+) closed=(\d+) skipped=(\d+) failed=(\d+) remaining=(\d+)")
 SURVEY_ROOTS = ("HKLM\\SOFTWARE", "HKLM\\SYSTEM\\CurrentControlSet", "HKCU")
 SURVEY_FIELDS = re.compile(r"attempted=(\d+) opened=(\d+) denied=(\d+) absent=(\d+) other=(\d+) "
                            r"enumErrors=(\d+) queryErrors=(\d+) unwalked=(\d+) truncated=(none|keys|time) ms=(\d+)")
@@ -333,11 +333,11 @@ def lowered_rows(mode, code, log):
               f"jvm={report.get('lowered jvm')}, winsock={report.get('lowered winsock')}")
     counts = LOWERED_HANDLES.fullmatch(report.get("lowered registry handles", ""))
     if counts:
-        found, cached, closed, failed, remaining = map(int, counts.groups())
-        closed_all = (not failed and not remaining and found >= 1 and found == cached + closed
+        found, cached, closed, skipped, failed, remaining = map(int, counts.groups())
+        closed_all = (not failed and not remaining and found >= 1 and found == cached + closed + skipped
                       and report.get("lowered held after close") == "closed")
         check("lowered registry handles", closed_all,
-              f"found {found} ({cached} cached roots), closed {closed}, remaining {remaining}"
+              f"found {found} ({cached} cached roots), closed {closed}, skipped {skipped}, remaining {remaining}"
               + ("" if closed_all else f", failed {failed}, held {report.get('lowered held after close')}"))
     else:
         check("lowered registry handles", False, report.get("lowered registry handles", "missing"))
@@ -349,6 +349,7 @@ def lowered_rows(mode, code, log):
               f"{report[f'lowered {prefix} threads'].split()[0]} threads without impersonation"
               if not problems else "reachable: " + ", ".join(problems))
     rows.append(("lowered strict handles", "MEASURED", report.get("lowered strict handles", "missing")))
+    rows.append(("lowered other threads", "MEASURED", report.get("lowered other threads", "missing")))
     return rows
 
 

@@ -5,6 +5,7 @@
 #include <sddl.h>
 #include <algorithm>
 #include <cstddef>
+#include <cwctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -90,6 +91,13 @@ inline size_t grownSize(size_t current, ULONG needed) {
     return (std::min)((std::max)(fit, current * 2), maxHandleBuffer);
 }
 
+// Reports whether an ObjectTypeInformation result names the given object type.
+inline bool typeNamed(const BYTE* info, const wchar_t* type) {
+    const auto& name = reinterpret_cast<const PUBLIC_OBJECT_TYPE_INFORMATION*>(info)->TypeName;
+    return name.Length == wcslen(type) * sizeof(wchar_t) &&
+           wmemcmp(name.Buffer, type, name.Length / sizeof(wchar_t)) == 0;
+}
+
 // Picks the handles of the named type from a ProcessHandleInformation snapshot of `size` bytes. typeOf queries
 // a handle's type like NtQueryObject(ObjectTypeInformation). A handle another thread closed during the scan is
 // skipped. Returns false if the snapshot does not fit its buffer or any other query fails.
@@ -109,14 +117,32 @@ bool matchHandles(const BYTE* data, size_t size, const wchar_t* type, TypeOf typ
             NTSTATUS status = typeOf(entry.value, info, ULONG(sizeof(info)));
             if (status == NTSTATUS(invalidHandle)) continue;
             if (status < 0) return false;
-            const auto& name = reinterpret_cast<PUBLIC_OBJECT_TYPE_INFORMATION*>(info)->TypeName;
-            bool match = name.Length == wcslen(type) * sizeof(wchar_t) &&
-                         wmemcmp(name.Buffer, type, name.Length / sizeof(wchar_t)) == 0;
-            known = matches.emplace(entry.type, match).first;
+            known = matches.emplace(entry.type, typeNamed(info, type)).first;
         }
         if (known->second) found.push_back(entry.value);
     }
     return true;
+}
+
+struct Closing {
+    unsigned closed = 0, skipped = 0, failed = 0;
+};
+
+// Closes each listed handle that still names an object of the given type when its turn comes. Another thread
+// may close a listed handle after the listing and Windows may give its value to a new object, so a value that
+// no longer names that type, or no longer names anything, is skipped rather than closed. A type query that
+// fails for any other reason, and a close that fails, count as failed and leave the handle open.
+template <class TypeOf, class Close>
+Closing closeIfStill(const std::vector<HANDLE>& listed, const wchar_t* type, TypeOf typeOf, Close close) {
+    Closing result;
+    for (auto handle : listed) {
+        alignas(8) BYTE info[1024];
+        NTSTATUS status = typeOf(handle, info, ULONG(sizeof(info)));
+        if (status == NTSTATUS(invalidHandle) || (status >= 0 && !typeNamed(info, type))) ++result.skipped;
+        else if (status < 0 || !close(handle)) ++result.failed;
+        else ++result.closed;
+    }
+    return result;
 }
 
 // Lists this process's handles whose object type has the given name, or returns false if Windows refuses.
@@ -287,6 +313,53 @@ inline std::string threads() {
            " errors=" + std::to_string(scan.errors);
 }
 
+constexpr ULONG threadStartAddress = 9;
+
+// Names the module a thread of this process started in, in lower case.
+inline std::string startModule(DWORD id) {
+    HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id);
+    if (!thread) thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (!thread) return "unopened";
+    void* start = nullptr;
+    NTSTATUS status = NtQueryInformationThread(thread, THREADINFOCLASS(threadStartAddress), &start,
+                                               ULONG(sizeof(start)), nullptr);
+    CloseHandle(thread);
+    if (status < 0) return "unreadable";
+    HMODULE module;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCWSTR>(start), &module)) {
+        return "outside modules";
+    }
+    wchar_t path[MAX_PATH];
+    DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return "unnamed";
+    std::wstring file(path, length);
+    std::string name;
+    for (auto c : file.substr(file.find_last_of(L'\\') + 1)) name += c < 128 ? char(towlower(c)) : '?';
+    return name;
+}
+
+// Counts this process's threads other than the calling one, then the module each started in as name=count pairs.
+inline std::string otherThreads() {
+    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return "win" + std::to_string(GetLastError());
+    std::map<std::string, unsigned> starts;
+    unsigned count = 0;
+    THREADENTRY32 entry{sizeof(entry)};
+    BOOL more = Thread32First(snapshot, &entry);
+    for (; more; more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
+        ++count;
+        ++starts[startModule(entry.th32ThreadID)];
+    }
+    DWORD end = GetLastError();
+    CloseHandle(snapshot);
+    if (end != ERROR_NO_MORE_FILES) return "win" + std::to_string(end ? end : ERROR_GEN_FAILURE);
+    std::string text = std::to_string(count);
+    for (const auto& [module, number] : starts) text += " " + module + "=" + std::to_string(number);
+    return text;
+}
+
 // Reports whether a handle value still names a registry key in this process's handle table. Using a closed
 // handle directly would raise an exception under strict handle checks, so the table is consulted instead.
 inline std::string held(HANDLE value) {
@@ -403,8 +476,9 @@ inline std::string evidence(const std::string& prefix, const std::wstring& id) {
     return report;
 }
 
-// Flushes the registry's cached root handles, then closes every remaining registry handle in this process.
-// Sets complete only when Windows listed the handles every time and none remain.
+// Flushes the registry's cached root handles, then closes every remaining registry handle in this process. A
+// listed value that no longer names a key when its turn comes is skipped, not closed. Sets complete only when
+// Windows listed the handles every time, no close failed and none remain.
 inline std::string closeKeys(bool& complete) {
     complete = false;
     std::vector<HANDLE> keys;
@@ -416,15 +490,11 @@ inline std::string closeKeys(bool& complete) {
     }
     if (!handles(L"Key", keys)) return "registry handles=unavailable\n";
     long long cached = found - static_cast<long long>(keys.size());
-    unsigned closed = 0, failed = 0;
-    for (auto key : keys) {
-        if (guardedClose(key)) ++closed;
-        else ++failed;
-    }
+    auto closing = closeIfStill(keys, L"Key", guardedType, guardedClose);
     if (!handles(L"Key", keys)) return "registry handles=unavailable\n";
-    complete = !failed && keys.empty();
+    complete = !closing.failed && keys.empty();
     return "registry handles=found=" + std::to_string(found) + " cached=" + std::to_string(cached) +
-           " closed=" + std::to_string(closed) + " failed=" + std::to_string(failed) +
-           " remaining=" + std::to_string(keys.size()) + "\n";
+           " closed=" + std::to_string(closing.closed) + " skipped=" + std::to_string(closing.skipped) +
+           " failed=" + std::to_string(closing.failed) + " remaining=" + std::to_string(keys.size()) + "\n";
 }
 }

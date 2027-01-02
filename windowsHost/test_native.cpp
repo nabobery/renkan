@@ -24,8 +24,9 @@ std::vector<BYTE> snapshot(ULONG_PTR count, const std::vector<std::pair<HANDLE, 
     return data;
 }
 
-bool match(const std::vector<BYTE>& data, const std::map<HANDLE, FakeType>& types, std::vector<HANDLE>& found) {
-    auto typeOf = [&](HANDLE handle, void* info, ULONG size) -> NTSTATUS {
+// Answers type queries from `types`, as it stands at each query. A handle it does not list is a Key.
+auto fakeType(const std::map<HANDLE, FakeType>& types) {
+    return [&types](HANDLE handle, void* info, ULONG size) -> NTSTATUS {
         if (size < sizeof(PUBLIC_OBJECT_TYPE_INFORMATION)) return NTSTATUS(0xC0000004);
         auto known = types.find(handle);
         const FakeType type = known == types.end() ? FakeType{0, L"Key"} : known->second;
@@ -34,7 +35,21 @@ bool match(const std::vector<BYTE>& data, const std::map<HANDLE, FakeType>& type
         name->TypeName = {bytes, bytes, const_cast<wchar_t*>(type.name)};
         return type.status;
     };
-    return lower::matchHandles(data.data(), data.size(), L"Key", typeOf, found);
+}
+
+bool match(const std::vector<BYTE>& data, const std::map<HANDLE, FakeType>& types, std::vector<HANDLE>& found) {
+    return lower::matchHandles(data.data(), data.size(), L"Key", fakeType(types), found);
+}
+
+// Closes through closeIfStill with `types` as the type table, recording every handle it tries to close.
+// A handle in `refused` fails to close.
+lower::Closing closeListed(const std::vector<HANDLE>& listed, const std::map<HANDLE, FakeType>& types,
+                         std::vector<HANDLE>& attempted, const std::vector<HANDLE>& refused = {}) {
+    attempted.clear();
+    return lower::closeIfStill(listed, L"Key", fakeType(types), [&](HANDLE handle) {
+        attempted.push_back(handle);
+        return std::find(refused.begin(), refused.end(), handle) == refused.end();
+    });
 }
 
 HANDLE h(ULONG_PTR value) {
@@ -75,6 +90,23 @@ bool handleChecks() {
     expect(!match(snapshot(3, {{h(4), 1}, {h(12), 1}}), types, found), "accepted a count past the buffer");
     std::vector<BYTE> header(sizeof(ULONG_PTR));
     expect(!match(header, types, found), "accepted a buffer shorter than the header");
+
+    std::vector<HANDLE> attempted;
+    std::map<HANDLE, FakeType> live{{h(4), {ok, L"Key"}}, {h(8), {ok, L"Key"}}, {h(12), {ok, L"Key"}}};
+    expect(match(snapshot(3, {{h(4), 1}, {h(8), 1}, {h(12), 1}}), live, found) &&
+           found == std::vector<HANDLE>{h(4), h(8), h(12)}, "missed Key handles before the close");
+    live[h(8)] = {ok, L"File"};
+    live[h(12)] = {vanished, L"Key"};
+    auto closing = closeListed(found, live, attempted);
+    expect(attempted == std::vector<HANDLE>{h(4)}, "closed a value that no longer names a key");
+    expect(closing.closed == 1 && closing.skipped == 2 && closing.failed == 0, "miscounted skipped handles");
+    live[h(8)] = {denied, L"Key"};
+    closing = closeListed({h(4), h(8)}, live, attempted);
+    expect(attempted == std::vector<HANDLE>{h(4)}, "closed a handle whose type query failed");
+    expect(closing.closed == 1 && closing.skipped == 0 && closing.failed == 1, "a failed type query must fail");
+    closing = closeListed({h(4), h(16)}, live, attempted, {h(16)});
+    expect(attempted == std::vector<HANDLE>{h(4), h(16)}, "skipped a handle that still names a key");
+    expect(closing.closed == 1 && closing.skipped == 0 && closing.failed == 1, "a failed close must fail");
 
     constexpr size_t mib = 1024 * 1024;
     expect(lower::grownSize(64 * 1024, 100) == 128 * 1024, "buffer must at least double");
