@@ -1,0 +1,127 @@
+# Alpine 3.25 main/aarch64 packages installed in the build guest on the recorded run, with SHA-256 of each cached package.
+# Installed: name-version
+installed acl-libs-2.3.2-r1
+installed alpine-baselayout-3.8.0-r0
+installed alpine-baselayout-data-3.8.0-r0
+installed alpine-keys-2.6-r0
+installed alpine-release-3.25.1-r0
+installed apk-tools-3.0.12-r0
+installed bc-1.08.2-r1
+installed binutils-2.45.1-r1
+installed bison-3.8.2-r3
+installed busybox-1.38.0-r9
+installed busybox-binsh-1.38.0-r9
+installed ca-certificates-bundle-20261020-r0
+installed coreutils-9.11-r3
+installed coreutils-env-9.11-r3
+installed coreutils-fmt-9.11-r3
+installed coreutils-sha512sum-9.11-r3
+installed diffutils-3.12-r0
+installed e2fsprogs-1.47.4-r0
+installed e2fsprogs-libs-1.47.4-r0
+installed file-5.48-r0
+installed findutils-4.11.0-r2
+installed flex-2.6.4-r8
+installed fortify-headers-3.0.2-r0
+installed g++-15.2.0-r9
+installed gawk-5.3.2-r2
+installed gcc-15.2.0-r9
+installed gmp-6.3.0-r4
+installed isl26-0.26-r2
+installed jansson-2.15.1-r0
+installed libapk-3.0.12-r0
+installed libatomic-15.2.0-r9
+installed libattr-2.5.2-r2
+installed libblkid-2.42.4-r3
+installed libbz2-1.0.8-r6
+installed libcom_err-1.47.4-r0
+installed libcrypto3-3.5.10-r0
+installed libeconf-0.8.8-r0
+installed libgcc-15.2.0-r9
+installed libgcc-static-15.2.0-r9
+installed libgomp-15.2.0-r9
+installed libmagic-5.48-r0
+installed libncursesw-6.6_p20261114-r0
+installed libssl3-3.5.10-r0
+installed libstdc++-15.2.0-r9
+installed libstdc++-dev-15.2.0-r9
+installed libuuid-2.42.4-r3
+installed linux-headers-7.2.1-r0
+installed lz4-libs-1.10.0-r1
+installed lzo-2.10-r5
+installed m4-1.4.21-r0
+installed make-4.4.1-r4
+installed mpc1-1.3.1-r1
+installed mpfr4-4.2.2-r0
+installed musl-1.2.6-r9
+installed musl-dev-1.2.6-r9
+installed musl-utils-1.2.6-r7
+installed ncurses-terminfo-base-6.6_p20261114-r0
+installed patch-2.8.1-r0
+installed perl-5.44.0-r0
+installed readline-8.3.3-r1
+installed scanelf-1.3.11-r0
+installed skalibs-libs-2.16.0.0-r0
+installed squashfs-tools-4.7.5-r0
+installed ssl_client-1.38.0-r9
+installed tar-1.35-r5
+installed utmps-libs-0.1.3.4-r1
+installed xz-5.8.5-r0
+installed xz-libs-5.8.5-r0
+installed zlib-1.4-r0
+installed zstd-libs-1.6.0-r1
+apk 24a7d00321180f542e686229d9ffcff723e275493bae0774a8ec65d37f69e179  acl-libs-2.3.2-r1.66400a4e.apk
+apk 5ed43818743d70a229023ec95ef78df37bab806bf639b7ccf2d4e6f777ab2c1e  bc-1.08.2-r1.b07dde86.apk
+apk 40785cd4b24a7229adeb518a40e2415702cf3a3d9862e09aa6dc810e4dfc51a2  binutils-2.45.1-r1.2e88b43a.apk
+apk aacb01587d86b66aca55141dc574dd337334824d1a91ece2eba59988cfbba4c7  bison-3.8.2-r3.df3654b4.apk
+apk fcf7ed0899924e0c518d97a36723be0dcc108bdc78bb74acb9c7377caa9839b5  coreutils-9.11-r3.eb644fef.apk
+apk 057484c73a0fec9c98315de309783c87d2c305ac058dc7184958b8a1ff4b3354  coreutils-env-9.11-r3.b0ebd0dc.apk
+apk 1e3956478da10146b7b332bc916a5484ff6c0e40f1d54c1fba67190d9c703fc7  coreutils-fmt-9.11-r3.bce324a9.apk
+apk f8af142a71b6e7b4f3b5b40362805018954a6c3cc5a7c5f81e7ca26406911e24  coreutils-sha512sum-9.11-r3.db285a70.apk
+apk 918513255617308d33149e3ca748ae41b684e6d267d91086cfb50a434c09432b  diffutils-3.12-r0.9d7cf21f.apk
+apk 42169877705b9cf21d81ac258da3fd95bf11c27a34fb74e3a60fd6f2715e3bf7  e2fsprogs-1.47.4-r0.a598157f.apk
+apk 7aa40ef1621ddafceba50b5f2a7c7936629fd302710816b355d8a0471e7098cd  e2fsprogs-libs-1.47.4-r0.82aa07e5.apk
+apk 799e8ec1e94511aa9ba31fe56107e25b2f08598c84c59c0d716b4bf79171380f  file-5.48-r0.62d671f6.apk
+apk 55dee52b9fd925a132606410595aa72d02f17032a3471e96f058df406feefdb4  findutils-4.11.0-r2.141355c4.apk
+apk eb92b291115225bb6812f748952d762c1248bcf7edc174815161d2884cc030b5  flex-2.6.4-r8.4e2e91e1.apk
+apk 80899d73057950f267e8d10f2fb5451efe2e56ed75e1bf9ced227825e851ca0b  fortify-headers-3.0.2-r0.9859615a.apk
+apk 08bd4f4183b915619977c2feb6cd7a3b41adbf19d99707ca9ebf29c923e201cf  g++-15.2.0-r9.249d6d87.apk
+apk 7032edafc6a0d6928c076f0593a14f171b5c8672f3d97fb9a0fe0161799450ad  gawk-5.3.2-r2.893a15c5.apk
+apk 74eaab24cd8cc657bb1294db398c3e4848503e575caf3cd6d4b794823fcc48dc  gcc-15.2.0-r9.872dd01d.apk
+apk f194e0b1b9626876f82190eb6157a20eb8680cb1a97b8943b10e8010dbe51a2b  gmp-6.3.0-r4.d37288ae.apk
+apk 45c2c61af8d1f175634de4ef4c4fe5f0d6da078f470c210b2979bf5c0c5b7019  isl26-0.26-r2.63b4b941.apk
+apk 2ad849490f081ad84a008070fa351343a17ab82f0b83a795b08f6826d4e4c33c  jansson-2.15.1-r0.ca399137.apk
+apk c1374da787339d291206d5a02a68fa5145e672a34a569ffac42530b9cf28dbe6  libatomic-15.2.0-r9.d6e11033.apk
+apk 3b2e6fa7e898d3928c4e735ec6109d262f5fb054b4510ec969775363bc03d466  libattr-2.5.2-r2.33e80e89.apk
+apk 6533b671a5eaa5c2ff6403c3ebaf4ee58edfda3ac2dff2273aa201103b89be14  libblkid-2.42.4-r3.9e8a9e5e.apk
+apk 2a1e8266e98a2007c8b58a70c09226029d86bfcfea9ab075435626a38160d7cb  libbz2-1.0.8-r6.e29da9ee.apk
+apk 423e33ca0772f9a0b889b3d566e5a4f197518580fe315b99e5d4ea4cd84ae266  libcom_err-1.47.4-r0.a7e1fd69.apk
+apk 9fc6f6a163a84104a09cea3bf2b482ccf011dd891ee181d5dba3d0288de50360  libeconf-0.8.8-r0.bbb43501.apk
+apk d6f0e4e381dc6b91d80d5d9b4754737d31b91397e708a02709eb4bec4fc0c30d  libgcc-15.2.0-r9.3683892f.apk
+apk 430d9bf8e23b7361e98b792d99dabff9ea0a380ac548a7b36b178cd5bff1776d  libgcc-static-15.2.0-r9.bd88f6b8.apk
+apk 2813390af58663d351ac0b29b977ccc1f972259d68b5be77ee0a6a7eaaffba55  libgomp-15.2.0-r9.b8f842ee.apk
+apk 263e5e6bb9f48f0d399ec1c70a57acde88b6c46767fbb25f4bcfe352a91ffbe1  libmagic-5.48-r0.cf4fc994.apk
+apk 33a6a5597ced274e2db7de049b19a186444e166b405037646bf69e2280caa170  libncursesw-6.6_p20261114-r0.e1f174db.apk
+apk c43039a3fcb19da9d81497b1a6143e77815ad84ec473ca3b63e11de5d8704775  libstdc++-15.2.0-r9.ca07eb9f.apk
+apk 853da1308ce6f74d8b51fd3418917fe43faa70f7de91e9eff5997c376ec1890e  libstdc++-dev-15.2.0-r9.866113be.apk
+apk 178ff521fb3bce904d3d4f3d6147dc5295379f9938fa82639c98a4605aa936dc  libuuid-2.42.4-r3.ee507d0f.apk
+apk cd00f781bfefe8d3d54c68231392e7c3d73adeb9bfa6c18a78ff6f9cb0f7f04c  linux-headers-7.2.1-r0.10ef63fa.apk
+apk a261f4c1a516a5a717c41b1ecbfc8c7a8c2d517879ffa70c5e78181b16927901  lz4-libs-1.10.0-r1.13982bf7.apk
+apk 2bf5cc478a4f60e191a071c15e67e46c7a814772ced21317e09b904ece3139a6  lzo-2.10-r5.ae17af9f.apk
+apk a456eae90ecf257f28bd746f040a37217a63999fb68dee17cde2883531a19d40  m4-1.4.21-r0.1524718b.apk
+apk 505a81f548838668065f5ad4d6bab10405e9060ceb11fe93e37bf3813b628d72  make-4.4.1-r4.46028bba.apk
+apk 507b43fb8ed9de332cc9f478c149e30148b47a932c04091dd0d2a4282be57176  mpc1-1.3.1-r1.d9caeebb.apk
+apk 432d1d07c8bcb446eaefa93fbf9d2a306fcb91394e1fbe0a44fb247e0ddef9e4  mpfr4-4.2.2-r0.eae0944b.apk
+apk 0e82253a4e3937157883614bd2f1afc4a7100a0e52c057bddb18c5e5b4af0dd5  musl-1.2.6-r9.70efcf2f.apk
+apk 27fa499db0309fe7e44be2e60491fcd70b4011b52c4ec3dc92714c7e043c511c  musl-dev-1.2.6-r9.f9dc698b.apk
+apk cd4968a52a48151b77f4b836dfe66e0126f84d8291c7253e2de8df69095cf478  ncurses-terminfo-base-6.6_p20261114-r0.ac7e4e99.apk
+apk 5a31af2b6438812e3f97bb1981f200561b0e056155602f6c8e77788b3d91338f  patch-2.8.1-r0.12719e0c.apk
+apk 4709aed95b7d6578e3efee428bf194b8fbee08174b13deb412678342296edbd5  perl-5.44.0-r0.74c02e18.apk
+apk cb6835c250e155df7dc6a183e676a01c7e8858c08119769c167dd64a397e79da  readline-8.3.3-r1.417a54a2.apk
+apk 2fc1050e751a5f302862205a12056bc802a6ddda95dd3d19ca6373677e4468a8  skalibs-libs-2.16.0.0-r0.917be6f4.apk
+apk a5adfbdd3f4cdf5f7b433ee6d9e16acbdd6b7bdb08c6236dfbfa2819c6fa10a4  squashfs-tools-4.7.5-r0.5368c95b.apk
+apk 032729d3bcbc2c99847fe0c1c9ee6c022128d2231d400d06e729cd2f2f651695  tar-1.35-r5.8d009f27.apk
+apk a9ce20305ac2fd890979becc568f18759903736382bcf812435b1c06b3005e41  utmps-libs-0.1.3.4-r1.5e8b9d75.apk
+apk bf18c7a9d8fbe4325989c5f753ddbf4d65438ec338c2fafbf933bf2bf5bb83a5  xz-5.8.5-r0.f7bc22da.apk
+apk 0027edbb58efe14f964de95a2fdda496b34abd195c3ba3c32254f768688a0200  xz-libs-5.8.5-r0.82ce462d.apk
+apk 550368c84713ae0b199e2acdeb2151310b97688f2c8cc89f71ffa8870dc03d30  zstd-libs-1.6.0-r1.81917d90.apk

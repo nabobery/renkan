@@ -1,0 +1,22 @@
+{
+  "kernel-source": {
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.71.tar.xz",
+    "sha256": "d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536",
+    "publisher": "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc"
+  },
+  "alpine-minirootfs": {
+    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz",
+    "sha256": "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964",
+    "publisher": "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz.sha256"
+  },
+  "alpine-linux-virt": {
+    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-virt-7.3.11-r0.apk",
+    "sha256": "4562d3208109d16b778cc01842be2c3372d4b7a9d57c34b410e130fd27ac74ee",
+    "publisher": "Package signature by a key in the verified minirootfs's /etc/apk/keys, and its datahash"
+  },
+  "temurin-jdk": {
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_alpine-linux_hotspot_21.0.13.1_2.tar.gz",
+    "sha256": "8e3ef290b2c182fed0f4318dfb928cde1f5b95bf5c28ff4bb236d38b0b177a74",
+    "publisher": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_alpine-linux_hotspot_21.0.13.1_2.tar.gz.sha256.txt"
+  }
+}
