@@ -6,9 +6,11 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- The servers these tests talk to are on the device itself. -->
+    <!-- The servers these tests talk to are on the device itself. A system backup of the package stops its process,
+         which ends a running test. -->
     <application
         android:name="app.renkan.source.SignInTestApplication"
+        android:allowBackup="false"
         android:largeHeap="${testLargeHeap}"
         android:usesCleartextTraffic="true">
         <activity
@@ -20,6 +22,11 @@
         <activity
             android:name="app.renkan.backup.CopyFolderActivity"
             android:exported="false" />
+        <activity
+            android:name="app.renkan.capacity.ForegroundActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <provider
             android:name="app.renkan.backup.PickedFileProvider"
             android:authorities="${applicationId}.picked"
