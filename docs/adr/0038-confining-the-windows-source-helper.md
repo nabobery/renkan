@@ -259,14 +259,15 @@ The hostile fixture tries files, the registry through `reg` and Java preferences
 
 ## Consequences
 
-Keep Windows sources off. The helper mode runs extension code without `registryRead` and with no writable storage, but only hosted CI has run it on Windows so far. The `lowered` mode shows that the trusted probe loses registry access after startup on one physical machine and on a hosted runner. The prototype runs only trusted code. It provides no per-process guarantee against local dumps.
+Keep Windows sources off. The helper mode runs extension code without `registryRead` and with no writable storage, but so far only with this repository's own fixtures. The `lowered` mode shows that the trusted probe loses registry access after startup on one physical machine and on a hosted runner. The prototype runs only trusted code. It provides no per-process guarantee against local dumps.
 
-Still to check outside hosted CI, where the runner is an administrator:
+Outside hosted CI, where the runner is an administrator, the helper mode also ran on a physical Windows 11 machine, once as an administrator account and once as a separately created standard user. Under both accounts `windowsTest` passed all 9 of its tests, the probe suite had no failures with the opt-in clipboard rows left off, and the native tests passed.
 
-- The helper mode and its integration test on a physical machine, as a separately created standard user.
-- The `lowered` mode with the real helper workload rather than the trusted probe, on such a machine.
-- The 64 KiB running write bound against real workloads, since it is chosen, not measured.
+Still to check:
+
 - The registry survey over the rest of `HKLM\SOFTWARE`, under a separate standard-user account.
+- The clipboard denial on physical hardware. Only hosted CI, with its disposable clipboard fixture, covers it.
+- Real published extensions, in phase 2 of [ADR 0057](./0057-desktop-helper-runtime-and-class-loader.md). That includes the 64 KiB running write bound, which is chosen, not measured.
 
 ## Running the checks
 
