@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 
 /** What a scripted source answers. Every part can be replaced while it runs. */
@@ -46,12 +47,16 @@ internal class FakeRunner(private val server: (SourceStart) -> ScriptedServer = 
         private val told = AtomicBoolean()
         val ending = CompletableDeferred<Unit>()
 
+        /** How many calls reached it, also those it refused because it ended. */
+        val asked = AtomicInteger()
+
         /** Whether its process dies by itself. */
         @Volatile var crashed = false
         val alive: Boolean get() = !ending.isCompleted && !crashed
         override val ended: Boolean get() = !alive
 
         private suspend fun <T> answer(block: suspend () -> T): T {
+            asked.incrementAndGet()
             if (ended) throw SourceFailure(SourceProblem.Failed)
             return block().also { if (ended) throw SourceFailure(SourceProblem.Failed) }
         }
