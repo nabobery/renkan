@@ -47,6 +47,16 @@ class CapacityDesktopTest {
         }
     }
 
+    @Test
+    fun syntheticFailuresPreserveTheRequestedMeasurementMode() {
+        val profiling = System.getenv("RENKAN_CAPACITY_SQLITE") == "true"
+        val failed = syntheticLine("restore:Uniform:1000", 1, 512, OUTCOME_PROCESS_ENDED, false, "no result")
+        val setup = syntheticLine("cold:Uniform:1000", 1, 512, OUTCOME_SETUP_FAILED, false, "no setup")
+        for (line in listOf(failed, setup)) {
+            assertEquals(profiling, "\"sqliteProfile\":{}" in line)
+        }
+    }
+
     /** Runs [entry] once, returns the line to keep, and names what went wrong with it in [failures]. */
     private fun resultLine(
         entry: String,
@@ -123,7 +133,7 @@ class CapacityDesktopTest {
      */
     private fun syntheticLine(entry: String, run: Int, heap: Long, outcome: String, passed: Boolean, reason: String): String {
         val parts = entry.split(':')
-        val fields = listOf(
+        val fields = mutableListOf(
             "\"platform\":${text(CapacityResult.PLATFORM_DESKTOP)}",
             "\"heapClassMiB\":$heap",
             "\"maxMemory\":0",
@@ -156,6 +166,7 @@ class CapacityDesktopTest {
             "\"found\":{}",
             "\"checks\":{}",
         )
+        if (CapacityDesktopChild.sqliteProfiling) fields += "\"sqliteProfile\":{}"
         return fields.joinToString(",", prefix = "{", postfix = "}")
     }
 

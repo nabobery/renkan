@@ -821,6 +821,24 @@ class LibraryRefreshTest {
     }
 
     @Test
+    fun unsupportedOrDeniedStartupMakesTheSourceUnavailableForThisRun() {
+        for (problem in listOf(SourceProblem.Unsupported, SourceProblem.PermissionDenied)) refreshTest {
+            val source = source(0)
+            val titles = order(listOf(title(source, "/a"), title(source, "/b")))
+            gateway.changeSecret(source, "key-again")
+            val starts = AtomicInteger()
+            runner.starting = {
+                starts.incrementAndGet()
+                throw SourceFailure(problem)
+            }
+            listen()
+            val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+            assertEquals(1, starts.get())
+            assertEquals(titles.map { RefreshResult(it, RefreshOutcome.SourceUnavailable) }, results(end.run))
+        }
+    }
+
+    @Test
     fun aSourceThatFailsToStartIsStartedOnceForAllItsTitles() {
         val failures = listOf<() -> Exception>({ SourceFailure(SourceProblem.TimedOut) }, { SourceFailure(SourceProblem.Failed) }, { IOException("No socket pair.") })
         for (failure in failures) refreshTest {

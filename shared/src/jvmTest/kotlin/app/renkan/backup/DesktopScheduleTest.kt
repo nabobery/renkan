@@ -56,7 +56,34 @@ class DesktopScheduleTest {
         val copy = RenkanCopy(manual, listOf(seriesRow))
         fun bytes(protection: CopyProtection) = ByteArrayOutputStream().apply { files.write(copy, protection, this) }.size()
         val overhead = bytes(RecoverySecret.generate()) - bytes(CopyProtection.Plain)
-        assertEquals(2 * (limits.totalBytes + overhead), capacity.writeBytes)
+        assertEquals(49 + 16, overhead)
+        assertEquals(2 * (limits.totalBytes + 49 + 2 * 16), capacity.writeBytes)
+        assertFailsWith<ArithmeticException> { CopyCapacity(limits.copy(totalBytes = Long.MAX_VALUE), 1, 1, 1) }
+    }
+
+    @Test
+    fun encryptedCopiesReserveTwoCompleteFilesIncludingEveryTag() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val key = RecoverySecret.generate()
+        val memory = ResourceBudget(1024)
+        var available = Long.MAX_VALUE
+        val large = CopyCapacity(limits.copy(snapshot = SnapshotLimits(500, 100_000)), 1024, 200_000, 10)
+        fun open() = DesktopSchedule(state, folder, memory, large, { 0L }, { key }, space = { available })
+        val id = open().confirm(DailyOptions(2, encrypted = true), 0, true)
+        withLibrary(path) { db ->
+            rawExecute(path, "INSERT INTO series (id, title) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL " +
+                "SELECT i + 1 FROM n WHERE i < 10) SELECT 's' || i, hex(zeroblob(4000)) FROM n")
+            val records = RenkanFiles(large.limits).encode(RenkanCopy(manual, db.backupSnapshot(large.limits.snapshot)))
+            val size = copyBytes(records) + 49 + 2 * 16
+            available = 2 * size - 1
+            assertEquals(CopyResult.Full, open().onForeground(db))
+            assertEquals(0L, Files.list(folder).use { it.count() })
+            available++
+            assertEquals(CopyResult.Saved, open().onForeground(db))
+            assertEquals(size, Files.size(open().discover().scheduled.getValue(id).single().path))
+            assertEquals(0L, memory.inUse)
+        }
     }
 
     @Test
@@ -259,7 +286,7 @@ class DesktopScheduleTest {
             available = 0
             assertEquals(CopyResult.Full, open().onForeground(db))
             val first = open().discover().scheduled.getValue(id).single().path
-            available = 2 * (Files.size(first) + encryptedOverhead) - 1
+            available = 2 * encryptedFileBytes(Files.size(first)) - 1
             assertEquals(CopyResult.Full, open().onForeground(db))
             assertEquals(0, Files.list(state.resolve("staging")).use { it.count() })
             val status = open().status()!!

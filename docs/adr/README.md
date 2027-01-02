@@ -31,7 +31,7 @@ Architecture decision records capture durable technical choices and their conseq
 | [0025](./0025-pausing-and-moving-a-backup-schedule.md) | Pausing a backup schedule and moving it to another folder, without deletion rights over either folder's existing files |
 | [0026](./0026-staging-large-scheduled-copies.md) | Staging large scheduled copies and recoveries on the desktop in private files, checked as they stream |
 | [0027](./0027-backing-up-now.md) | Backing up now, also while paused, with copies that no schedule deletes and that recovery offers |
-| [0028](./0028-desktop-recovery-secrets.md) | Recovery secrets of encrypted desktop copies kept in the system's secret store, and a lock on schedule changes across windows |
+| [0028](./0028-desktop-recovery-secrets.md) | Recovery secrets of encrypted desktop copies kept in the system's secret store, and a lock on schedule changes across windows. [0053](./0053-streaming-encrypted-copies.md) proposes checking encrypted copies one chunk at a time with the same recovery secret. |
 | [0029](./0029-downloaded-chapters.md) | Downloaded chapters kept as private files per copy and revision, with rows that decide what is kept, two-phase deletion, leases and one owning process |
 | [0030](./0030-downloads-give-way-to-reading.md) | Downloads give way to reading, an opening lists its pages again after any failed read, download requests keep their order, states and reasons on the device, a chapter downloads through its opening, which commits each page under the opening's permission and account, and one queue per process runs the requests, wakes them and holds those that kept pages as another account for the person |
 | [0031](./0031-device-settings.md) | Device settings kept as checked keys on the device, outside backups, with titles that can only be stricter about metered networks |
@@ -48,10 +48,14 @@ Architecture decision records capture durable technical choices and their conseq
 | [0042](./0042-desktop-source-secrets.md) | Source secrets on the desktop, in one AES-GCM file per source under a key the system key store protects, with a locked store kept apart from a lost key (proposed) |
 | [0043](./0043-desktop-helper-process-and-protocol.md) | A desktop helper process per source, a versioned frame protocol over its streams, and a supervisor that ends it without trusting it |
 | [0044](./0044-per-edition-reading-layout.md) | An optional reading layout per edition, kept on this device only and chosen before the layout a chapter carries or stored |
-| [0045](./0045-desktop-distribution-through-github-releases.md) | Desktop installers drafted as GitHub Releases with `SHA256SUMS`, an ad-hoc-signed DMG and an unsigned MSI, and signing left to a future owner-controlled job |
+| [0045](./0045-desktop-distribution-through-github-releases.md) | Desktop installers drafted as GitHub Releases with `SHA256SUMS`, an ad-hoc-signed DMG and an unsigned MSI that installs per user, and signing left to a future owner-controlled job |
 | [0046](./0046-desktop-reader-windows.md) | A window for each chapter on the desktop, with the library window hidden while one is open and the last window quitting |
 | [0047](./0047-desktop-file-drops.md) | One file or folder dropped on the desktop library window, added by the same action and checks as a picked one |
 | [0048](./0048-closing-while-the-library-opens.md) | Closing the library while its database is still opening, cancelling the running action first and waiting for it only after the open ended |
 | [0049](./0049-desktop-windows-and-drops-while-work-runs.md) | The library window showing for an action whose last reader window closed, no window coming back once quitting begins, and drops from network shares checked off the window thread within 15 seconds on two threads |
+| [0050](./0050-desktop-source-chapters.md) | Desktop reading from files and complete downloads while source actions are unavailable |
+| [0051](./0051-desktop-dialog-choices-read-within-a-time-limit.md) | What a desktop chapter dialog chose read within 15 seconds on the two threads drop lookups use, and a choice that can't be read ending its action |
+| [0052](./0052-source-capabilities-and-cancellation.md) | How source availability, unsupported operations, permission denials, timeouts and cancellation determine recovery and download waits |
+| [0054](./0054-refusals-need-the-brokers-evidence.md) | Which refusals an extension may report and what the request broker must have seen during the call |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

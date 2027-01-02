@@ -48,7 +48,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit) {
+internal fun DownloadStorageScreen(storage: DownloadStorage, readsSources: Boolean = true, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var usage by remember(storage) { mutableStateOf<DownloadUsage?>(null) }
     var preview by remember(storage) { mutableStateOf<RetentionPreview?>(null) }
@@ -160,7 +160,11 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text("Delete this download?") },
-            text = { Text("${copy.title} · ${copy.label()}\nYour reading progress will stay. If the chapter is queued, it can download again.") },
+            text = {
+                val recovery = if (readsSources) "If the chapter is queued, it can download again."
+                else "You can't download this chapter again on this device."
+                Text("${copy.title} · ${copy.label()}\nYour reading progress will stay. $recovery")
+            },
             confirmButton = {
                 Button(enabled = !busy, onClick = {
                     deleting = null

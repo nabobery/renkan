@@ -32,18 +32,24 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assume.assumeTrue
 
 private const val STORAGE = "com.android.externalstorage.documents"
+private const val PICK_TREE = 1
 
 class CopyFolderActivity : Activity() {
     val picked = CompletableDeferred<Uri?>()
 
     fun pick(id: String) {
         val initial = DocumentsContract.buildDocumentUri(STORAGE, id)
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial), 1)
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial), PICK_TREE)
+    }
+
+    fun finishPicking() {
+        if (!picked.isCompleted) finishActivity(PICK_TREE)
+        if (!isFinishing) finish()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1) picked.complete(if (resultCode == RESULT_OK) data?.data else null)
+        if (requestCode == PICK_TREE) picked.complete(if (resultCode == RESULT_OK) data?.data else null)
     }
 }
 
@@ -86,7 +92,7 @@ class TreeScheduleDeviceTest {
                 memory, capacity, { work.usableSpace }, { now }, { secret },
             )
             val id = open("schedule", key).confirm(reference, DailyOptions(2, encrypted = true), 0, acknowledged = true)
-            instrumentation.runOnMainSync { activity.finish() }
+            instrumentation.runOnMainSync { activity.finishPicking() }
             val expected = database(work.resolve("source.db")) { source ->
                 val chapter = source.write {
                     val pages = listOf(LocalPageImport("1.png", 0), LocalPageImport("2.png", 1))
@@ -102,14 +108,14 @@ class TreeScheduleDeviceTest {
                 assertEquals(CopyResult.NotDue, schedule.onForeground(source))
                 now += day
                 source.write { it.markRead(chapter.chapterId, chapter.manifestRevisionId, 0) }
-                assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(source))
+                assertEquals(CopyResult.Saved, schedule.onForeground(source))
                 val lastSuccess = now
                 grants.releaseWrite(reference)
                 now += day
                 assertEquals(CopyResult.LostAccess, schedule.onForeground(source))
                 assertEquals(lastSuccess, assertNotNull(schedule.status()).lastSuccess)
                 assertEquals(first, schedule.discover(reference).scheduled.getValue(id).last())
-                Log.i("TreeScheduleTest", "One catch-up, cleanup incomplete, lost write access, first copy intact")
+                Log.i("TreeScheduleTest", "One catch-up, every copy kept, lost write access, first copy intact")
                 source.backupSnapshot(limits.snapshot)
             }
 
@@ -129,7 +135,7 @@ class TreeScheduleDeviceTest {
             assertEquals(0L, memory.inUse)
             Log.i("TreeScheduleTest", "Three encrypted copies, restored run 3, ${expected.size} matching rows, receipt retry passed")
         } finally {
-            instrumentation.runOnMainSync { if (!activity.isFinishing) activity.finish() }
+            instrumentation.runOnMainSync { activity.finishPicking() }
             if (tree.toString() in grants.heldWrites()) grants.releaseWrite(tree.toString())
             if (tree.toString() in grants.held()) grants.release(tree.toString())
             work?.deleteRecursively()

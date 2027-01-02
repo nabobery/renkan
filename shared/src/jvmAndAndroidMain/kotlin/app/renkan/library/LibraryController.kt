@@ -19,6 +19,7 @@ import app.renkan.library.access.GrantStore
 import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
+import app.renkan.library.access.LocationTimeout
 import app.renkan.library.access.TreeAccess
 import app.renkan.library.access.TreeJournal
 import app.renkan.library.access.TreePermissions
@@ -74,6 +75,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryImportConflictException
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.LibraryReader
+import app.renkan.library.storage.ReadingLayout
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.LocalChapterImport
 import app.renkan.library.storage.LocalEditionImport
@@ -97,6 +99,7 @@ import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
 import app.renkan.source.SourceFailure
 import app.renkan.source.explanation
+import app.renkan.source.sourceProblem
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -329,6 +332,15 @@ class LibraryController internal constructor(
 
     /** Closing of the library, after which no chapter opens. Guarded by [sessions]. */
     private var shutdown: Job? = null
+
+    /** A layout asked for an edition and not saved yet, where null asks for none. */
+    private class LayoutRequest(val layout: ReadingLayout?)
+
+    /**
+     * The layouts asked for and not saved yet, by edition. A later request replaces an earlier one. Its lock is held
+     * while a request is recorded and its change queued, so changes are saved in the order they were asked for.
+     */
+    private val layoutRequests = HashMap<EditionId, LayoutRequest>()
 
     /** Changes to how the library is organized, which [editor] applies in the order they were asked for. */
     private val edits = Channel<Edit>(Channel.UNLIMITED)
@@ -652,6 +664,43 @@ class LibraryController internal constructor(
         null
     }
 
+    /**
+     * Shows [layout] for [editionId] at once and opens its chapters with it until the queued change saves it. A
+     * change that fails, or that a closing library refuses, is forgotten, and the listing that follows shows what is stored.
+     */
+    override fun setReadingLayout(editionId: EditionId, layout: ReadingLayout?) {
+        val request = LayoutRequest(layout)
+        synchronized(layoutRequests) {
+            layoutRequests[editionId] = request
+            edit(refused = { forget(editionId, request) }) { db ->
+                try {
+                    // Written while no listing is read, so every listing read before it was shown while the request was kept.
+                    listing.withLock {
+                        db.write { if (layout == null) it.clearReadingLayout(editionId) else it.setReadingLayout(editionId, layout) }
+                    }
+                } finally {
+                    forget(editionId, request)
+                }
+                null
+            }
+        }
+        if (multipleReaders) for (owner in outsideReaders()) owner.edition.update { it?.withLayoutRequest() }
+        mutableState.update { it.withLayoutRequests() }
+    }
+
+    private fun forget(editionId: EditionId, request: LayoutRequest) {
+        synchronized(layoutRequests) { if (layoutRequests[editionId] === request) layoutRequests.remove(editionId) }
+    }
+
+    private fun layoutRequest(editionId: EditionId): LayoutRequest? = synchronized(layoutRequests) { layoutRequests[editionId] }
+
+    private fun List<LibraryEdition>.withLayoutRequests(): List<LibraryEdition> = map { it.withLayoutRequest() }
+
+    private fun LibraryEdition.withLayoutRequest(): LibraryEdition = layoutRequest(id)?.let { copy(readingLayout = it.layout) } ?: this
+
+    private fun LibraryState.withLayoutRequests(): LibraryState =
+        copy(editions = editions.withLayoutRequests(), removed = removed.withLayoutRequests(), unlisted = unlisted?.withLayoutRequest())
+
     override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) = edit { db ->
         db.write { it.setBookmark(chapterId, bookmarked) }
         null
@@ -855,16 +904,19 @@ class LibraryController internal constructor(
 
     /**
      * Queues [apply], which returns what to show once it committed, or null to leave the notice as
-     * it is.
+     * it is. [refused] runs instead when the library is closing and takes no more changes.
      */
-    private fun edit(apply: suspend (LibraryDatabase) -> Outcome?) {
+    private fun edit(refused: () -> Unit = {}, apply: suspend (LibraryDatabase) -> Outcome?) {
         synchronized(admission) { unshownEdits++ }
-        queue(Edit(alone = false, apply))
+        queue(Edit(alone = false, apply, refused))
     }
 
     /** Queues an [edit] that is accepted already. Only a library that is closing refuses one, and it shows nothing more. */
     private fun queue(edit: Edit) {
-        if (edits.trySend(edit).isFailure) finish(edit)
+        if (edits.trySend(edit).isFailure) {
+            edit.refused()
+            finish(edit)
+        }
     }
 
     /**
@@ -919,7 +971,7 @@ class LibraryController internal constructor(
     }
 
     /** A queued change to how the library is organized, which runs [alone] when no action may run with it. */
-    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?)
+    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?, val refused: () -> Unit = {})
 
     /** What a change leaves shown: its [notice], and the edition it removed, which [undo] restores. */
     private class Outcome(val notice: String, val undo: EditionId? = null)
@@ -1189,7 +1241,7 @@ class LibraryController internal constructor(
         val shown = owner.listing().unlisted
         if (listed == null) {
             owner.outside = edition.id
-            owner.showOutside(edition.withAvailability())
+            owner.showOutside(edition.withAvailability().withLayoutRequest())
         } else {
             showReaders(listed)
             mutableState.update { it.showing(listed) }
@@ -1427,6 +1479,8 @@ class LibraryController internal constructor(
         /** The download of the current revision, and whether the chapter's source still lists it, or null for no source's. */
         val copy: OfflineCopy? = null,
         val listed: Boolean? = null,
+        /** The layout the person chose for the chapter's edition on this device, which comes before any other. */
+        val chosenLayout: ReadingLayout? = null,
     )
 
     /**
@@ -1435,12 +1489,21 @@ class LibraryController internal constructor(
      */
     private class CarriedLayout(val layout: Pair<ReadingMode, ReadingDirection>?, val atEnd: Boolean)
 
+    /** The layout asked for [chapterId]'s edition and not saved yet, or else the one stored for it. */
+    private fun LibraryReader.chosenLayout(chapterId: ChapterId): ReadingLayout? {
+        val edition = chapterEdition(chapterId) ?: return null
+        // A request is forgotten only once its write committed, and this read never overlaps that write.
+        layoutRequest(edition)?.let { return it.layout }
+        return readingLayout(edition)
+    }
+
     /**
      * The current revision of [chapterId], where reading starts in it, its layout, and its pages. A
      * saved place in an earlier revision carries over only to the page with the same image. A
-     * chapter opened from another one starts at its start or end in the [carried] layout instead. A
-     * chapter without a file is asked for at its source, which may first give it pages, or others
-     * than [replacing].
+     * chapter opened from another one starts at its start or end instead. It opens in the layout
+     * chosen for its edition, or else the [carried] one, or else the one saved with its place
+     * (ADR 0044). A chapter without a file is asked for at its source, which may first give it
+     * pages, or others than [replacing].
      */
     private suspend fun loadChapter(chapterId: ChapterId, carried: CarriedLayout?, replacing: ManifestRevisionId?): LoadedChapter {
         val db = database.await()
@@ -1450,6 +1513,7 @@ class LibraryController internal constructor(
                 reader.readingProgress(chapterId), revisions, reader.claimedPlace(chapterId),
                 copy = revisions.lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) },
                 listed = reader.remote.isListed(chapterId),
+                chosenLayout = reader.chosenLayout(chapterId),
             )
         }
         if (binding != null) {
@@ -1459,14 +1523,18 @@ class LibraryController internal constructor(
         }
         // New pages come from the source, and the download of the earlier ones stays as it is.
         if (replacing == null) loadDownloaded(chapterId, carried, stored)?.let { return it }
-        // A source that no longer lists the chapter is asked nothing of it, so only a complete download opens it.
-        if (stored.listed == false) throw DownloadUnavailableException()
+        if (stored.listed != null && (!stored.listed || remoteChapters == null)) {
+            throw DownloadUnavailableException(listed = stored.listed)
+        }
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
             // Read again, since opening it may have stored its pages, and may have made the claim offerable.
             val reopened = db.read { reader ->
-                StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
+                StoredChapter(
+                    reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId),
+                    chosenLayout = reader.chosenLayout(chapterId),
+                )
             }
             loadChapter(chapterId, carried, reopened, ChapterOrigin.Source) { pages }
         } catch (failure: Throwable) {
@@ -1480,15 +1548,16 @@ class LibraryController internal constructor(
     /**
      * [chapterId] read from its download of the current revision, or null when it has none that can be read now. The
      * pages it lacks come from its source while the source lists the chapter, which is checked again before each request.
-     * One the source no longer lists asks it nothing, so it opens only when every page is in the download as the store
-     * leased it.
+     * Without an available source, every page must be in the download when the store leases it.
      */
     private suspend fun loadDownloaded(chapterId: ChapterId, carried: CarriedLayout?, stored: StoredChapter): LoadedChapter? {
         val copy = stored.copy ?: return null
         val current = stored.revisions.last()
-        val listed = stored.listed != false
-        val remote = remoteChapters?.takeIf { listed }
-        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } }, wholeOnly = !listed) ?: return null
+        val remote = remoteChapters?.takeIf { stored.listed != false }
+        val pages = offline?.open(
+            copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } },
+            wholeOnly = remote == null,
+        ) ?: return null
         try {
             return loadChapter(chapterId, carried, stored, ChapterOrigin.Download(pages)) { pages }
         } catch (failure: Throwable) {
@@ -1510,10 +1579,14 @@ class LibraryController internal constructor(
         val start = if (carried == null) saved?.anchor?.let { current.carry(it, stored.revisions) } else null
         // The session checks the revision and the generation again when the person accepts.
         val claimedPlace = stored.claimedPlace?.takeIf { start == null && carried?.atEnd != true }
+        val layout = stored.chosenLayout?.let { it.mode to it.direction }
+            ?: carried?.layout
+            ?: saved?.let { it.mode to it.direction }
+            ?: (ReadingMode.Continuous to ReadingDirection.TopToBottom)
         return LoadedChapter(
             chapterId, progress.generation, current, start, open(), progress.completed,
-            mode = carried?.layout?.first ?: saved?.mode ?: ReadingMode.Continuous,
-            direction = carried?.layout?.second ?: saved?.direction ?: ReadingDirection.TopToBottom,
+            mode = layout.first,
+            direction = layout.second,
             atEnd = carried?.atEnd == true,
             origin = origin,
             claimedPlace = claimedPlace,
@@ -1885,7 +1958,8 @@ class LibraryController internal constructor(
 
     private fun showReaders(listed: Listing) {
         for (owner in outsideReaders()) {
-            owner.edition.value = listed.unlisted[owner.outside]?.withAvailability()
+            val listedEdition = listed.unlisted[owner.outside]?.withAvailability()
+            owner.edition.update { listedEdition?.withLayoutRequest() }
         }
     }
 
@@ -1908,9 +1982,9 @@ class LibraryController internal constructor(
     )
 
     private fun LibraryState.showing(listed: Listing): LibraryState = copy(
-        editions = listed.editions.withAvailability(),
-        removed = listed.removed,
-        unlisted = singleReader.edition.value,
+        editions = listed.editions.withAvailability().withLayoutRequests(),
+        removed = listed.removed.withLayoutRequests(),
+        unlisted = singleReader.edition.value?.withLayoutRequest(),
         categories = listed.categories,
         categoriesCurrent = true,
         updatingPrivacy = false,
@@ -1952,7 +2026,8 @@ class LibraryController internal constructor(
         is CategoryNameTakenException -> "A category named “${failure.name}” already exists."
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
         // Before files, since a source that did not answer fails as an IOException too.
-        is SourceFailure -> failure.problem.explanation()
+        is SourceFailure -> failure.sourceProblem().explanation()
+        is LocationTimeout -> failure.notice
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
     }
@@ -2221,6 +2296,7 @@ class LibraryController internal constructor(
             sourceId = source?.id,
             importedSource = importedSource,
             hasFile = member.hasFile,
+            readingLayout = readingLayout(edition.id),
         )
     }
 

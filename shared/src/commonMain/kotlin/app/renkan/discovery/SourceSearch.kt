@@ -1,7 +1,9 @@
 package app.renkan.discovery
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,7 +55,9 @@ class SourceSearch<S : Any, E : Any>(
     fun loadMore(source: S) = loadNext(source) { it == PageStatus.More }
 
     /** Loads the page of [source] again that failed or was stopped. */
-    fun retry(source: S) = loadNext(source) { it is PageStatus.Failed || it == PageStatus.Stopped }
+    fun retry(source: S) = loadNext(source) { status ->
+        status is PageStatus.Failed || status == PageStatus.TimedOut || status == PageStatus.Stopped || status == PageStatus.Cancelled
+    }
 
     /** Stops every load and keeps the pages that arrived. */
     fun stop() {
@@ -90,7 +94,12 @@ class SourceSearch<S : Any, E : Any>(
             } catch (failure: Exception) {
                 // A timeout inside the source is a cancellation too, but not of this load.
                 currentCoroutineContext().ensureActive()
-                publish(source, load) { it.copy(status = PageStatus.Failed(failure)) }
+                val status = when (failure) {
+                    is TimeoutCancellationException -> PageStatus.TimedOut
+                    is CancellationException -> PageStatus.Cancelled
+                    else -> PageStatus.Failed(failure)
+                }
+                publish(source, load) { it.copy(status = status) }
             }
         }
         load = PageStatus.Loading(job)
@@ -101,6 +110,7 @@ class SourceSearch<S : Any, E : Any>(
         mutableState.update { now -> now.change(source) { if (it.status === load) change(it) else it } }
 
     private fun SourceResults<S, E>.after(reply: SearchReply<E>): SourceResults<S, E> = when (reply) {
+        SearchReply.TimedOut -> copy(status = PageStatus.TimedOut)
         SearchReply.Unsupported -> copy(status = PageStatus.Unsupported)
         is SearchReply.Page -> {
             val keys = entries.mapTo(HashSet(), keyOf)

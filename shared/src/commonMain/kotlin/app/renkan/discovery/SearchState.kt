@@ -36,8 +36,14 @@ sealed interface PageStatus {
     /** The source cannot search, which says nothing about what it has. */
     data object Unsupported : PageStatus
 
-    /** Fetching it failed with [cause]. It can be retried. */
+    /** A source deadline expired. The same page can be requested again. */
+    data object TimedOut : PageStatus
+
+    /** Fetching it failed with [cause]. */
     data class Failed(val cause: Exception) : PageStatus
+
+    /** The request was cancelled independently of navigation. Only an explicit retry starts it again. */
+    data object Cancelled : PageStatus
 
     /** [SourceSearch.stop] ended the load. It can be retried. */
     data object Stopped : PageStatus
@@ -48,4 +54,5 @@ sealed interface SearchReply<out E> {
     data class Page<E>(val entries: List<E>, val hasMore: Boolean) : SearchReply<E>
 
     data object Unsupported : SearchReply<Nothing>
+    data object TimedOut : SearchReply<Nothing>
 }

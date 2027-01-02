@@ -24,12 +24,17 @@ import kotlin.time.Instant
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 
 private val writers = Any()
+
+// The library lock admits one process. Its windows share these attempts under writers while SQLite reads suspend.
+private val liveSnapshots = mutableMapOf<String, Job>()
 
 /** What a schedule keeps when it moves to another destination. Ownership of copies, results and attempts stay behind. */
 private val CONTINUED = listOf("schedule", "encrypted", "secretId", "notes", "searches", "next", "keep", "number", "success")
@@ -80,6 +85,16 @@ internal class DesktopBackups(
     }
 
     fun status(): DailyStatus? = locked { statusOfSchedule() }
+
+    suspend fun statusForCopy(waitWhileSelected: (() -> Boolean)? = null): DailyStatus? {
+        while (true) {
+            val (status, active) = locked { statusOfSchedule() to liveSnapshots[getProperty("attempt")] }
+            if (active == null) return status
+            if (waitWhileSelected == null) return null
+            active.join()
+            if (!waitWhileSelected()) return null
+        }
+    }
 
     fun report(expected: DailyStatus, result: CopyResult) = reportFailures {
         locked {
@@ -150,7 +165,7 @@ internal class DesktopBackups(
     /** Leaves the file unowned if the key needed to check an interrupted attempt is no longer available. */
     fun abandonInterruptedAttempt() = reportFailures {
         locked {
-            check(containsKey("attempt"))
+            check(containsKey("attempt") && getProperty("attempt") !in liveSnapshots)
             finish(getProperty("pendingResult")?.let(CopyResult::valueOf) ?: CopyResult.Interrupted)
         }
     }
@@ -161,30 +176,92 @@ internal class DesktopBackups(
 
     fun due(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, inMemory(snapshot), scheduled = true)
 
-    /** Writes [rows], staged by the caller, if the schedule still matches [expected]. */
-    fun due(expected: DailyStatus, now: Long, protection: CopyProtection, rows: CopyRecords, checkCapacity: () -> Unit) =
-        run(now, protection, { rows }, scheduled = true, expected = expected, checkCapacity = checkCapacity)
-
     fun manual(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, inMemory(snapshot), scheduled = false)
 
     private fun inMemory(snapshot: () -> List<BackupRow>): (CopyHeader) -> CopyRecords = { header -> files.encode(RenkanCopy(header, snapshot())) }
 
-    /** A copy outside the schedule's runs, which no schedule owns, after checking that the schedule is still [expected]. */
-    fun manual(expected: DailyStatus, now: Long, protection: CopyProtection, rows: CopyRecords, checkCapacity: () -> Unit) =
-        run(now, protection, { rows }, scheduled = false, expected = expected, checkCapacity = checkCapacity)
+    class SnapshotAttempt(val schedule: DailyStatus) {
+        val id = Uuid.random()
+    }
+
+    /**
+     * Records an attempt before reading SQLite. Only publication assigns a time and a scheduled run number.
+     * Call in the scope of one copy so waiting windows join it through release of its memory reservation.
+     */
+    suspend fun stage(expected: DailyStatus, selected: () -> Boolean, block: suspend (SnapshotAttempt) -> CopyResult): CopyResult {
+        val attempt = SnapshotAttempt(expected)
+        val key = attempt.id.toString()
+        val copy = currentCoroutineContext().job
+        var started = false
+        try {
+            val result = try {
+                started = locked {
+                    if (unfinished || !matches(expected)) return@locked false
+                    liveSnapshots[key] = copy
+                    setProperty("attempt", key)
+                    save()
+                    true
+                }
+                if (!started) return CopyResult.NotDue
+                block(attempt)
+            } catch (failure: CancellationException) {
+                runCatching { endSnapshot(attempt, CopyResult.NotDue, started) }.exceptionOrNull()?.let(failure::addSuppressed)
+                throw failure
+            } catch (failure: Exception) {
+                if (selected()) resultOf(failure) else CopyResult.NotDue
+            }
+            if (result == CopyResult.Saved || result == CopyResult.CleanupIncomplete) return result
+            return try {
+                endSnapshot(attempt, result, started)
+            } catch (failure: Exception) {
+                val reason = resultOf(failure)
+                if (selected()) reason else CopyResult.NotDue
+            }
+        } finally {
+            synchronized(writers) { liveSnapshots.remove(key) }
+        }
+    }
+
+    private fun Properties.matches(expected: DailyStatus) = expected == statusOfSchedule()?.copy(result = expected.result)
+
+    private fun endSnapshot(attempt: SnapshotAttempt, result: CopyResult, started: Boolean) = locked {
+        if (getProperty("attempt") == attempt.id.toString() && !containsKey("time")) {
+            remove("attempt")
+        } else if (started || result == CopyResult.NotDue) {
+            return@locked result
+        } else if (statusOfSchedule() != attempt.schedule) {
+            return@locked CopyResult.NotDue
+        }
+        val outcome = if (matches(attempt.schedule)) result else CopyResult.NotDue
+        if (outcome != CopyResult.NotDue) setProperty("result", outcome.name)
+        save()
+        outcome
+    }
+
+    fun publish(
+        attempt: SnapshotAttempt,
+        now: Long,
+        scheduled: Boolean,
+        protection: CopyProtection,
+        rows: CopyRecords,
+        checkCapacity: () -> Unit,
+    ) = run(now, protection, { rows }, scheduled, attempt, checkCapacity)
 
     private fun run(
         now: Long,
         protection: CopyProtection,
         records: (CopyHeader) -> CopyRecords,
         scheduled: Boolean,
-        expected: DailyStatus? = null,
+        snapshot: SnapshotAttempt? = null,
         checkCapacity: () -> Unit = {},
     ) = reportFailures {
         locked {
-            if (expected != null && expected != statusOfSchedule()?.copy(result = expected.result)) return@locked CopyResult.NotDue
             val secret = protection as? RecoverySecret
-            if (unfinished) return@locked recover(secret)
+            if (snapshot != null) {
+                if (getProperty("attempt") != snapshot.id.toString() || containsKey("time")) return@locked CopyResult.NotDue
+                remove("attempt")
+                if (unfinished || !matches(snapshot.schedule)) return@locked CopyResult.NotDue
+            } else if (unfinished) return@locked recover(secret)
             val run = if (scheduled) {
                 val due = getProperty("next")?.toLong() ?: return@locked CopyResult.NotDue
                 if (now < due) return@locked CopyResult.NotDue
@@ -210,7 +287,7 @@ internal class DesktopBackups(
                 }
                 null
             }
-            val header = CopyHeader(Uuid.random(), now, run)
+            val header = CopyHeader(snapshot?.id ?: Uuid.random(), now, run)
             val cleanup = Uuid.random()
             setProperty("cleanup", cleanup.toString())
             setProperty("attempt", header.id.toString())
@@ -244,6 +321,7 @@ internal class DesktopBackups(
     }
 
     private fun Properties.recover(secret: RecoverySecret?): CopyResult {
+        if (getProperty("attempt") in liveSnapshots) return CopyResult.NotDue
         val result = reportFailures { recoverPending(secret) }
         if (unfinished && getProperty("result") != result.name) {
             setProperty("result", result.name)

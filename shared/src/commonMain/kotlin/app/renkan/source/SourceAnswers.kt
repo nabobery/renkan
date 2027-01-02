@@ -1,5 +1,8 @@
 package app.renkan.source
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+
 /**
  * A title as its source lists it. [key] finds it again in that source and says nothing elsewhere.
  * [cover] is an address only the source can be asked for.
@@ -39,6 +42,9 @@ sealed interface SourceQuery {
     /** [filters] holds only what the person changed. */
     data class Search(val text: String, val filters: List<FilterChoice> = emptyList()) : SourceQuery
 }
+
+/** How an action ended. The specific problem or standing supplies the explanation and recovery. */
+internal enum class SourceStatus { Unsupported, Unavailable, Denied, TimedOut, Cancelled, Failed }
 
 /** Why a source did not answer, as far as that decides what the person can do about it. */
 enum class SourceProblem {
@@ -91,7 +97,38 @@ enum class SourceProblem {
 
     /** This system's key store can't be used, or there is none Renkan supports. Renkan says so itself, as for [KeyStoreLocked]. */
     KeyStoreUnavailable,
+
+    /** The host refused permission to start a source. Only the host can report this. */
+    PermissionDenied,
+
+    /** A cancelled request whose screen is still open. Never sent by an extension. */
+    Cancelled,
+
+    /** The host cannot start this source at all, regardless of the operation requested. */
+    HostUnsupported,
 }
+
+internal val SourceProblem.status: SourceStatus
+    get() = when (this) {
+        SourceProblem.Unsupported, SourceProblem.HostUnsupported, SourceProblem.RuntimeUnsupported -> SourceStatus.Unsupported
+        SourceProblem.Unavailable, SourceProblem.KeyStoreUnavailable, SourceProblem.KeyStoreLocked -> SourceStatus.Unavailable
+        SourceProblem.NotPermitted, SourceProblem.AddressRefused, SourceProblem.OriginNotApproved, SourceProblem.SignInNeeded,
+        SourceProblem.PermissionDenied, SourceProblem.KeyStoreDenied -> SourceStatus.Denied
+        SourceProblem.TimedOut -> SourceStatus.TimedOut
+        SourceProblem.Cancelled -> SourceStatus.Cancelled
+        SourceProblem.NotFound, SourceProblem.TooManyRequests, SourceProblem.ServerFailed, SourceProblem.Unreachable,
+        SourceProblem.InsecureConnection, SourceProblem.TooLarge, SourceProblem.Failed, SourceProblem.FiltersChanged -> SourceStatus.Failed
+    }
+
+/** Whether another explicit attempt here can help, including after allowing a site or signing in. */
+internal val SourceProblem.canRetry: Boolean
+    get() = when (status) {
+        SourceStatus.Unsupported -> false
+        SourceStatus.Unavailable -> this == SourceProblem.KeyStoreLocked
+        SourceStatus.Denied -> this == SourceProblem.OriginNotApproved || this == SourceProblem.SignInNeeded || this == SourceProblem.KeyStoreDenied
+        SourceStatus.TimedOut, SourceStatus.Cancelled -> true
+        SourceStatus.Failed -> this != SourceProblem.FiltersChanged
+    }
 
 /** Why the key store could not answer now. Each may pass, so none of them means there is no secret. */
 enum class KeyStoreProblem(internal val reason: String) {
@@ -120,13 +157,21 @@ val SourceProblem.keyStoreProblem: KeyStoreProblem?
 /** A failure that says why a source did not answer. */
 interface HasSourceProblem {
     val problem: SourceProblem
+    val notStarted: Boolean get() = false
 }
 
-fun Throwable.sourceProblem(): SourceProblem = (this as? HasSourceProblem)?.problem ?: SourceProblem.Failed
+fun Throwable.sourceProblem(): SourceProblem = when (this) {
+    is HasSourceProblem -> if (notStarted && problem == SourceProblem.Unsupported) SourceProblem.HostUnsupported else problem
+    is TimeoutCancellationException -> SourceProblem.TimedOut
+    is CancellationException -> SourceProblem.Cancelled
+    else -> SourceProblem.Failed
+}
 
 /** What to tell the person, who can usually try again. */
 fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.SignInNeeded -> "The source didn't accept how you're signed in to it. Change its key or sign in again under Sources."
+    SourceProblem.PermissionDenied -> "This device denied permission to start the source. Check the device's restrictions on Renkan."
+    SourceProblem.Cancelled -> "Cancelled."
     SourceProblem.NotPermitted -> "The account for this source may not open this."
     SourceProblem.NotFound -> "The source no longer has this."
     SourceProblem.TooManyRequests -> "The server has had too many requests. Wait a moment and try again."
@@ -136,6 +181,7 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.TimedOut -> "The source took too long to answer."
     SourceProblem.AddressRefused -> "The extension asked for an address that Renkan doesn't let this source use."
     SourceProblem.TooLarge -> "The source sent more than Renkan accepts."
+    SourceProblem.HostUnsupported -> "Renkan can't run this source on this device."
     SourceProblem.Unsupported -> "This source needs something Renkan doesn't support yet."
     SourceProblem.Unavailable -> "This source can't be used now. It or its extension was turned off, changed or removed, or the extension's file can't be used."
     SourceProblem.Failed -> "The extension couldn't read what the source sent."

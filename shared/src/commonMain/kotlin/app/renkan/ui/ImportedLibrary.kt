@@ -46,6 +46,15 @@ import app.renkan.source.SourceStanding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
+internal const val SOURCES_UNAVAILABLE = "Sources aren't available on this device."
+
+@Composable
+internal fun SourceAvailability(readsSources: Boolean, fromSource: Boolean, origin: ImportedOrigin?) {
+    if (!readsSources && (fromSource || origin != null && origin.sourceKey != LOCAL_FILES)) {
+        Text(SOURCES_UNAVAILABLE, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 /** Where a title from a backup came from, and whether a file or a source it was [linked] to gives it pages. */
 @Composable
 internal fun ImportedHeader(origin: ImportedOrigin, linked: Boolean) {
@@ -173,6 +182,7 @@ internal fun OutsideDialog(
                             header = { details ->
                                 Text(details.title.seriesTitle, style = MaterialTheme.typography.titleMedium)
                                 ImportedHeader(details.title.origin, linked = details.title.linked || details.title.hasFile)
+                                SourceAvailability(state.readsSources, details.title.linked, details.title.origin)
                                 TextButton(
                                     modifier = LibraryActionSize,
                                     onClick = {
@@ -197,8 +207,7 @@ internal fun OutsideDialog(
                                 details.title.seriesTitle,
                                 // Only a linked title has groups, so its source can be asked for a chapter it lists.
                                 canOpen = state.canOpen(chapter, fromSource = chapter.group != null),
-                                writable = state.writable,
-                                canRelink = state.canStartAction,
+                                state = state,
                                 library = actions,
                                 link = ChapterLink(category, state.listingVersion, chapterAgreement),
                             )
@@ -266,7 +275,7 @@ private fun <T, R> Page(
 }
 
 @Composable
-internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: LocalLibrary, done: () -> Unit) {
+internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: LocalLibrary, confirmed: () -> Unit, done: () -> Unit) {
     var impact by remember(id, delete, library) { mutableStateOf<CategoryImpact?>(null) }
     var failed by remember(id, delete, library) { mutableStateOf(false) }
     LaunchedEffect(id, delete, library) {
@@ -307,8 +316,12 @@ internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: Loca
         },
         confirmButton = {
             if (current != null && (delete || current.category.hidden)) TextButton(modifier = LibraryActionSize, onClick = {
-                library.confirmCategoryChange(current, delete)
-                done()
+                if (library is DialogActions) {
+                    library.confirmCategoryChange(current, delete, next = confirmed)
+                } else {
+                    confirmed()
+                    library.confirmCategoryChange(current, delete)
+                }
             }) { Text(action) }
         },
         dismissButton = { TextButton(modifier = LibraryActionSize, onClick = done) { Text("Cancel") } },

@@ -42,8 +42,10 @@ import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueState
 import app.renkan.library.downloads.DownloadSource
 import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequestId
+import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
@@ -116,6 +118,29 @@ class DownloadQueueScreenTest {
 
     private fun androidx.compose.ui.test.ComposeUiTest.texts(tag: String): List<List<String>> =
         onAllNodesWithTag(tag).fetchSemanticsNodes().map { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } }
+
+    @Test
+    fun storedRequestsCanBeCancelledButNotRestartedWithoutSources() = queueTest {
+        val (one, two) = chapters(source())
+        val (failed, paused) = enqueue(one, two)
+        db.write {
+            it.downloads.finish(failed.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted))
+            it.downloads.pause(paused.id, DownloadState.Queued)
+        }
+        val downloads = DownloadController(db, gateway, queue, scope, canRequest = false)
+        runComposeUiTest {
+            setContent { RenkanApp(downloads = downloads) }
+            onNodeWithContentDescription("Download queue").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 2 }
+            onNodeWithText("Resume all").assertDoesNotExist()
+            onNodeWithText("Sources aren't available on this device.").assertIsDisplayed()
+            val row = downloads.state.value.rows.first { it.id == failed.id }
+            onNodeWithContentDescription("More actions for ${row.title}, ${row.chapter} from ${row.source.name}").performClick()
+            onNodeWithText("Retry").assertDoesNotExist()
+            onNodeWithText("Cancel").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.singleOrNull()?.id == paused.id }
+        }
+    }
 
     @Test
     fun notificationSettingsFollowTheStatusWithoutBlockingTheQueue() = queueTest {
@@ -343,7 +368,8 @@ class DownloadQueueScreenTest {
         queue.state.first { it.stopped == reason && it.running == null }
         runComposeUiTest {
             setContent { DownloadQueueScreen(downloads, onBack = {}) }
-            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            // A queue stopped for its device tries again once it is asked to check the device, as its start may ask after the stop.
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.let { it.rows.size == 1 && it.stopped == reason } }
             onNodeWithText(message).assertExists()
         }
     }

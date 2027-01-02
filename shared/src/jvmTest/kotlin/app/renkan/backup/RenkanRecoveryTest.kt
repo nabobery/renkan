@@ -79,6 +79,42 @@ class RenkanRecoveryTest {
     }
 
     @Test
+    fun aBadFinalChunkNeitherOffersAPartialCopyNorCommitsEarlierRows() = libraryTest { path ->
+        val folder = Files.createDirectory(Path.of(path).resolveSibling("copies"))
+        val limits = recoveryLimits.copy(snapshot = SnapshotLimits(500, 100_000))
+        val writer = DesktopBackups(folder.resolveSibling("state"), folder, limits)
+        val key = RecoverySecret.generate()
+        val rows = List(10) { BackupRow(BackupTable.Series, listOf("s$it", "t".repeat(8000), null)) }
+        assertEquals(CopyResult.Saved, writer.manual(0, key) { rows })
+        val copy = writer.discover(key).manual.single()
+        val bytes = Files.readAllBytes(copy.path)
+        val damaged = bytes.copyOf().apply { this[lastIndex]++ }
+        Files.write(copy.path, damaged)
+        val scan = writer.discover(key)
+        assertTrue(scan.manual.isEmpty())
+        assertEquals(CopyProblem.Locked, scan.problems[copy.path])
+        withLibrary(path) { db ->
+            fun damagePrivateCopy(staged: Boolean) {
+                if (staged) {
+                    val file = Files.list(writer.staging).use { it.toList().single() }
+                    Files.write(file, damaged)
+                }
+            }
+            for (privateCopy in listOf(false, true)) {
+                if (privateCopy) Files.write(copy.path, bytes)
+                assertFailsWith<CopyAuthenticationFailed> {
+                    writer.recover(db, copy, "attempt", key, ImportFixture.at, ::damagePrivateCopy)
+                }
+                assertTrue(db.backupSnapshot(limits.snapshot).isEmpty())
+                assertEquals(null, db.recoveryResult(RecoveryAttempt("attempt", Sha256(copy.digest))))
+                assertEquals(0L, Files.list(writer.staging).use { it.count() })
+            }
+            assertEquals(RecoveryResult.Applied, writer.recover(db, copy, "attempt", key, ImportFixture.at))
+            assertEquals(rows, db.backupSnapshot(limits.snapshot))
+        }
+    }
+
+    @Test
     fun aNonRegularReplacementIsRejectedBeforeOpeningIt() = libraryTest { path ->
         val folder = Files.createDirectory(Path.of(path).resolveSibling("copies"))
         val writer = DesktopBackups(folder.resolveSibling("state"), folder, recoveryLimits)

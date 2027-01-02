@@ -6,8 +6,12 @@ import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
 import app.renkan.activation.PackageFiles
 import app.renkan.activation.isIsolatedProcess
+import app.renkan.backup.AndroidScheduleCapacity
 import app.renkan.backup.BackupController
+import app.renkan.backup.BackupTreePicker
 import app.renkan.backup.BackupWindows
+import app.renkan.backup.ScheduledBackups
+import app.renkan.backup.androidScheduledBackups
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
@@ -45,7 +49,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -77,6 +83,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
     lateinit var backups: BackupController
         private set
     lateinit var backupWindows: BackupWindows
+        private set
+
+    /** Daily copies to a chosen folder, or null while Android has no measured [AndroidScheduleCapacity]. */
+    var schedule: ScheduledBackups? = null
         private set
     lateinit var repositories: RepositoryController
         private set
@@ -144,6 +154,9 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         // Each activity chooses with its own picker, so there is none for the whole app.
         backups = BackupController({ null }, File(data, "backups").toPath(), library.state, available, scope)
         backupWindows = BackupWindows(backups)
+        schedule = androidScheduledBackups(
+            this, library, backups, scope, visibility.anyShown, BackupTreePicker { picker.pickBackupTree() }, AndroidScheduleCapacity.measured,
+        )
         repositories = RepositoryController(library::openDatabase, scope, library.packageFormat.host, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
             database = library::openDatabase,
@@ -191,11 +204,16 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
 
 internal class DownloadVisibility(private val execution: DownloadExecution = DownloadExecution()) {
     private var shownActivities = 0
+    private val shownAny = MutableStateFlow(false)
     val mayRun = execution.mayRun
     var onShown by execution::onShown
 
+    /** Whether any activity is started, apart from the jobs that also let downloads run. */
+    val anyShown: StateFlow<Boolean> = shownAny.asStateFlow()
+
     fun shown(shown: Boolean) {
         shownActivities = if (shown) shownActivities + 1 else (shownActivities - 1).coerceAtLeast(0)
+        shownAny.value = shownActivities > 0
         execution.shown(shownActivities > 0)
     }
 }

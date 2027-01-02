@@ -2,7 +2,6 @@ package app.renkan.backup
 
 import app.renkan.library.index.BlockingCalls
 import java.io.FileNotFoundException
-import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.DigestInputStream
@@ -11,16 +10,40 @@ import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
 internal interface TreeDocuments {
+    /** Whether this provider can ever report the free space a copy needs. Without it, no copy is written there. */
+    val supportsCopies: Boolean
+
     fun available(): Long?
+    /** Return all entries, including directories. Throw on incomplete results and refuse counts above [limit] with [CopyResult.TooLarge]. */
     fun children(limit: Int): Map<String, String>
     fun create(name: String): String
     fun output(id: String): OutputStream
     fun input(id: String): InputStream
-    fun deleteIfUnchanged(id: String, digest: String): Boolean
 }
+
+/** Thrown by [TreeDocuments] when the provider says the folder itself no longer exists, not that it is out of reach for now. */
+internal class FolderGone : Exception()
 
 internal data class TreeCopy(val tree: String, val id: String, val header: CopyHeader, val digest: String)
 internal class TreeScan(val scheduled: Map<Uuid, List<TreeCopy>>, val manual: List<TreeCopy>, val problems: Map<String, CopyProblem>)
+
+/** How full a folder is. [Unsupported] when its provider can't report free space, so it takes no copy at all. */
+internal enum class TreeRoom { Available, OneLeft, Blocked, Unknown, Unsupported }
+
+internal class TreeListing(private val entries: Map<String, String>, limit: Int) {
+    val room = when {
+        entries.size >= limit -> TreeRoom.Blocked
+        entries.size == limit - 1 -> TreeRoom.OneLeft
+        else -> TreeRoom.Available
+    }
+
+    val copyIds get() = entries.filterValues { it.endsWith(".rkn", ignoreCase = true) }.keys
+
+    fun requireRoom(): Set<String> {
+        if (room == TreeRoom.Blocked) throw CopyRefused(CopyResult.TooLarge)
+        return entries.keys
+    }
+}
 
 internal class TreeFolder(
     private val tree: String,
@@ -31,13 +54,22 @@ internal class TreeFolder(
 ) {
     private val files = RenkanFiles(capacity.limits)
 
-    fun requireSpace() = requireSpace(documents.available(), capacity.writeBytes)
+    val supportsCopies get() = documents.supportsCopies
 
-    fun write(copy: RenkanCopy, record: (TreeCopy) -> Unit): TreeCopy {
-        val existing = documents.children(capacity.maxFiles)
-        if (existing.size >= capacity.maxFiles) throw CopyRefused(CopyResult.TooLarge)
+    fun requireSpace() {
+        if (!documents.supportsCopies) throw CopyRefused(CopyResult.FolderUnsupported)
+        requireSpace(documents.available(), capacity.writeBytes)
+    }
+
+    fun listing() = TreeListing(documents.children(capacity.maxFiles), capacity.maxFiles)
+
+    /** Calls [begin] before the last checks and [creating] just before the document is created, which may leave it behind. */
+    fun write(copy: RenkanCopy, begin: () -> Unit, creating: () -> Unit = {}, record: (TreeCopy) -> Unit): TreeCopy {
+        val existing = listing().requireRoom()
+        begin()
         requireSpace()
         calls.checkpoint()
+        creating()
         val id = documents.create("renkan-${copy.header.id}.rkn")
         valid(id.isNotBlank() && id !in existing)
         val digest = MessageDigest.getInstance("SHA-256")
@@ -51,7 +83,7 @@ internal class TreeFolder(
         return expected
     }
 
-    fun children() = documents.children(capacity.maxFiles).filterValues { it.endsWith(".rkn", ignoreCase = true) }.keys
+    fun children() = listing().copyIds
 
     private fun read(id: String): Pair<TreeCopy, RenkanCopy> {
         calls.checkpoint()
@@ -82,11 +114,6 @@ internal class TreeFolder(
         false
     } catch (_: FileNotFoundException) {
         false
-    }
-
-    fun remove(copy: TreeCopy): Boolean {
-        calls.checkpoint()
-        return documents.deleteIfUnchanged(copy.id, copy.digest)
     }
 
     fun scan(): TreeScan {

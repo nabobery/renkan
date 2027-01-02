@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The storage is built: the table, reading, setting and clearing a layout, and its place among the device-only tables. Opening a chapter with the stored layout, and the controls that set and reset it, are not built yet.
+Accepted. Built: the table, reading, setting and clearing a layout, its place among the device-only tables, opening a chapter with it, and the controls on a title's page that set and reset it.
 
 ## Context
 
@@ -39,7 +39,7 @@ Resetting a title's layout clears its row. It doesn't rewrite chapter history or
 
 ### Which layout a chapter opens with
 
-When a chapter opens, a later change chooses its layout in this order:
+When a chapter opens, its layout comes from the first of these that it has:
 
 1. The edition's chosen layout, when it has one.
 2. The layout carried from the chapter the person was just reading, when they move on to the next chapter.
@@ -48,9 +48,22 @@ When a chapter opens, a later change chooses its layout in this order:
 
 Choosing a layout for an edition, or clearing it, only changes the row. It never writes progress, so a chapter's position and furthest point stay until the person reads it again.
 
+`LibraryController` reads the chosen layout in the same read as the chapter's progress and revisions, and gives it to the reader session when the session is made. It doesn't call `setLayout`, so opening a chapter in the chosen layout writes no position, history or furthest point. A chapter keeps opening at its own saved place, or at the start or end of the chapter it was opened from, whatever its layout. The same rule applies to the next and previous chapter, to reading new pages from a source, and after a chapter starts over or the library restarts. A chapter that is already open keeps its layout when the person chooses or resets the edition's.
+
+### Where the person chooses it
+
+`LibraryEdition.readingLayout` shows the chosen layout, and `LocalLibrary.setReadingLayout(editionId, layout)` sets it, or resets it with null. It is queued like the library's other changes, such as favorites. `LibraryController` keeps the layout asked for, per edition and in memory, until its write ends: the listing shows it at once, and a chapter of that edition opens with it even while earlier changes hold the queue. A write that fails, or that a closing library refuses, is forgotten, and the listing that follows shows the stored layout again. Recording a request and queueing its write happen together, so writes are saved in the order they were asked for. The write holds the lock under which a listing is read and shown, so no listing read before the write is shown after its request is forgotten.
+
+A title's **More actions** menu has **Layout for this title…**, beside **Categories…**. It opens a dialog that says how the title's chapters open, with the reader's choices: Continuous, Single page or Two pages, then a reading direction for the paged modes, **Reset layout** and **Done**. Each choice applies at once and builds on the layout the listing shows, so a choice made after closing the dialog or leaving the title still builds on one that waits to be saved. Choosing a paged mode for a title without a layout starts it right to left, as the reader's sheet does. Each choice is a chip that takes focus and activates with Enter or Space. The menu item is disabled while the library can't be written. A dialog keeps the chapter list where it was on a small screen.
+
+The reader's **Reading mode** sheet stays as it was: it changes only the chapter being read, and the next chapter carries that choice only when the title has no layout of its own. Setting a title's layout is a choice about the title, so it lives with the title, and the sheet keeps one meaning.
+
 ## Consequences
 
 - A title can remember "right to left, two pages" without the person choosing it in each chapter.
 - A person who moves to another device chooses each title's layout again.
 - Deleting editions later would need to clear their layouts first, as it would their download rules and refresh choices.
-- Applying the layout when a chapter opens waits for the change to `LibraryController` that is in progress.
+- A chapter of a title with a layout opens in it even when it was last read in another one. The layout saved with its place stays, and it comes back if the person resets the title's layout.
+- While a title has a layout, a layout chosen in the reader lasts only for the chapter being read; the next chapter opens in the title's layout again.
+- Editions outside the library, such as a title from a source that was never added, have no page to choose a layout on. One they were given before they were removed still applies.
+- A backup, Renkan's copies, an export or a merge never carry or change it. The storage tests check this for each of them, and no backup or export code reads the table or `LibraryEdition`.

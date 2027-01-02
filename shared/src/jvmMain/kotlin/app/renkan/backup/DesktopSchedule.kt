@@ -75,7 +75,7 @@ internal class DesktopSchedule(
         var leased = false
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
-                writer.status() ?: return@withContext CopyResult.NotDue
+                writer.statusForCopy() ?: return@withContext CopyResult.NotDue
             } catch (failure: Exception) {
                 return@withContext writer.resultOf(failure)
             }
@@ -94,16 +94,21 @@ internal class DesktopSchedule(
      * a failure. An unfinished copy is checked instead. [report] is called as in [onForeground]. Nothing is done while
      * [selected] says the saved settings no longer name this schedule, as when another window moved or turned it off.
      */
-    suspend fun backUpNow(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
+    suspend fun backUpNow(
+        database: LibraryDatabase,
+        selected: () -> Boolean = this.selected,
+        report: (CopyResult) -> Unit = {},
+    ): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
         if (!withContext(Dispatchers.IO) { selected() }) return CopyResult.NotDue
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
-                writer.status() ?: return@withContext CopyResult.NotDue
+                writer.statusForCopy { !closed.isCompleted && selected() } ?: return@withContext CopyResult.NotDue
             } catch (failure: Exception) {
                 return@withContext writer.resultOf(failure)
             }
-            copy(database, schedule, scheduled = false)
+            if (closed.isCompleted) return@withContext CopyResult.NotDue
+            copy(database, schedule, scheduled = false, selected)
         }
         if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
         result
@@ -113,7 +118,13 @@ internal class DesktopSchedule(
      * Writes and checks one copy of [schedule], within the heap and free space a copy needs. A copy that fails before
      * writing is reported only while [selected] says the saved settings still name this schedule, paused or not.
      */
-    private suspend fun copy(database: LibraryDatabase, schedule: DailyStatus, scheduled: Boolean, leased: () -> Unit = {}): CopyResult = try {
+    private suspend fun copy(
+        database: LibraryDatabase,
+        schedule: DailyStatus,
+        scheduled: Boolean,
+        selected: () -> Boolean = this.selected,
+        leased: () -> Unit = {},
+    ): CopyResult = try {
         capacity.reserved(memory) {
             leased()
             if (schedule.unfinished) return@reserved writer.reconcile(secret())
@@ -125,15 +136,15 @@ internal class DesktopSchedule(
             checkSpace(folder, 1)
             checkSpace(writer.staging, 1)
             val context = currentCoroutineContext()
-            StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
-                if (!(if (scheduled) owned() else selected())) return@reserved CopyResult.NotDue
-                // Read-back holds an encrypted copy in memory, so a larger one is refused before anything is written.
-                if (protection is RecoverySecret && copyBytes(rows, scheduled) > capacity.limits.encryptedTotal) throw CopyRefused(CopyResult.TooLarge)
-                val check = {
-                    context.ensureActive()
-                    checkSpace(folder, capacity.writeBytes(rows))
+            writer.stage(schedule, selected) { attempt ->
+                StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
+                    if (!(if (scheduled) owned() else selected())) return@stage CopyResult.NotDue
+                    if (protection is RecoverySecret && copyBytes(rows, scheduled) > capacity.limits.encryptedTotal) throw CopyRefused(CopyResult.TooLarge)
+                    writer.publish(attempt, now(), scheduled, protection, rows) {
+                        context.ensureActive()
+                        checkSpace(folder, capacity.writeBytes(rows, scheduled))
+                    }
                 }
-                if (scheduled) writer.due(schedule, now(), protection, rows, check) else writer.manual(schedule, now(), protection, rows, check)
             }
         }
     } catch (failure: Exception) {

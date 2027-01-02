@@ -2,6 +2,7 @@ package app.renkan.library
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import app.renkan.activation.PackageApproval
@@ -56,6 +57,7 @@ import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.rows
 import app.renkan.library.storage.withRawConnection
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -64,10 +66,13 @@ import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -323,7 +328,7 @@ class LibraryControllerTest {
     private class PausableDispatcher : CoroutineDispatcher() {
         @Volatile
         var paused = false
-        private val held = ConcurrentLinkedQueue<Pair<CoroutineContext, Runnable>>()
+        private val held = LinkedBlockingQueue<Pair<CoroutineContext, Runnable>>()
 
         override fun dispatch(context: CoroutineContext, block: Runnable) {
             if (paused) held += context to block else Dispatchers.Default.dispatch(context, block)
@@ -337,6 +342,11 @@ class LibraryControllerTest {
             }
         }
 
+        /** Guards [running], which is true while [runUntil] runs a held coroutine. */
+        private val lock = ReentrantLock()
+        private val ran = lock.newCondition()
+        private var running = false
+
         /**
          * Runs held coroutines one at a time on the calling thread until [controller] shows a state
          * that satisfies [predicate], and returns it. Nothing held runs after that state is shown.
@@ -346,12 +356,31 @@ class LibraryControllerTest {
             while (true) {
                 val state = controller.state.value
                 if (predicate(state)) return state
-                val (_, block) = held.poll() ?: run {
-                    check(System.nanoTime() < deadline) { "Never showed the expected state: $state" }
-                    Thread.sleep(1)
-                    return@run null
-                } ?: continue
-                block.run()
+                check(System.nanoTime() < deadline) { "Never showed the expected state: $state" }
+                // Work that finished elsewhere may show the state without dispatching here, so the wait is short.
+                val (_, block) = held.poll(1, MILLISECONDS) ?: continue
+                lock.withLock { running = true }
+                try {
+                    block.run()
+                } finally {
+                    lock.withLock {
+                        running = false
+                        ran.signalAll()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Waits, on the library's thread as a transaction begins, until the coroutine [runUntil] runs has suspended. A
+         * transaction that ended before its caller suspended would hand its result back without a dispatch, and the
+         * caller would go on within the same run, past the states [runUntil] stops at.
+         */
+        fun awaitHeldSuspended() = lock.withLock {
+            var left = 10_000_000_000L
+            while (running) {
+                check(left > 0) { "A held coroutine ran on while the library waited for it." }
+                left = ran.awaitNanos(left)
             }
         }
     }
@@ -2237,6 +2266,39 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun anEditAcceptedWhileAnUnstoppableOpenIsPendingIsSavedBeforeClosingEnds() = library {
+        val opening = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // The file opens on a thread that cancelling does not stop, as a real open does.
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                opening.countDown()
+                check(release.await(10, SECONDS))
+                return BundledSQLiteDriver().open(fileName)
+            }
+        }
+        val controller = open(database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
+        try {
+            check(opening.await(10, SECONDS))
+            controller.createCategory("Later")
+            val closing = controller.closeInBackground()
+            // Closing takes no more changes just before it waits for the queued ones.
+            val edits = controller.privateField("edits") as Channel<*>
+            withTimeout(5_000) { until { edits.isClosedForSend } }
+            assertNull(withTimeoutOrNull(300) { closing.join() }, "Closing ended while the database was still opening")
+            release.countDown()
+            withTimeout(5_000) { closing.join() }
+
+            assertFalse(closing.isCancelled)
+            val names = withLibrary(databasePath) { db -> db.read { reader -> reader.categories().map { it.name } } }
+            assertEquals(listOf("Later"), names)
+        } finally {
+            release.countDown()
+            controller.close()
+        }
+    }
+
+    @Test
     fun aLibraryWhoseScopeIsAlreadyCancelledDoesNotLeaveCallersWaitingForItsDatabase() = library {
         val opens = AtomicInteger()
         val cancelled = CoroutineScope(SupervisorJob().apply { cancel() })
@@ -2367,9 +2429,20 @@ class LibraryControllerTest {
     fun actionsStayUnavailableFromAcceptingRemovalsAndRestoresUntilTheLastOneIsShownEvenWhenOneFails() = library {
         val dispatcher = PausableDispatcher()
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                val connection = BundledSQLiteDriver().open(fileName)
+                return object : SQLiteConnection by connection {
+                    override fun prepare(sql: String): SQLiteStatement {
+                        if (sql.startsWith("BEGIN")) dispatcher.awaitHeldSuspended()
+                        return connection.prepare(sql)
+                    }
+                }
+            }
+        }
         try {
             picker.choose(series(), archive("Other/Ch. 9.cbz", "9"))
-            val controller = open(scope = scope)
+            val controller = open(scope = scope, database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
             controller.run { addFolder() }
             val (series, other) = controller.run { addFile() }.editions
             val asked = picker.asked.toList()
@@ -2565,7 +2638,7 @@ class LibraryControllerTest {
             controller.linkFile(linked, hiddenCategory = null, seeded.listingVersion, Agreement())
             controller.state.first { it.notice == "Linked 1 chapter." }
             val linkedListing = controller.state.first { it.notice == "Linked 1 chapter." && it.activity == null }.listingVersion
-            rawExecute(databasePath, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${linked.id.value}', 1700000000000)")
+            controller.rawExecuteBetweenTransactions(databasePath, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${linked.id.value}', 1700000000000)")
             controller.retryListing()
 
             // The listing that read the row, not the one the link left.
@@ -2577,11 +2650,11 @@ class LibraryControllerTest {
             val linkedEntry = before.history.single { it.chapterId == linked.id }
             assertTrue(!linkedEntry.fromBackup && !linkedEntry.disconnected)
 
-            rawExecute(databasePath, "ALTER TABLE reading_history RENAME TO history_away")
+            controller.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE reading_history RENAME TO history_away")
             controller.hideCategory(before.categories.single { it.name == "Reading" }.id)
             val after = controller.awaitState { it.listingVersion >= before.listingVersion + 2 }
             assertTrue(!after.categoriesCurrent && after.history.isEmpty() && after.editions.isEmpty())
-            rawExecute(databasePath, "ALTER TABLE history_away RENAME TO reading_history")
+            controller.rawExecuteBetweenTransactions(databasePath, "ALTER TABLE history_away RENAME TO reading_history")
             controller.retryListing()
             val refreshed = controller.awaitState { it.categoriesCurrent }
             assertTrue(refreshed.historyFor(false).isEmpty())

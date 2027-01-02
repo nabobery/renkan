@@ -15,6 +15,7 @@ import app.renkan.source.AccountChangedException
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourcePreemptedException
 import app.renkan.source.SourceProblem
+import app.renkan.source.sourceProblem
 import java.io.IOException
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -275,7 +276,7 @@ class LibraryRefresh(
                 RefreshOutcome.ListingRefused
             } catch (failure: SourceFailure) {
                 notStarted = failure.notStarted
-                outcomeOf(library, failure.problem, edition)
+                outcomeOf(library, failure.sourceProblem(), edition)
             } catch (_: IOException) {
                 RefreshOutcome.SourceFailed
             }
@@ -288,7 +289,8 @@ class LibraryRefresh(
         SourceProblem.SignInNeeded -> RefreshOutcome.SignInNeeded
         SourceProblem.OriginNotApproved -> RefreshOutcome.SiteNotApproved
         SourceProblem.RuntimeUnsupported -> RefreshOutcome.RuntimeUnsupported
-        SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable -> RefreshOutcome.SourceUnavailable
+        SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable,
+        SourceProblem.HostUnsupported, SourceProblem.PermissionDenied -> RefreshOutcome.SourceUnavailable
         SourceProblem.Unavailable -> library.read { reader ->
             val instance = reader.remote.remoteEdition(edition)?.sourceId?.let(reader.remote::source)
             if (instance?.enabled == false) RefreshOutcome.SourceTurnedOff else RefreshOutcome.SourceUnavailable

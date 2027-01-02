@@ -41,6 +41,27 @@ class DownloadVisibilityTest {
     }
 
     @Test
+    fun backupsSeeOnlyWhetherAnActivityIsShownAcrossRecreation() {
+        val execution = DownloadExecution()
+        val visibility = DownloadVisibility(execution)
+        assertFalse(visibility.anyShown is MutableStateFlow<*>)
+        assertFalse(visibility.anyShown.value)
+        visibility.shown(true)
+        assertTrue(visibility.anyShown.value)
+        // A rotation stops the old activity before the new one starts.
+        visibility.shown(false)
+        assertFalse(visibility.anyShown.value)
+        visibility.shown(true)
+        visibility.shown(true)
+        visibility.shown(false)
+        assertTrue(visibility.anyShown.value)
+        visibility.shown(false)
+        visibility.shown(false)
+        assertFalse(visibility.anyShown.value)
+        assertFalse(execution.mayRun.value)
+    }
+
+    @Test
     fun anExtraStopCannotHideTheNextActivityOrExposeMutableState() {
         val visibility = DownloadVisibility()
         assertFalse(visibility.mayRun is MutableStateFlow<*>)

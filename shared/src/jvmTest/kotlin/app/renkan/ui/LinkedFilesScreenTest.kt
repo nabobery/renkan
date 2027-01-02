@@ -240,7 +240,7 @@ class LinkedFilesScreenTest {
             runComposeUiTest {
                 setContent {
                     RenkanTheme(darkTheme = false) {
-                        Chapter(chapter, "Member title", false, true, true, library, link.value)
+                        Chapter(chapter, "Member title", false, listed, library, link.value)
                     }
                 }
                 onNodeWithContentDescription("More actions for ${chapter.title} in Member title").performClick()
