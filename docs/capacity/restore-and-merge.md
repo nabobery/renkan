@@ -421,7 +421,7 @@ The merge share held at most 28.0 MiB in every merge, the same as before.
 What the caps rest on:
 
 - **Fresh restores.** At 20,000 chapters, quiet restores wrote in 1,586–2,318 ms. A category save asked for during the write waited 2,224–3,171 ms, and the first listing took at most 869 ms. The write misses 2 s in three shapes and the category save in all four, so 20,000 chapters does not pass 2 s for every group. Every figure stays under the fresh restore's 5 s target. At 10,000 chapters every restore gate holds, with writes of 786–1,146 ms and category saves of at most 1,637 ms.
-- **Merges.** At 15,000 chapters, quiet merges wrote in 1,602–1,789 ms, and the reading-place save returned in 1,612–1,800 ms. Every gate holds. At 20,000 chapters, every shape missed 2 s, with writes of 2,082–2,433 ms and reading-place saves of 2,090–2,443 ms. A merge's reading-place save returned 6–21 ms after its write.
+- **Merges.** At 15,000 chapters, quiet merges in batch F wrote in 1,602–1,789 ms, and the reading-place save returned in 1,612–1,800 ms. Every gate holds. At 20,000 chapters, every shape missed 2 s, with writes of 2,082–2,433 ms and reading-place saves of 2,090–2,443 ms. A merge's reading-place save returned 6–21 ms after its write.
 - **Statement reuse.** Against the December batches, a 20,000 chapter write fell from 3,701–5,006 ms to 1,586–2,318 ms for a restore, and from 4,245–5,620 ms to 2,082–2,433 ms for a merge.
 - **Memory.** The highest readings were 23.9 MiB of Java heap, 20.0 MiB of native memory and 125 MiB of PSS, all in 20,000 chapter merges. December's highest were 23.8, 20.6 and 122 MiB.
 - **Margin.** A 15,000 chapter merge keeps 10% of its 2 s, and 7% in [batch G](#in-the-foreground-with-the-screen-on), with Renkan in front. On a busy phone, as in A and B, merges of 5,000 chapters already took up to 4,678 ms. The cap holds on a quiet phone only, as every measured cap here does.
@@ -503,7 +503,7 @@ On the desktop:
 
 On the phone, after statement reuse, in the quiet batches:
 
-- Every 1,000, 5,000 and 10,000 chapter restore and merge passed every defined gate, in all four shapes, and so did every 15,000 chapter merge. A 15,000 chapter merge wrote in at most 1,789 ms, and a reader's save asked for during it returned in at most 1,800 ms.
+- Every 1,000, 5,000 and 10,000 chapter restore and merge passed every defined gate, in all four shapes, and so did every 15,000 chapter merge. A 15,000 chapter merge wrote in at most 1,843 ms, and a reader's save asked for during it returned in at most 1,852 ms, both in batch G, under 2 s. Batch F's figures were 1,789 and 1,800 ms.
 - At 20,000 chapters, every restore and merge completed, and every one missed a 2 s gate: restores wrote in 1,586–2,318 ms and their category saves waited up to 3,171 ms, and merges wrote in 2,082–2,433 ms. Everything else held its gate.
 - Preparing the chapter inserts took at most 0.02% of a 20,000 chapter write in the profiled runs, down from 31–38%.
 - On a busy phone, with the screen on, runs of every size were up to 14 times slower. Those batches are reported but set no cap.

@@ -14,8 +14,9 @@ internal const val ANDROID_RESTORE_CHAPTER_CAP = 20_000
 
 /**
  * The most chapters a backup merged into an Android library may hold, where a reader's save waits behind the write and
- * the 2 s target holds. On the one phone measured, every quiet merge of 15,000 chapters wrote, and answered a reader's
- * save asked for during it, within 1.8 s, and every one of 20,000 missed 2 s.
+ * the 2 s target holds. On the one phone measured, every quiet merge of 15,000 chapters, with the screen off or with the
+ * harness in front, wrote and answered a reader's save asked for during it in at most 1,852 ms, and every one of
+ * 20,000 missed 2 s.
  */
 internal const val ANDROID_MERGE_CHAPTER_CAP = 15_000
 
@@ -28,6 +29,7 @@ internal const val ANDROID_WRITE_SPACE = 32L * 1024 * 1024 * 5 / 4 + 32L * 1024 
 /**
  * The native memory a restore or merge needs beside its heap budget. The phone's process held 12–14 MiB of native
  * memory once started and peaked at 20.6 MiB in a restore or merge, and at 30 MiB in a preview the limits refused.
+ * With the harness in front it held 26 MiB once started and grew at most 20.7 MiB above that.
  */
 internal const val ANDROID_NATIVE_RESERVE = 32L * 1024 * 1024
 
