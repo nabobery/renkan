@@ -184,6 +184,7 @@ static bool lowerToken(const std::filesystem::path& jvmPath, bool loadJvm, HMODU
     // registryRead then exists before the close, and the close and the scan after it cover them all.
     gate.reverted = RevertToSelf();
     report += "lowered revert=" + std::string(gate.reverted ? "ok" : "win" + std::to_string(GetLastError())) + "\n";
+    report += "lowered other threads=" + lower::otherThreads() + "\n";
     report += "lowered " + lower::closeKeys(gate.closed);
     report += "lowered held after close=" + lower::held(held) + "\n";
     report += lower::evidence("lowered after", id);
