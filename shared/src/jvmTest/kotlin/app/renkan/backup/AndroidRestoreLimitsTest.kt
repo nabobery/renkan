@@ -16,9 +16,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
@@ -126,14 +128,15 @@ class AndroidRestoreLimitsTest {
 
     @Test
     fun theLimitsAreTheOnesThePhoneMeasurementsSupport() {
-        assertEquals(1_000, ANDROID_CHAPTER_CAP)
+        assertEquals(20_000, ANDROID_RESTORE_CHAPTER_CAP)
+        assertEquals(15_000, ANDROID_MERGE_CHAPTER_CAP)
         assertEquals(72 * MIB, ANDROID_WRITE_SPACE)
         assertEquals(32 * MIB, ANDROID_NATIVE_RESERVE)
     }
 
     @Test
-    fun aBackupAtTheChapterCapIsRestoredWithExactlyTheRoomItNeeds() = phone {
-        val (w, shown) = chosen(proto(chaptersOf(ANDROID_CHAPTER_CAP)))
+    fun aBackupAtTheRestoreCapIsRestoredWithExactlyTheRoomItNeeds() = phone {
+        val (w, shown) = chosen(proto(chaptersOf(ANDROID_RESTORE_CHAPTER_CAP)))
         assertIs<BackupState.Shown>(shown.state)
         w.actions(w.frame.first { it.canReview }).review()
         val reviewed = w.frame.first { it.step == RestoreStep.Confirm || it.step == RestoreStep.Refused }
@@ -144,10 +147,10 @@ class AndroidRestoreLimitsTest {
     }
 
     @Test
-    fun aBackupPastTheChapterCapIsRefusedBeforeAnythingIsWritten() {
+    fun aBackupPastTheRestoreCapIsRefusedBeforeAnythingIsWritten() {
         for (before in listOf(null, content)) phone(before = before) { path ->
             val rows = libraryRows(path)
-            val (w, refused) = chosen(proto(chaptersOf(ANDROID_CHAPTER_CAP + 1)))
+            val (w, refused) = chosen(proto(chaptersOf(ANDROID_RESTORE_CHAPTER_CAP + 1)))
             assertEquals(RestoreStep.Refused, refused.step, "with content: ${before != null}")
             assertEquals(BackupState.Idle(PreviewProblem.TooLarge), refused.state)
             w.current().end()
@@ -247,6 +250,50 @@ class AndroidRestoreLimitsTest {
     }
 
     @Test
+    fun aBackupAtTheMergeCapIsMerged() = phone(before = content) {
+        val (w, _) = chosen(proto(chaptersOf(ANDROID_MERGE_CHAPTER_CAP)))
+        val prior = w.status.value
+        w.asked()
+        w.answerCollection(1)
+        w.merge.compare()
+        w.compared()
+        w.merge.review()
+        w.merging { it.step == MergeStep.Confirm }
+        w.merge.confirm()
+        assertTrue(assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported && it !== prior }).isMerge)
+        assertEquals(2, receipts())
+    }
+
+    @Test
+    fun aBackupPastTheMergeCapIsRestoredIntoAnEmptyLibraryButNotMerged() {
+        val bytes = proto(chaptersOf(ANDROID_MERGE_CHAPTER_CAP + 1))
+        phone {
+            val (w, shown) = chosen(bytes)
+            assertIs<BackupState.Shown>(shown.state)
+            w.review().confirm()
+            assertEquals(false, assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported }).isMerge)
+        }
+        phone(before = content) { path ->
+            val rows = libraryRows(path)
+            val (w, _) = chosen(bytes)
+            w.asked()
+            w.answerCollection(1)
+            driver.seesMerges = true
+            val begun = AtomicInteger()
+            driver.beforeBegin = { begun.incrementAndGet() }
+            w.merge.compare()
+            assertEquals(MergeProblem.TooLarge, w.refused())
+            // The size alone refuses it, before the comparison reads the library or a write begins.
+            assertEquals(0 to 0, begun.get() to driver.writes, "transactions begun and merges attempted")
+            driver.beforeBegin = {}
+            w.close()
+            w.current().end()
+            assertEquals(1, receipts())
+            assertEquals(rows, libraryRows(path))
+        }
+    }
+
+    @Test
     fun aMergeWithRoomIsWritten() = phone(before = content) {
         val (w, _) = chosen(proto(later))
         val prior = w.status.value
@@ -270,6 +317,19 @@ class AndroidRestoreLimitsTest {
             val usage = MergeUsage(phase, RestoreUsage(RestorePhase.Preview, 1), limits)
             assertEquals(null, AndroidMergeCapacity(disk, NativeRoom({ ANDROID_NATIVE_RESERVE - 1 })).admit(target, usage), "$phase")
             assertEquals(usage.leastBytes(), AndroidMergeCapacity(disk, NativeRoom({ ANDROID_NATIVE_RESERVE })).admit(target, usage), "$phase")
+        }
+    }
+
+    @Test
+    fun aMergeAdmitsNothingInAnyPhaseForAFilePastItsCap() = runBlocking {
+        val limits = MergeLimits(100_000, 1_000_000, 10_000_000, 1L shl 20, 4L shl 20)
+        val target = RestoreTarget(Path.of("library.db").toAbsolutePath(), Path.of("staging").toAbsolutePath())
+        val capacity = AndroidMergeCapacity(DatabaseSpace({ Long.MAX_VALUE }, ANDROID_WRITE_SPACE), NativeRoom({ ANDROID_NATIVE_RESERVE }))
+        for (phase in MergePhase.entries) {
+            val atCap = MergeUsage(phase, RestoreUsage(RestorePhase.Preview, 1, chapters = ANDROID_MERGE_CHAPTER_CAP.toLong()), limits)
+            assertEquals(atCap.leastBytes(), capacity.admit(target, atCap), "$phase")
+            val past = atCap.copy(file = atCap.file.copy(chapters = ANDROID_MERGE_CHAPTER_CAP + 1L))
+            assertFailsWith<MergeSizeRefusal>("$phase") { capacity.admit(target, past) }
         }
     }
 }
