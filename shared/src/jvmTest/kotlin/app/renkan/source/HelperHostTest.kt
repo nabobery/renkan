@@ -156,7 +156,9 @@ internal class HelperHostTest {
             val code = TestCode.stream()
             send(HelperFrame(HelperFrameType.Open, 0, checkNotNull(HelperWire.open(SourceId(1), emptyMap(), code.manifest))))
             sendCode(code)
-            assertFailsWith<Throwable> { FramedInput(answer(0).inputStream()).readAtMost(1 shl 20) }
+            // Code that no JVM can define fails to link, which the open answers as unsupported.
+            val opened = assertFailsWith<SourceFailure> { FramedInput(answer(0).inputStream()).readAtMost(1 shl 20) }
+            assertEquals(SourceProblem.Unsupported, opened.problem)
             send(HelperFrame(HelperFrameType.Call, 1, HelperWire.call(SourceCall.Popular, byteArrayOf(1))))
             assertFailsWith<SourceFailure> { FramedInput(answer(1).inputStream()).readAtMost(1 shl 20) }
         }

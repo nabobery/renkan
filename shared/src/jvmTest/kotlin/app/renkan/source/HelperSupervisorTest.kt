@@ -643,12 +643,14 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     /** A helper that is no process, whose trusted side gives its verdict only once [release]d or its time ran out. */
     private class Judged(private val process: FakeProcess = FakeProcess(confirms = true)) : HelperProcess by process {
         private val released = CountDownLatch(1)
-        val asked = CompletableDeferred<Unit>()
+
+        /** Completes with the limit the supervisor gave its wait for the verdict, and when it began waiting. */
+        val asked = CompletableDeferred<Pair<Duration, TimeSource.Monotonic.ValueTimeMark>>()
 
         fun release() = released.countDown()
 
         override fun awaitVerdict(timeout: Duration): HelperVerdict {
-            asked.complete(Unit)
+            asked.complete(timeout to TimeSource.Monotonic.markNow())
             return if (released.await(timeout.inWholeMilliseconds, java.util.concurrent.TimeUnit.MILLISECONDS)) HelperVerdict(HelperVerdict.PASS, 0) else HelperVerdict.NONE
         }
     }
@@ -674,14 +676,16 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
 
     @Test
     fun aVerdictThatNeverComesHoldsUpTheNextHelperOnlyForItsLimit() = test {
+        val first = Judged()
         val launched = AtomicInteger()
-        val supervisor = HelperSupervisor({ if (launched.incrementAndGet() == 1) Judged() else FakeProcess(confirms = true) }, limits.copy(verdict = 300.milliseconds))
+        val supervisor = HelperSupervisor({ if (launched.incrementAndGet() == 1) first else FakeProcess(confirms = true) }, limits.copy(verdict = 300.milliseconds))
         val guest = supervisor.started()
-        // Before the epoch ends, so before its wait for the verdict begins.
-        val ending = TimeSource.Monotonic.markNow()
         guest.end()
+        // Its helper keeps its output open until killed, so ending it took the graceful end's limit first.
+        val (limit, waiting) = first.asked.await()
+        assertEquals(300.milliseconds, limit)
         supervisor.started()
-        assertTrue(ending.elapsedNow() >= 300.milliseconds)
+        assertTrue(waiting.elapsedNow() >= 300.milliseconds)
         assertEquals(2, launched.get())
         assertEquals(HelperVerdict.NONE, guest.awaitVerdict())
     }
