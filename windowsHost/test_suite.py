@@ -342,7 +342,8 @@ def lowered_log(mode="lowered", replace=(), code=0):
            + "lowered held open=open\nlowered held key handles=3 readable=1\n")
     if mode == "lowered":
         log += "lowered jvm=loaded\nlowered winsock=0\n"
-    log += ("lowered revert=ok\nlowered registry handles=found=6 cached=1 closed=5 failed=0 remaining=0\n"
+    log += ("lowered revert=ok\nlowered other threads=2 ntdll.dll=2\n"
+            "lowered registry handles=found=6 cached=1 closed=5 skipped=0 failed=0 remaining=0\n"
             "lowered held after close=closed\n" + lowered_evidence("lowered after"))
     if mode == "lowered":
         log += lowered_evidence("lowered java", threads="17 impersonating=0 errors=0")
@@ -372,10 +373,21 @@ class LoweredTest(unittest.TestCase):
             self.assertEqual(self.failed(mode), [], rows)
             self.assertEqual(len([r for r in rows if r[1] == "PASS"]), count, rows)
             self.assertIn(("lowered strict handles", "MEASURED", "1"), rows)
+            self.assertIn(("lowered other threads", "MEASURED", "2 ntdll.dll=2"), rows)
 
     def test_handle_counts_are_reported(self):
         details = {name: detail for name, _, detail in self.rows()}
-        self.assertEqual(details["lowered registry handles"], "found 6 (1 cached roots), closed 5, remaining 0")
+        self.assertEqual(details["lowered registry handles"],
+                         "found 6 (1 cached roots), closed 5, skipped 0, remaining 0")
+
+    def test_a_skipped_handle_is_counted_and_passes_when_none_remain(self):
+        rows = self.rows(replace=(("closed=5 skipped=0", "closed=4 skipped=1"),))
+        self.assertIn(("lowered registry handles", "PASS", "found 6 (1 cached roots), closed 4, skipped 1, remaining 0"),
+                      rows)
+
+    def test_a_missing_thread_report_is_shown(self):
+        rows = self.rows(replace=(("lowered other threads=2 ntdll.dll=2\n", ""),))
+        self.assertIn(("lowered other threads", "MEASURED", "missing"), rows)
 
     def test_launcher_failure_fails_the_run(self):
         self.assertIn("lowered run", self.failed(code=1))
@@ -420,6 +432,8 @@ class LoweredTest(unittest.TestCase):
                 ("failed=0", "failed=1", ["lowered registry handles"]),
                 ("held after close=closed", "held after close=open", ["lowered registry handles"]),
                 ("found=6 cached=1", "found=7 cached=1", ["lowered registry handles"]),
+                ("closed=5 skipped=0", "closed=5 skipped=1", ["lowered registry handles"]),
+                ("skipped=0 ", "", ["lowered registry handles"]),
                 ("lowered after key handles=0 readable=0", "lowered after key handles=1 readable=0", ["lowered after"]),
                 ("lowered java key handles=0 readable=0", "lowered java key handles=1 readable=1", ["lowered java"])):
             self.assertEqual(self.failed(replace=((old, new),)), expected, old)
