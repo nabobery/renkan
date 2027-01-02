@@ -30,6 +30,9 @@ internal data class MergeUsage(val phase: MergePhase, val file: RestoreUsage, va
 /** Thrown by a [MergeCapacity] when the library's disk can't take the import, which leaves the comparison open. */
 internal class MergeSpaceRefusal : Exception()
 
+/** Thrown by a [MergeCapacity] when the file holds more than the library may merge, before anything is compared. */
+internal class MergeSizeRefusal : Exception()
+
 internal fun interface MergeCapacity {
     suspend fun admit(target: RestoreTarget, usage: MergeUsage): Long?
 }

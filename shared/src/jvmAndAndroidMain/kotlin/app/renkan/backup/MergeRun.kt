@@ -392,6 +392,8 @@ internal class MergeRun(
         } catch (refusal: PreviewRefusal) {
             // Only a review asks the file's policy here, and it decided already that the refusal holds.
             throw refusal
+        } catch (_: MergeSizeRefusal) {
+            MergeProblem.TooLarge
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             MergeProblem.Unavailable
@@ -484,6 +486,8 @@ internal class MergeRun(
         } catch (_: MergeSpaceRefusal) {
             MergeProblem.NotEnoughSpace
         } catch (_: MergeTooLargeException) {
+            MergeProblem.TooLarge
+        } catch (_: MergeSizeRefusal) {
             MergeProblem.TooLarge
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()

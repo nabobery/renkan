@@ -172,6 +172,19 @@ class CapacityHarnessTest {
     }
 
     @Test
+    fun aRunWhoseActivityLeftTheTopFailsWithItsReasonAndCheck() = runBlocking {
+        val result = runCapacity(config(Scenario.NoCapacity, directory("front").resolve("library.db")), DesktopProbe(), documents)
+        assertTrue(result.passed, "the refusal did not pass: ${result.reason}")
+        assertEquals(result, result.heldInFront(stayed = true))
+        val left = result.heldInFront(stayed = false)
+        assertFalse(left.passed, "a run that left the top still passed")
+        assertEquals(false, left.checks[CHECK_STAYED_IN_FRONT])
+        assertEquals(result.checks, left.checks - CHECK_STAYED_IN_FRONT)
+        assertTrue(left.reason.orEmpty().contains("left the top"), "the reason does not say why: ${left.reason}")
+        assertTrue("\"passed\":false" in left.toJsonLine())
+    }
+
+    @Test
     fun onlyTheLibrarysRefusalOfAPlaceWithNoChapterCountsAsExpected() = runBlocking {
         assertEquals(true, placeSaveOutcome {})
         assertEquals(false, placeSaveOutcome { throw LibraryStaleStateException("The chapter has no pages.") })
