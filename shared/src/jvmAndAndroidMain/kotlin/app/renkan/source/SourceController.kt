@@ -204,9 +204,12 @@ class SourceController(
             }
         }
         scope.launch(work) { gateway.keyStoreChecking.collect { checking -> synchronized(lock) { mutableState.update { it.copy(checkingKeyStore = checking) } } } }
+        // Read before anything starts, so a check that ends before the collector does is still seen.
+        val checksBefore = gateway.keyStoreChecked.value.checks
         scope.launch(work) {
-            var seen = gateway.keyStoreChecked.value.checks
-            gateway.keyStoreChecked.drop(1).collect { checked ->
+            var seen = checksBefore
+            gateway.keyStoreChecked.collect { checked ->
+                if (checked.checks == seen) return@collect
                 // One passed over may have ended the wait.
                 val skipped = checked.checks > seen + 1
                 seen = checked.checks

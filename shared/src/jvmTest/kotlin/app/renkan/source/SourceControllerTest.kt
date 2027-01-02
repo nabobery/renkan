@@ -168,13 +168,17 @@ class SourceControllerTest {
         private fun controller(gateway: SourceGateway, secrets: SourceSecrets) =
             SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, controllerScope)
 
-        /** Starts the sources again with [secrets], as Renkan does when it starts, and with nothing read before. */
-        suspend fun restart(secrets: SourceSecrets) {
+        /**
+         * Starts the sources again with [secrets], as Renkan does when it starts, and with nothing read before. [starting]
+         * runs the start of the new controller. Returns the new gateway.
+         */
+        suspend fun restart(secrets: SourceSecrets, starting: (() -> Unit) -> Unit = { it() }): SourceGateway {
             sources.close()
             sessions.end { true }
             sessions = SourceSessions(runner, scope)
             val gateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, sessions, { ActivePackages { _, _ -> code.also { whenChecked(); if (!readable) throw IOException("unreadable") } } }, secrets)
-            sources = controller(gateway, secrets)
+            starting { sources = controller(gateway, secrets) }
+            return gateway
         }
 
         /** Says that the extensions changed, as their controller does. */
@@ -1401,6 +1405,71 @@ class SourceControllerTest {
         sources.checkKeyStore()
         until { !it.checkingKeyStore && waiting(KeyStoreProblem.Denied)(it) }
         assertEquals(loads + 1, store.loads.get(), "One check asks the store once, however many sources wait for it.")
+    }
+
+    /** Holds back each coroutine that [launching] starts, except the first, until [release]. Others run on [Dispatchers.Default]. */
+    private class AllButFirstHeld : CoroutineDispatcher() {
+        private var launching: Thread? = null
+        private val launched = mutableListOf<Job>()
+        private val held = mutableListOf<Pair<CoroutineContext, Runnable>>()
+        private var holding = true
+
+        /** How many coroutines were held back. */
+        val heldBack: Int get() = synchronized(this) { (launched.size - 1).coerceAtLeast(0) }
+
+        fun launching(start: () -> Unit) {
+            synchronized(this) { launching = Thread.currentThread() }
+            try {
+                start()
+            } finally {
+                synchronized(this) { launching = null }
+            }
+        }
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            val job = context[Job]
+            synchronized(this) {
+                if (job != null && launching === Thread.currentThread() && job !in launched) launched += job
+                if (holding && job != null && job in launched && job !== launched.first()) {
+                    held += context to block
+                    return
+                }
+            }
+            Dispatchers.Default.dispatch(context, block)
+        }
+
+        fun release() {
+            val waiting = synchronized(this) {
+                holding = false
+                held.toList().also { held.clear() }
+            }
+            for ((context, block) in waiting) Dispatchers.Default.dispatch(context, block)
+        }
+    }
+
+    @Test
+    fun aCheckThatEndsBeforeTheSourcesListenForChecksStillShowsWhatItFound() {
+        val dispatcher = AllButFirstHeld()
+        sourcesTest(dispatcher = dispatcher) {
+            try {
+                val source = setUp()
+                secrets.locked = KeyStoreProblem.Locked
+                // Only what publishes the sources runs, so the check below ends before anything listens for it.
+                val gateway = restart(secrets, dispatcher::launching)
+                until { it.sources.singleOrNull()?.standing == SourceStanding.KeyStoreUnavailable(KeyStoreProblem.Locked) }
+                assertTrue(dispatcher.heldBack > 0)
+
+                secrets.locked = null
+                assertEquals(KeyStoreCheck.Ready, gateway.checkKeyStore())
+                withTimeout(20_000) { gateway.keyStoreChecked.first { it.checks >= 1 } }
+                dispatcher.release()
+                until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
+                sources.browse(source.id)
+                browsing { it.titles.isNotEmpty() }
+            } finally {
+                dispatcher.release()
+            }
+        }
     }
 
     @Test

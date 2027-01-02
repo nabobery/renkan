@@ -260,7 +260,7 @@ Downloads keep waiting with `DownloadWait.SourceUnavailable`, and refreshes keep
 
 The desktop can keep source secrets as strongly as Android. The core is tested without the real login keychain or any system prompt, through an in-memory `WrappingKeyStore` in `jvmTest`, and each adapter's mapping through a fake binding. `MacKeychainKeyStoreTest` also runs the real `SecurityKeychain`, `loginKeychain` and `DesktopSourceSecrets` over fake keychains whose default changes from one to another and back, and checks that one key is made and no file is rewritten. The source screens' cold starts are tested by writing with `DesktopSourceSecrets`, opening a new instance over the same folder and locking the store. `MacKeychainKeyStoreRealTest` runs the real Security.framework against a keychain file it makes in a temporary folder, opens by its path, locks and deletes, only with `-Prenkan.realKeychain=true`; it never opens the login keychain.
 
-Losing the key, as when the person deletes it from their login keychain or removes `<folder>.key`, signs every source out. Their files stay until the next sign-in replaces them. A Windows key file that can't be unsealed, as after the folder moved to another user, reads as `Unavailable` until it is removed.
+Losing the key, as when the person deletes it from their login keychain or removes `<folder>.key`, signs every source out. Their files stay until the next sign-in replaces them. A Windows key file that can't be unsealed reads as `Unavailable(Unreadable)` when it is another user's, as after the folder moved to another user, and as `Unavailable(Unavailable)` when DPAPI calls it damaged, until it is removed.
 
 Pending before desktop sources turn on:
 
