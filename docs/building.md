@@ -237,7 +237,7 @@ On the desktop, **Backups** under **More** sets up a daily copy of your library 
 
 ### Exporting for another app
 
-On the desktop, **Backups** under **More** has **Export a backup**, which saves your library or one collection as a file for Mihon 0.21.3, Komikku 1.14.2 or Aidoku 0.9.1. Android and iOS don't offer it yet. For Mihon and Komikku, [ADR 0023](adr/0023-android-backup-export.md) describes the export, and [ADR 0056](adr/0056-android-export-destination-capacity-and-komikku.md) what Android still needs. [ADR 0024](adr/0024-aidoku-backup-export.md) describes the Aidoku file.
+On the desktop, **Backups** under **More** has **Export a backup**, which saves the titles under **Titles added from sources**, or one imported collection, as a file for Mihon 0.21.3, Komikku 1.14.2 or Aidoku 0.9.1. Android and iOS don't offer it yet. For Mihon and Komikku, [ADR 0023](adr/0023-android-backup-export.md) describes the export, and [ADR 0056](adr/0056-android-export-destination-capacity-and-komikku.md) what Android still needs. [ADR 0024](adr/0024-aidoku-backup-export.md) describes the Aidoku file.
 
 - Every file needs title and chapter paths, so you have to agree to include them for each export, whichever app it is for. For Mihon and Komikku, notes have their own choice, and for Komikku, saved searches too. All of these start unchecked.
 - A saved search without filters is written with filters `[]`, so restoring the same file again in Komikku adds no second copy. A search whose filters were never given comes back as one with no filters.
