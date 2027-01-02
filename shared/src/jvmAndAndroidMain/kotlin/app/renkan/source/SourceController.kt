@@ -175,6 +175,8 @@ class SourceController(
     override val found: StateFlow<SearchState<SearchedSource, ListedTitle>> = search.state
 
     init {
+        // Read before anything is launched, the first publish included, so a check that ends meanwhile is still seen.
+        val checksBefore = gateway.keyStoreChecked.value.checks
         scope.launch(work) {
             combine(repositories, extensions) { known, installed ->
                 known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to
@@ -204,8 +206,6 @@ class SourceController(
             }
         }
         scope.launch(work) { gateway.keyStoreChecking.collect { checking -> synchronized(lock) { mutableState.update { it.copy(checkingKeyStore = checking) } } } }
-        // Read before anything starts, so a check that ends before the collector does is still seen.
-        val checksBefore = gateway.keyStoreChecked.value.checks
         scope.launch(work) {
             var seen = checksBefore
             gateway.keyStoreChecked.collect { checked ->
