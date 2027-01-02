@@ -378,7 +378,10 @@ class SourceGatewayTest {
         assertTrue(gateway.keyStoreChecking.value, "The check goes on for whatever else waits for it.")
         secrets.locked = null
         answer.complete(Unit)
-        withTimeout(10.seconds) { gateway.keyStoreChecking.first { !it } }
+        // Published once the check has settled the wait, so the count below starts after it.
+        val checked = withTimeout(10.seconds) { gateway.keyStoreChecked.first { it.checks >= 1 } }
+        assertEquals(CheckedKeyStore(1, KeyStoreCheck.Ready), checked)
+        assertFalse(gateway.keyStoreChecking.value)
         assertEquals(changes + 1, gateway.sourceChanges.value)
         assertEquals(1, secrets.checks.get())
         assertEquals("key-0", secrets.kept[source])
@@ -386,10 +389,10 @@ class SourceGatewayTest {
         secrets.checking = {}
         secrets.locked = KeyStoreProblem.Locked
         gateway.keyStoreRetries = listOf(10.milliseconds)
-        val checked = gateway.keyStoreChecked.value
         assertProblem(SourceProblem.KeyStoreLocked) { gateway.titles(source, SourceQuery.Popular, 1) }
         // Two checks that found it locked: the failure waits again, and the wait goes on.
-        withTimeout(10.seconds) { gateway.keyStoreChecked.first { it.checks >= checked.checks + 2 } }
+        val locked = withTimeout(10.seconds) { gateway.keyStoreChecked.first { it.checks >= checked.checks + 2 } }
+        assertEquals(KeyStoreCheck.Waiting(KeyStoreProblem.Locked), locked.answer)
         secrets.locked = null
         withTimeout(10.seconds) { gateway.sourceChanges.first { it > changes + 1 } }
         gateway.titles(source, SourceQuery.Popular, 1)

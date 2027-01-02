@@ -15,6 +15,7 @@ class SourceStatusTest {
         assertEquals(SourceStatus.Unavailable, SourceStanding.ExtensionsUnavailable.status)
         assertEquals(SourceStatus.Unavailable, SourceProblem.Unavailable.status)
         assertEquals(SourceStatus.Denied, SourceStanding.KeyStoreUnavailable(KeyStoreProblem.Denied).status)
+        assertEquals(SourceStatus.Unavailable, SourceStanding.KeyStoreUnavailable(KeyStoreProblem.Unreadable).status)
         for (problem in listOf(SourceProblem.OriginNotApproved, SourceProblem.AddressRefused, SourceProblem.NotPermitted, SourceProblem.PermissionDenied)) {
             assertEquals(SourceStatus.Denied, problem.status)
         }
@@ -28,7 +29,7 @@ class SourceStatusTest {
         for (reason in listOf(SourceProblem.TimedOut, SourceProblem.OriginNotApproved, SourceProblem.SignInNeeded, SourceProblem.Cancelled, SourceProblem.ServerFailed)) {
             assertEquals(true, reason.canRetry, reason.name)
         }
-        for (reason in listOf(SourceProblem.Unsupported, SourceProblem.RuntimeUnsupported, SourceProblem.PermissionDenied, SourceProblem.NotPermitted, SourceProblem.Unavailable, SourceProblem.AddressRefused)) {
+        for (reason in listOf(SourceProblem.Unsupported, SourceProblem.RuntimeUnsupported, SourceProblem.PermissionDenied, SourceProblem.NotPermitted, SourceProblem.Unavailable, SourceProblem.AddressRefused, SourceProblem.KeyStoreUnreadable)) {
             assertEquals(false, reason.canRetry, reason.name)
         }
     }
