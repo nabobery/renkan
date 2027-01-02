@@ -71,6 +71,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -1298,17 +1299,21 @@ class WebsiteControllerTest {
     fun titleAskedForWhenAnAnswerEndsTheSignInIsNotAskedAsIt() = websiteTest {
         val source = setUp()
         val before = signedIn(source)
-        // The visit also asks what the source offers and reads the library once that is answered, which may be after its
-        // titles are shown. Once it shows the answer it reads nothing more, so the first read after the hook is the opening's.
-        until { it.browsing?.let { browsing -> browsing.visit == before.visit && (browsing.offers != null || browsing.offersProblem != null) } == true }
         val asked = CopyOnWriteArrayList<String>()
         server.chapters = { asked += it.key; ListedChapters(it.title, listOf(ListedChapter("/b/1", "One", 1f))) }
         val holding = CompletableDeferred<Unit>()
         val go = CompletableDeferred<Unit>()
         val armed = AtomicBoolean(true)
         // The first thing the opening asks of the library, before it holds the source. Whether the visit ending cancels it or the
-        // check once it holds the source refuses it depends on which comes first.
-        beforeLibrary = { if (armed.compareAndSet(true, false)) { holding.complete(Unit); go.await() } }
+        // check once it holds the source refuses it depends on which comes first. What else still reads the library, such as
+        // the visit asking what the source offers, a change settling or a cancelled call going on, is not held.
+        beforeLibrary = {
+            val context = currentCoroutineContext()
+            if (context.isActive && sources.isCurrentOpening(context[Job]) && armed.compareAndSet(true, false)) {
+                holding.complete(Unit)
+                go.await()
+            }
+        }
 
         sources.open(before.titles.single(), before.visit)
         val openingEnd = checkNotNull(sources.currentOpeningEnd)
