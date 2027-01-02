@@ -2,7 +2,7 @@
 
 A Linux guest under Virtualization.framework met gates 1 to 4, 6 and 7 on this Mac. Gate 5 passed only after an extra re-seal step, because Compose's `packageDmg` strips the owner's entitlement. A clean install with Open Anyway is unverified. Each PASS holds only for the synthetic probe on one Mac.
 
-Stage 1 added gates 8, 9 and 11. The owner now names its VM through public socket options and binds that record to the peer's audit token. An unwired macOS `HelperProcess` adapter confirms both exits and recovers at startup, and refuses whenever its evidence is incomplete, late or ambiguous. After a review, gates 1 to 4, 6, 8, 9 and 11 were rerun with the revised owner and adapter. Gate 10 measures which of the app's TCC grants the VM uses. It needs the Mac's owner to answer a prompt and has not run. Gate 5 has not been rerun with the stage-1 owner. Its last result is kept under `superseded` in the record.
+Stage 1 added gates 8, 9 and 11. The owner now names its VM through public socket options and binds that record to the peer's audit token. An unwired macOS `HelperProcess` adapter confirms both exits and recovers at startup, and refuses whenever its evidence is incomplete, late or ambiguous. After a review, gates 1 to 4, 6, 8, 9 and 11 were rerun with the revised owner and adapter. Gate 10 measures which of the app's TCC grants the VM uses. It is inconclusive: a disk image brought no prompt, and it needs a physical removable drive. Gate 5 has not been rerun with the stage-1 owner. Its last result is kept under `superseded` in the record.
 
 The prototype runs trusted synthetic code only. No extension JAR has run in the guest. The desktop app and its release packaging are unchanged. Extensions stay off on macOS. Run `python3 macHost/vm/run.py` to print the [recorded checks](measurement.json) without building or launching anything.
 
@@ -165,7 +165,7 @@ Publish the component versions, licences and SHA-256s of `Image` and `root.img` 
 
 Gate 10 asks which of the app's TCC grants the VM uses. The test helper app stands in for Renkan, with its own identifier, `app.renkan.test.vmhost`. It first opens a control file on a disposable disk image volume itself, mounted under `/Volumes` as an opened disk image is, then starts an owner whose root image sits on that volume. The runner records the control read's `errno`, whether VZ started the VM and the responsible PIDs. Afterwards it detaches and deletes the volume, resets `SystemPolicyRemovableVolumes` for the test identifier with `tccutil` and unregisters the app. It touches no folder of the owner's and no grant of Renkan's.
 
-macOS may ask whether VMHost can use files on a removable volume. Only the Mac's owner can answer, so the gate has not run. To run it, follow these steps.
+macOS may ask whether VMHost can use files on a removable volume. Only the Mac's owner can answer. Both runs on a disk image brought no prompt, so the gate is recorded as inconclusive until it runs on a drive. To run it, follow these steps.
 
 1. After `--build-only`, run `python3 -B macHost/vm/run.py --live tcc --tcc-decision allow` at the Mac.
 2. If macOS asks whether VMHost can use files on a removable volume, choose Allow within 2 minutes. Note whether the prompt named VMHost or another app, and whether it came once or twice.

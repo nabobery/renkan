@@ -154,6 +154,69 @@
       }
     ]
   },
+  "gate10tcc": {
+    "checks": {
+      "Allow: the test app read its control file and its owner's VM booted": true,
+      "Both answers ran on the same kind of volume with the root image at the same path": true,
+      "Don't Allow: the test app was denied, and the VM either booted or VZ reported the root image's denial": false
+    },
+    "decisions": {
+      "allow": {
+        "conclusive": true,
+        "control": "allowed",
+        "controlErrno": 0,
+        "responsible": {
+          "host": 60134,
+          "owner": 60134,
+          "vm": 60134
+        },
+        "vm": "booted",
+        "vmError": null,
+        "vmOutcome": "attributed",
+        "volume": {
+          "kind": "diskImage",
+          "properties": {
+            "BusProtocol": "Disk Image",
+            "Ejectable": true,
+            "Internal": false,
+            "Removable": true,
+            "RemovableMedia": true,
+            "VirtualOrPhysical": null
+          },
+          "root": "/Volumes/RenkanTCCProbe/root.img"
+        }
+      },
+      "deny": {
+        "conclusive": false,
+        "control": "allowed",
+        "controlErrno": 0,
+        "responsible": {
+          "host": 60314,
+          "owner": 60314,
+          "vm": 60314
+        },
+        "vm": "booted",
+        "vmError": null,
+        "vmOutcome": "attributed",
+        "volume": {
+          "kind": "diskImage",
+          "properties": {
+            "BusProtocol": "Disk Image",
+            "Ejectable": true,
+            "Internal": false,
+            "Removable": true,
+            "RemovableMedia": true,
+            "VirtualOrPhysical": null
+          },
+          "root": "/Volumes/RenkanTCCProbe/root.img"
+        }
+      }
+    },
+    "fingerprint": "46f1b34207dcaabdf0fe8de81944dcc67c44aee0a96dcbbc8177ff88cc2ae781",
+    "vzUsesAppGrant": null,
+    "status": "INCONCLUSIVE",
+    "reason": "macOS gave no removable-volume prompt for a disk image, so Don't Allow could not deny; only a physical removable drive can settle the gate"
+  },
   "gate11adapter": {
     "cases": {
       "appAndOwnerKilled": [
