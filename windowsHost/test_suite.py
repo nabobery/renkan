@@ -521,6 +521,21 @@ class LoweredTest(unittest.TestCase):
                                              (label + " token", "PASS", "noAllAppPkg=1")])
 
 
+class ProfilesTest(unittest.TestCase):
+    def test_missing_mappings_key_holds_no_profiles(self):
+        registry = Mock()
+        registry.OpenKey.side_effect = FileNotFoundError
+        with patch.object(suite, "winreg", registry, create=True):
+            self.assertEqual(suite.profiles(), set())
+
+    def test_other_mappings_errors_propagate(self):
+        registry = Mock()
+        registry.OpenKey.side_effect = PermissionError
+        with patch.object(suite, "winreg", registry, create=True):
+            with self.assertRaises(PermissionError):
+                suite.profiles()
+
+
 class TableTest(unittest.TestCase):
     def setUp(self):
         suite.results.clear()

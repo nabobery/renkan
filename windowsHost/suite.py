@@ -363,7 +363,11 @@ def table():
 
 def profiles():
     result = set()
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, MAPPINGS) as mappings:
+    try:
+        mappings = winreg.OpenKey(winreg.HKEY_CURRENT_USER, MAPPINGS)
+    except FileNotFoundError:
+        return result
+    with mappings:
         for i in range(winreg.QueryInfoKey(mappings)[0]):
             with winreg.OpenKey(mappings, winreg.EnumKey(mappings, i)) as item:
                 try:
