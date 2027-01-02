@@ -949,19 +949,22 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
     }).detach();
     HANDLE waits[] = {input->done.get(), parent, process};
     DWORD which = WaitForMultipleObjects(3, waits, FALSE, DWORD(std::chrono::milliseconds(scanLimit).count()));
-    if (which == WAIT_OBJECT_0 + 1) {
+    DWORD waitError = which == WAIT_FAILED ? GetLastError() : 0;
+    bool ready = result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    switch (relay::scanWait(which == WAIT_OBJECT_0 + 1, which == WAIT_OBJECT_0 + 2, ready)) {
+    case relay::ScanWait::RenkanGone:
         found.parentGone = true;
         found.refused = "scan interrupted";
         return found;
-    }
-    // The helper ended while the scan looked, so the launcher ends it and Renkan's output now, not once the scan would.
-    if (which == WAIT_OBJECT_0 + 2) {
+    case relay::ScanWait::HelperEnded:
+        // The launcher ends the helper and Renkan's output now, not once the scan would.
         found.unseen = "helper ended during the scan";
         return found;
-    }
-    if (which != WAIT_OBJECT_0) {
-        found.refused = which == WAIT_TIMEOUT ? "scan timeout" : "scan wait " + std::to_string(GetLastError());
+    case relay::ScanWait::Failed:
+        found.refused = which == WAIT_TIMEOUT ? "scan timeout" : "scan wait " + std::to_string(waitError);
         return found;
+    case relay::ScanWait::Finished:
+        break;
     }
     try {
         return result.get();

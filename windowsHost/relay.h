@@ -70,6 +70,18 @@ inline int verdictStatus(const std::string& refused, const std::string& inconclu
     return !refused.empty() ? 2 : !inconclusive.empty() ? 4 : 0;
 }
 
+// How the launcher's wait for one scan ended.
+enum class ScanWait { Finished, RenkanGone, HelperEnded, Failed };
+
+// Reads the launcher's wait for a scan. Renkan's death ends every scan. Otherwise a scan whose result is ready
+// finished, however the wait ended, so what it found counts even when the helper ended before it signalled.
+inline ScanWait scanWait(bool parentGone, bool helperEnded, bool ready) {
+    if (parentGone) return ScanWait::RenkanGone;
+    if (ready) return ScanWait::Finished;
+    if (helperEnded) return ScanWait::HelperEnded;
+    return ScanWait::Failed;
+}
+
 // What the launcher found on one helper: the first check that failed, the first that could not be decided, and how
 // many scans finished.
 struct Findings {

@@ -472,6 +472,24 @@ bool findingsChecks() {
     return passed;
 }
 
+// How the launcher reads its wait for a scan, whatever ended the wait first.
+bool scanWaitChecks() {
+    bool passed = true;
+    auto expect = [&](relay::ScanWait actual, relay::ScanWait expected, const char* what) {
+        if (actual != expected) {
+            std::cerr << "Scan wait " << what << ": expected " << int(expected) << ", got " << int(actual) << "\n";
+            passed = false;
+        }
+    };
+    using relay::ScanWait;
+    expect(relay::scanWait(false, false, true), ScanWait::Finished, "of a scan that finished");
+    expect(relay::scanWait(false, true, true), ScanWait::Finished, "of a scan that finished as the helper ended");
+    expect(relay::scanWait(false, true, false), ScanWait::HelperEnded, "of a scan the helper ended during");
+    expect(relay::scanWait(true, false, true), ScanWait::RenkanGone, "of a scan Renkan died during");
+    expect(relay::scanWait(false, false, false), ScanWait::Failed, "of a scan past its deadline");
+    return passed;
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +532,7 @@ int main() {
     passed = gateChecks() && passed;
     passed = relayChecks() && passed;
     passed = findingsChecks() && passed;
+    passed = scanWaitChecks() && passed;
     PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
     strict.RaiseExceptionOnInvalidHandleReference = strict.HandleExceptionsPermanentlyEnabled = 1;
     if (!SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict, sizeof(strict))) {
