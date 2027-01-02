@@ -548,6 +548,9 @@ struct Link {
     Handle stopForward = manualEvent("relay stop"), stopBackward = manualEvent("relay stop");
     Handle inputEnded = manualEvent("input ended"), outputEnded = manualEvent("output ended");
     Handle drained = manualEvent("output drained");
+    // Set once the launcher's first scan of the helper finished. Until then nothing the helper wrote reaches Renkan,
+    // which sends nothing before the helper's hello, so the helper waits while that scan looks at it.
+    Handle scannedOnce = manualEvent("first scan");
     std::atomic<unsigned long long> toHelper{0}, fromHelper{0}, delivered{0};
     std::atomic<bool> readToEnd{false};
     std::thread forward, backward;
@@ -586,12 +589,17 @@ struct Link {
         try {
             std::vector<BYTE> buffer(relayChunk);
             HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-            bool delivering = true;
+            bool delivering = true, released = false;
             for (;;) {
                 auto moved = transfer(data, false, buffer.data(), relayChunk, stopBackward.get());
                 if (moved.state == Moved::Ended) readToEnd = true;
                 if (moved.state != Moved::Bytes) break;
                 fromHelper += moved.bytes;
+                if (!released) {
+                    HANDLE gates[] = {scannedOnce.get(), stopBackward.get()};
+                    WaitForMultipleObjects(2, gates, FALSE, INFINITE);
+                    released = true;
+                }
                 for (DWORD at = 0; delivering && at < moved.bytes;) {
                     DWORD written = 0;
                     if (!WriteFile(out, buffer.data() + at, moved.bytes - at, &written, nullptr) || !written) {
@@ -609,6 +617,7 @@ struct Link {
 
     // Ends both threads. What the helper wrote is drained first, for at most drainMillis.
     void finish() {
+        SetEvent(scannedOnce.get());
         if (WaitForSingleObject(drained.get(), DWORD(drainMillis)) != WAIT_OBJECT_0) {
             SetEvent(stopBackward.get());
             // Its write to Renkan's output blocks while Renkan does not read.
@@ -716,13 +725,14 @@ Types ownTypes() {
     return types;
 }
 
-// What one look at the running helper found. refused names the first failure, if any. A look that could not see
-// everything it looks at is refused too, and so is one Renkan's process ended during, which parentGone marks.
+// What one look at the running helper found. refused names the first thing it found against the helper, and one
+// Renkan's process ended during, which parentGone marks. unseen names the first thing it could not look at, which
+// a helper that ended while it looked explains.
 struct Scan {
     unsigned threads = 0, impersonating = 0, handles = 0, keys = 0, tokens = 0, capable = 0, pipes = 0, otherPipes = 0;
     unsigned canaries = 0, denied = 0;
     bool parentGone = false;
-    string refused;
+    string refused, unseen;
 };
 
 // What one scan works on, all of it its own: handles it duplicated and a copy of the session's SID. A scan that runs
@@ -803,13 +813,16 @@ Scan scan(const ScanInput& input) {
     auto refuse = [&](const string& why) {
         if (found.refused.empty()) found.refused = why;
     };
+    auto unseen = [&](const string& why) {
+        if (found.unseen.empty()) found.unseen = why;
+    };
     HANDLE process = input.process.get(), controlEnd = input.controlEnd.get(), dataEnd = input.dataEnd.get();
     auto sid = PSID(const_cast<BYTE*>(input.sid.data()));
     auto pid = input.pid;
     auto types = input.types;
     HANDLE raw;
     if (!OpenProcessToken(process, TOKEN_QUERY, &raw)) {
-        refuse("open token " + std::to_string(GetLastError()));
+        unseen("open token " + std::to_string(GetLastError()));
         return found;
     }
     Handle token(raw);
@@ -826,7 +839,7 @@ Scan scan(const ScanInput& input) {
 
     auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
-        refuse("thread snapshot " + std::to_string(GetLastError()));
+        unseen("thread snapshot " + std::to_string(GetLastError()));
         return found;
     }
     Handle threads(snapshot);
@@ -837,7 +850,7 @@ Scan scan(const ScanInput& input) {
         HANDLE opened = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
         if (!opened) {
             // A thread that ended since the snapshot is gone.
-            if (GetLastError() != ERROR_INVALID_PARAMETER) refuse("open thread " + std::to_string(GetLastError()));
+            if (GetLastError() != ERROR_INVALID_PARAMETER) unseen("open thread " + std::to_string(GetLastError()));
             continue;
         }
         Handle thread(opened);
@@ -850,12 +863,12 @@ Scan scan(const ScanInput& input) {
             // Windows reports a missing token before it checks access, so a denial shows there is one.
             ++found.impersonating;
         } else if (GetLastError() != ERROR_NO_TOKEN) {
-            refuse("thread token " + std::to_string(GetLastError()));
+            unseen("thread token " + std::to_string(GetLastError()));
         }
     }
     // The walk ends only when the snapshot has no more threads. Anything else leaves threads unseen.
-    if (DWORD ended = GetLastError(); ended != ERROR_NO_MORE_FILES) refuse("thread walk " + std::to_string(ended));
-    if (!found.threads) refuse("no threads");
+    if (DWORD ended = GetLastError(); ended != ERROR_NO_MORE_FILES) unseen("thread walk " + std::to_string(ended));
+    if (!found.threads) unseen("no threads");
     if (found.impersonating) refuse("impersonating thread");
 
     for (const auto& handle : handleTable(process)) {
@@ -870,7 +883,7 @@ Scan scan(const ScanInput& input) {
         if (!DuplicateHandle(process, handle.value, GetCurrentProcess(), &copy, isToken ? TOKEN_QUERY : 0, FALSE,
                              isToken ? 0 : DUPLICATE_SAME_ACCESS)) {
             // A handle the helper closed since the table was read is gone.
-            if (GetLastError() != ERROR_INVALID_HANDLE) refuse("duplicate handle " + std::to_string(GetLastError()));
+            if (GetLastError() != ERROR_INVALID_HANDLE) unseen("duplicate handle " + std::to_string(GetLastError()));
             continue;
         }
         Handle duplicate(copy);
@@ -888,7 +901,7 @@ Scan scan(const ScanInput& input) {
             SetLastError(NO_ERROR);
             DWORD type = GetFileType(copy);
             // FILE_TYPE_UNKNOWN is also what a failed query returns, which says nothing of the handle.
-            if (type == FILE_TYPE_UNKNOWN && GetLastError() != NO_ERROR) refuse("file type " + std::to_string(GetLastError()));
+            if (type == FILE_TYPE_UNKNOWN && GetLastError() != NO_ERROR) unseen("file type " + std::to_string(GetLastError()));
             if (type == FILE_TYPE_PIPE) ++found.otherPipes;
         }
     }
@@ -947,7 +960,7 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
     try {
         return result.get();
     } catch (const std::exception& error) {
-        found.refused = string("scan ") + error.what();
+        found.unseen = string("scan ") + error.what();
         return found;
     }
 }
@@ -1163,7 +1176,10 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
             if (findings.refused.empty() && link.fromHelper.load() > 0 && now >= nextScan) {
                 auto found = scanWithin(pi.hProcess, pi.dwProcessId, sid, types, control.child.get(), data.child.get(),
                                         targets, parent, stall);
-                findings.scanned(found.refused, found.parentGone);
+                // A helper that is gone now may have ended while the scan looked, so what it could not see says nothing.
+                bool helperGone = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+                findings.scanned(found.refused, found.unseen, found.parentGone, helperGone);
+                SetEvent(link.scannedOnce.get());
                 if (found.parentGone) {
                     std::cerr << "helper parent gone" << std::endl;
                     break;
@@ -1172,7 +1188,9 @@ int launch(const fs::path& directory, PSID sid, HANDLE parent) {
                           << found.impersonating << " handles=" << found.handles << " keys=" << found.keys
                           << " tokens=" << found.tokens << " capable=" << found.capable << " pipes=" << found.pipes
                           << " otherPipes=" << found.otherPipes << " canaries=" << found.canaries << " denied="
-                          << found.denied << (found.refused.empty() ? "" : " refused=" + found.refused) << std::endl;
+                          << found.denied << (helperGone ? " helperEnded" : "")
+                          << (found.refused.empty() ? "" : " refused=" + found.refused)
+                          << (found.unseen.empty() ? "" : " unseen=" + found.unseen) << std::endl;
                 nextScan = now + scanMillis;
             }
             if (!findings.refused.empty()) break;

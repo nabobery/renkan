@@ -425,18 +425,18 @@ bool findingsChecks() {
         }
     };
     relay::Findings whole;
-    whole.scanned("", false);
+    whole.scanned("", "", false, false);
     whole.ended(1000, 1000, 1000, true);
     expect(whole, "pass", 0, "of a helper read to its end");
 
     relay::Findings unread;
-    unread.scanned("", false);
+    unread.scanned("", "", false, false);
     unread.ended(1000, 1000, 1000, false);
     expect(unread, "inconclusive output delivery", 4, "of a final read that failed with matching counts");
 
     relay::Findings interrupted;
-    interrupted.scanned("", false);
-    interrupted.scanned("scan interrupted", true);
+    interrupted.scanned("", "", false, false);
+    interrupted.scanned("scan interrupted", "", true, false);
     interrupted.ended(1000, 1000, 1000, true);
     expect(interrupted, "fail scan interrupted", 2, "of Renkan dying during a later scan");
     if (interrupted.scans != 1) {
@@ -445,9 +445,30 @@ bool findingsChecks() {
     }
 
     relay::Findings stored;
-    stored.scanned("", false);
+    stored.scanned("", "", false, false);
     stored.ended(1001, 1000, 999, false);
     expect(stored, "fail storage write", 2, "of a write to storage whatever the delivery");
+
+    relay::Findings unseen;
+    unseen.scanned("", "no threads", false, false);
+    unseen.ended(1000, 1000, 1000, true);
+    expect(unseen, "fail no threads", 2, "of a running helper a scan could not see");
+
+    relay::Findings ending;
+    ending.scanned("", "", false, false);
+    ending.scanned("", "no threads", false, true);
+    ending.ended(1000, 1000, 1000, true);
+    expect(ending, "pass", 0, "of a helper that ended during a later scan");
+    if (ending.scans != 1) {
+        std::cerr << "Findings: a scan the helper ended during counted as finished\n";
+        passed = false;
+    }
+
+    relay::Findings caught;
+    caught.scanned("", "", false, false);
+    caught.scanned("registry handles", "no threads", false, true);
+    caught.ended(1000, 1000, 1000, true);
+    expect(caught, "fail registry handles", 2, "of what a scan found on a helper that then ended");
     return passed;
 }
 

@@ -84,10 +84,13 @@ struct Findings {
         if (inconclusive.empty()) inconclusive = why;
     }
 
-    // Records one scan. Its refusal counts also when Renkan died while it ran, and then it does not count as finished.
-    void scanned(const std::string& scanRefused, bool parentGone) {
-        refuse(scanRefused);
-        if (!parentGone) ++scans;
+    // Records one scan. What it found against the helper counts always, also when Renkan died while it ran. What it
+    // could not see counts only when the helper still ran as it ended, since a helper that ended leaves nothing to
+    // see. Only a scan that ended with both Renkan and the helper still running counts as finished.
+    void scanned(const std::string& found, const std::string& unseen, bool parentGone, bool helperGone) {
+        refuse(found);
+        if (!helperGone) refuse(unseen);
+        if (!parentGone && !helperGone) ++scans;
     }
 
     // Records the relay's counts once the helper ended and its output was drained.

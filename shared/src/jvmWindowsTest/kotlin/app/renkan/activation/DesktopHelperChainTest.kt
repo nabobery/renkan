@@ -71,6 +71,27 @@ internal class DesktopHelperChainTest : SourceNetworkFixture() {
     }
 
     @Test
+    fun aTrialWhoseHelperEndsWhileTheLauncherHoldsAScanBackBecomesActive() = libraryTest { path ->
+        // The test build holds each scan back before it looks. The trial takes less than that, so its helper would end
+        // during the first scan unless the launcher kept the helper's hello from Renkan until that scan finished.
+        val stalled = WindowsHelperLauncher(
+            Path(checkNotNull(System.getProperty("renkan.windowsTestLauncher")) { "Gradle names the test launcher." }),
+            environment = mapOf("RENKAN_HELPER_SCAN_STALL_MILLIS" to "3000"),
+        )
+        val bench = DesktopExtensionBench.open(path, directory.resolve("store"), stalled, fixtures.signer)
+        try {
+            bench.listings = listOf(Listing(packageName, 20, sourceId, calm(20)))
+            val installed = bench.install(bench.addRepository(), packageName)
+            val lines = stalled.started.last().launcherLines.joinToString("\n")
+            assertNull(installed.problem, lines)
+            assertEquals(20, assertNotNull(bench.record(packageName).active, lines).versionCode)
+            assertTrue("helper scan stalling" in lines, lines)
+        } finally {
+            bench.close()
+        }
+    }
+
+    @Test
     fun aVersionWhoseTrialCreatesOtherSourcesLeavesTheActiveOneInPlace() = libraryTest { path ->
         val bench = DesktopExtensionBench.open(path, directory.resolve("store"), launcher, fixtures.signer)
         try {

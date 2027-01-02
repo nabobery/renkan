@@ -10,6 +10,7 @@ import kotlin.concurrent.thread
 import kotlin.io.path.Path
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration.Companion.seconds
@@ -32,13 +33,17 @@ internal object ParentStandIn {
     fun main(args: Array<String>): Unit = runBlocking {
         val stalled = args.getOrNull(1) == "stalled-scan"
         val launcher = WindowsHelperLauncher(Path(args.first()), environment = if (stalled) mapOf("RENKAN_HELPER_SCAN_STALL_MILLIS" to "30000") else emptyMap())
-        HelperSupervisor(launcher).start()
-        val helper = launcher.started.single()
-        if (stalled) {
+        val helper = if (stalled) {
+            // The launcher holds the helper's hello back until its first scan finished, so this does not wait for it.
+            launch { runCatching { HelperSupervisor(launcher).start() } }
             // The launcher's lines carry no signal of their own.
             withTimeout(60.seconds) {
-                while ("helper scan stalling" !in helper.launcherLines) delay(20)
+                while (launcher.started.isEmpty() || "helper scan stalling" !in launcher.started.single().launcherLines) delay(20)
             }
+            launcher.started.single()
+        } else {
+            HelperSupervisor(launcher).start()
+            launcher.started.single()
         }
         if (args.getOrNull(1) == "blocked") {
             freeze(helper.pid)

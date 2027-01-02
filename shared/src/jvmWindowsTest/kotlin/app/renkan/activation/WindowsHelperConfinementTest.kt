@@ -117,8 +117,13 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
         assertTrue(!Path(System.getenv("LOCALAPPDATA"), "Packages", session).exists(), "The profile of $session remains.")
     }
 
-    /** The scans the launcher finished on [helper] that refused nothing, and every canary they tried was denied. */
-    private fun cleanScans(helper: WindowsHelper): List<Map<String, Int>> = helper.launcherLines.filter { it.startsWith("helper scan ") && "refused=" !in it }.map { line ->
+    /**
+     * The scans the launcher finished on [helper] while it ran that refused nothing and saw everything, and every
+     * canary they tried was denied.
+     */
+    private fun cleanScans(helper: WindowsHelper): List<Map<String, Int>> = helper.launcherLines.filter { line ->
+        line.startsWith("helper scan ") && listOf("refused=", "unseen=", "helperEnded").none { it in line }
+    }.map { line ->
         SCAN_FIELD.findAll(line).associate { it.groupValues[1] to it.groupValues[2].toInt() }
     }.filter { it["canaries"] == it["denied"] }
 
