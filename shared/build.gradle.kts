@@ -153,7 +153,7 @@ kotlin {
 
 /**
  * The desktop helper's one JAR: the classes its host needs of this module and the libraries extensions are
- * built against, and nothing that reaches storage, the UI or native code. ADR 0056 lists what it holds.
+ * built against, and nothing that reaches storage, the UI or native code. ADR 0057 lists what it holds.
  */
 abstract class HelperJar : Jar() {
     @get:Inject
