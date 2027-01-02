@@ -592,7 +592,7 @@ The [batches after statement reuse](#after-statement-reuse) settled it. 20,000 c
 
 1. A fresh restore gets about 5 s and a cap of 20,000 chapters. Its slowest measured figure was a category save that waited 3,171 ms.
 2. A merge keeps 2 s. It passed at 15,000 chapters, the one size measured between 10,000 and 20,000. Its slowest reading-place save, 1,852 ms in batch G, left 148 ms, or 7% of its 2 s, to spare. The cap is 15,000.
-3. Both caps rest on quiet runs. [Batch G](#in-the-foreground-with-the-screen-on) measured them again with the screen on and the harness in front, and every group matched the screen-off batches, so both caps stand. On the same phone while it was busy with other work, runs of every size took up to 14 times as long, 5,000 chapter merges included, so a smaller cap wouldn't have kept them under their targets. Busy runs are reported and set no cap.
+3. Both caps rest on quiet runs. [Batch G](#in-the-foreground-with-the-screen-on) measured them again with the screen on and the harness in front, and every group matched the screen-off batches, so both caps stand. On the same phone while it was busy with other work, runs of every size took up to 14 times as long, and 5,000 chapter merges took up to 4,678 ms, so a smaller cap wouldn't have kept them under their targets. Busy runs are reported and set no cap.
 4. Before Android offers restore or merge, a second device must run the 15,000 chapter merge and the 20,000 chapter restore within their targets. A run-time limit on write time isn't an alternative: the write is one transaction, so stopping it late would roll back the whole restore or merge.
 
 The limits rest on one phone with a 256 MiB class, as the [list below](#still-needed-from-a-physical-device) explains.
@@ -807,7 +807,8 @@ at 20,000 chapters and 1.49–1.81 MB at 1,000.
 
 Record the device model, Android version, regular memory class, build revision, test conditions, outcomes and failed attempts alongside each set of results. Still needed:
 
-- A low-memory phone below 192 MiB, an older Android version and a second device of any class. These are deferred.
+- A second device of any class, running the 15,000 chapter merge and the 20,000 chapter restore within their targets. This is required before Android offers restore or merge.
+- A low-memory phone below 192 MiB and an older Android version. These are deferred.
 - A definition of the harness's `nativeHeadroom` gate, and a device check of the Android admission reading against it.
 - A cold launch of a release-like build of the app. The scripts build none, and opening the library in the test process doesn't count.
 - A full disk on the device's own file system with the free-space check in force. The harness fills the database by capping its page count, and the full-disk merge above recorded free space without refusing on it.
