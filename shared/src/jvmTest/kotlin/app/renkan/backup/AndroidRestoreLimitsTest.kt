@@ -22,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -128,7 +129,19 @@ class AndroidRestoreLimitsTest {
     }
 
     @Test
-    fun aPhoneWithNoHeapLeftForBackupsStillOpensRestoresWithoutMerging() = phone(budget = 0) {}
+    fun aPhoneWithNoHeapLeftForBackupsRefusesAFileWithoutOfferingAMerge() {
+        // A heap of 64 MiB leaves less than nothing once an open chapter and the native reserve are set aside.
+        for (budget in listOf(0L, -16 * MIB)) phone(before = content, budget = budget) { path ->
+            val rows = libraryRows(path)
+            val (w, refused) = chosen(proto(later))
+            assertEquals(RestoreStep.Refused, refused.step, "budget $budget")
+            assertEquals(BackupState.Idle(PreviewProblem.NotEnoughMemory), refused.state, "budget $budget")
+            assertNull(refused.merge, "budget $budget")
+            w.current().end()
+            assertEquals(0, driver.writes, "budget $budget")
+            assertEquals(rows, libraryRows(path))
+        }
+    }
 
     @Test
     fun theLimitsAreTheOnesThePhoneMeasurementsSupport() {
