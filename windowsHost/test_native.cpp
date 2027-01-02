@@ -46,25 +46,36 @@ size_t aligned(size_t offset) {
     return (offset + sizeof(ULONG_PTR) - 1) & ~(sizeof(ULONG_PTR) - 1);
 }
 
-// Lays out an ObjectTypesInformation table as Windows writes it: a count, then each entry aligned to a pointer
-// with its name and a terminator right after it. The names point into the returned buffer, so it must not be copied.
-std::vector<BYTE> typeTable(const std::vector<FakeTypeRow>& rows) {
+size_t tableSize(const std::vector<FakeTypeRow>& rows) {
     size_t size = aligned(sizeof(ULONG));
-    for (const auto& row : rows) size = aligned(size + sizeof(lower::ObjectTypeEntry) + (wcslen(row.name) + 1) * sizeof(wchar_t));
-    std::vector<BYTE> data(size);
+    for (const auto& row : rows) {
+        size = aligned(size + sizeof(lower::ObjectTypeEntry) + (wcslen(row.name) + 1) * sizeof(wchar_t));
+    }
+    return size;
+}
+
+// Writes an ObjectTypesInformation table at data as Windows lays it out: a count, then each entry aligned to a
+// pointer with its name and a terminator right after it. The names point into data.
+void writeTypeTable(BYTE* data, const std::vector<FakeTypeRow>& rows) {
     ULONG count = ULONG(rows.size());
-    memcpy(data.data(), &count, sizeof(count));
+    memcpy(data, &count, sizeof(count));
     size_t offset = aligned(sizeof(ULONG));
     for (const auto& row : rows) {
         lower::ObjectTypeEntry entry{};
         USHORT bytes = USHORT(wcslen(row.name) * sizeof(wchar_t));
-        BYTE* name = data.data() + offset + sizeof(entry);
+        BYTE* name = data + offset + sizeof(entry);
         entry.name = {bytes, USHORT(bytes + sizeof(wchar_t)), reinterpret_cast<PWSTR>(name)};
         entry.index = row.index;
-        memcpy(data.data() + offset, &entry, sizeof(entry));
+        memcpy(data + offset, &entry, sizeof(entry));
         memcpy(name, row.name, bytes + sizeof(wchar_t));
         offset = aligned(offset + sizeof(entry) + bytes + sizeof(wchar_t));
     }
+}
+
+// Builds a table with writeTypeTable. The names point into the returned buffer, so it must not be copied.
+std::vector<BYTE> typeTable(const std::vector<FakeTypeRow>& rows) {
+    std::vector<BYTE> data(tableSize(rows));
+    writeTypeTable(data.data(), rows);
     return data;
 }
 
@@ -99,6 +110,116 @@ lower::Closing closeListed(const std::vector<HANDLE>& listed, const std::map<HAN
 
 HANDLE h(ULONG_PTR value) {
     return reinterpret_cast<HANDLE>(value);
+}
+
+// Answers a type table query like NtQueryObject: it asks for `room` bytes, then writes `rows` and reports
+// `reported` bytes, or the table's own size when reported is 0.
+auto typesQuery(const std::vector<FakeTypeRow>& rows, size_t room = 0, size_t reported = 0, unsigned* calls = nullptr) {
+    return [rows, room, reported, calls](void* data, ULONG size, ULONG* needed) -> NTSTATUS {
+        if (calls) ++*calls;
+        size_t wanted = (std::max)(room, tableSize(rows));
+        if (size < wanted) {
+            *needed = ULONG(wanted);
+            return lower::lengthMismatch;
+        }
+        writeTypeTable(static_cast<BYTE*>(data), rows);
+        *needed = ULONG(reported ? reported : tableSize(rows));
+        return 0;
+    };
+}
+
+// Answers a handle snapshot query like NtQueryInformationProcess with the bytes of `table`, reporting `reported`
+// bytes, or the table's own size when reported is 0.
+auto snapshotQuery(std::vector<BYTE> table, size_t reported = 0) {
+    return [table, reported](void* data, ULONG size, ULONG* needed) -> NTSTATUS {
+        if (size < table.size()) {
+            *needed = ULONG(table.size());
+            return lower::lengthMismatch;
+        }
+        memcpy(data, table.data(), table.size());
+        *needed = ULONG(reported ? reported : table.size());
+        return 0;
+    };
+}
+
+bool queryChecks() {
+    bool passed = true;
+    auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cerr << "Handle query: " << what << "\n";
+            passed = false;
+        }
+    };
+    constexpr ULONG key = 44, file = 37;
+    const std::vector<FakeTypeRow> rows{{L"File", UCHAR(file)}, {L"Key", UCHAR(key)}};
+    auto handles = snapshot(2, {{h(4), key}, {h(8), file}});
+    std::vector<HANDLE> found;
+    unsigned calls = 0;
+    expect(lower::listHandles(L"Key", typesQuery(rows, 100000, 0, &calls), snapshotQuery(handles), found) &&
+           found == std::vector<HANDLE>{h(4)} && calls == 2, "a query that needs a larger buffer must be retried");
+    auto always = [](ULONG needed) {
+        return [needed](void*, ULONG, ULONG* reported) -> NTSTATUS {
+            *reported = needed;
+            return lower::lengthMismatch;
+        };
+    };
+    expect(!lower::listHandles(L"Key", always(ULONG(5 * 1024 * 1024)), snapshotQuery(handles), found),
+           "accepted a type table past the buffer limit");
+    expect(!lower::listHandles(L"Key", always(0), snapshotQuery(handles), found),
+           "kept growing past the buffer limit");
+    expect(!lower::listHandles(L"Key", typesQuery(rows), always(ULONG(5 * 1024 * 1024)), found),
+           "accepted a handle snapshot past the buffer limit");
+    auto denied = [](void*, ULONG, ULONG*) -> NTSTATUS { return NTSTATUS(0xC0000022); };
+    expect(!lower::listHandles(L"Key", denied, snapshotQuery(handles), found), "accepted a refused type query");
+    auto empty = [](void*, ULONG, ULONG* needed) -> NTSTATUS {
+        *needed = 0;
+        return 0;
+    };
+    expect(!lower::listHandles(L"Key", empty, snapshotQuery(handles), found), "accepted a type table of no bytes");
+    expect(!lower::listHandles(L"Key", typesQuery(rows, 0, 64 * 1024 + 1), snapshotQuery(handles), found),
+           "accepted a type table longer than its buffer");
+    size_t first = aligned(sizeof(ULONG)) + sizeof(lower::ObjectTypeEntry) + 5 * sizeof(wchar_t);
+    expect(!lower::listHandles(L"Key", typesQuery(rows, 0, first), snapshotQuery(handles), found),
+           "read a type table past the bytes Windows returned");
+    auto three = snapshot(3, {{h(4), key}, {h(8), key}, {h(12), key}});
+    expect(!lower::listHandles(L"Key", typesQuery(rows), snapshotQuery(three, three.size() - sizeof(lower::HandleEntry)),
+                               found),
+           "read a handle snapshot past the bytes Windows returned");
+    expect(!lower::listHandles(L"Key", typesQuery(rows), empty, found), "accepted a handle snapshot of no bytes");
+    return passed;
+}
+
+// Opens a real key and creates an event, and checks that the live listing shows the key, not the event, and
+// that the key is gone once closed.
+bool liveChecks() {
+    bool passed = true;
+    auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cerr << "Live handles: " << what << "\n";
+            passed = false;
+        }
+    };
+    std::vector<HANDLE> keys;
+    auto listed = [&](HANDLE value) { return std::find(keys.begin(), keys.end(), value) != keys.end(); };
+    HKEY key = nullptr;
+    LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &key);
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    expect(opened == ERROR_SUCCESS && event, "could not open HKCU Software or create an event");
+    if (opened == ERROR_SUCCESS && event) {
+        expect(lower::handles(L"Key", keys), "Windows refused the listing");
+        expect(listed(key), "an open key was not listed");
+        expect(!listed(event), "an event was listed as a key");
+        std::vector<HANDLE> events;
+        expect(lower::handles(L"Event", events) && std::find(events.begin(), events.end(), event) != events.end(),
+               "an open event was not listed");
+        HANDLE value = key;
+        RegCloseKey(key);
+        key = nullptr;
+        expect(lower::handles(L"Key", keys) && !listed(value), "a closed key was still listed");
+    }
+    if (key) RegCloseKey(key);
+    if (event) CloseHandle(event);
+    return passed;
 }
 
 lower::Gate permitted() {
@@ -167,6 +288,9 @@ bool handleChecks() {
     live = {{h(4), {ok, L"Key"}}, {h(8), {ok, L"File"}}, {h(12), {ok, L"Key"}}};
     expect(match(snapshot(3, {{h(4), file}, {h(8), file}, {h(12), key}}), key, found) &&
            found == std::vector<HANDLE>{h(12)}, "a reused first File listed Files as keys");
+    closing = closeListed(found, live, attempted);
+    expect(attempted == std::vector<HANDLE>{h(12)} && closing.closed == 1 && closing.skipped == 0,
+           "closed a File listed beside a reused first File");
 
     live = {{h(4), {ok, L"Key"}}, {h(8), {ok, L"File"}}, {h(12), {vanished, L"Key"}}};
     closing = closeListed({h(4), h(8), h(12)}, live, attempted);
@@ -270,6 +394,8 @@ int main() {
         }
     }
     passed = handleChecks() && passed;
+    passed = queryChecks() && passed;
+    passed = liveChecks() && passed;
     passed = gateChecks() && passed;
     PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
     strict.RaiseExceptionOnInvalidHandleReference = strict.HandleExceptionsPermanentlyEnabled = 1;

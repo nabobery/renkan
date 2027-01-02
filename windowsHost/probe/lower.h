@@ -184,40 +184,55 @@ Closing closeIfStill(const std::vector<HANDLE>& listed, const wchar_t* type, Typ
     return result;
 }
 
-// Fills buffer with what query writes, growing it while Windows reports that it needs more room. Returns false
-// if Windows refuses or the result would pass the buffer limit.
+// Fills buffer with what query writes, growing it while Windows reports that it needs more room, and sets
+// returned to the bytes Windows reports it wrote. Returns false if Windows refuses, the result would pass the
+// buffer limit, or a success reports no bytes or more bytes than the buffer holds.
 template <class Query>
-bool queryGrowing(std::vector<BYTE>& buffer, Query query) {
-    NTSTATUS status = lengthMismatch;
-    for (int attempt = 0; attempt < 8 && status == lengthMismatch; ++attempt) {
+bool queryGrowing(std::vector<BYTE>& buffer, Query query, size_t& returned) {
+    returned = 0;
+    for (int attempt = 0; attempt < 8; ++attempt) {
         ULONG needed = 0;
-        status = query(buffer.data(), ULONG(buffer.size()), &needed);
-        if (status != lengthMismatch) break;
+        NTSTATUS status = query(buffer.data(), ULONG(buffer.size()), &needed);
+        if (status >= 0) {
+            if (!needed || needed > buffer.size()) return false;
+            returned = needed;
+            return true;
+        }
+        if (status != lengthMismatch) return false;
         auto next = grownSize(buffer.size(), needed);
         if (!next) return false;
         buffer.resize(next);
     }
-    return status >= 0;
+    return false;
+}
+
+// Lists the handles of the named type from an ObjectTypesInformation query and a ProcessHandleInformation
+// query, each called like NtQueryObject or NtQueryInformationProcess with a buffer, its size and the returned
+// length. Both tables are read only up to the length Windows returned.
+template <class TypesQuery, class SnapshotQuery>
+bool listHandles(const wchar_t* type, TypesQuery queryTypes, SnapshotQuery querySnapshot,
+                 std::vector<HANDLE>& found) {
+    found.clear();
+    std::vector<BYTE> types(64 * 1024), snapshot(64 * 1024);
+    size_t typesSize = 0, snapshotSize = 0;
+    ULONG index = 0;
+    return queryGrowing(types, queryTypes, typesSize) && typeIndex(types.data(), typesSize, type, index) &&
+           queryGrowing(snapshot, querySnapshot, snapshotSize) &&
+           matchHandles(snapshot.data(), snapshotSize, index, found);
 }
 
 // Lists this process's handles whose object type has the given name, or returns false if Windows refuses.
 inline bool handles(const wchar_t* type, std::vector<HANDLE>& found) {
-    found.clear();
-    std::vector<BYTE> types(64 * 1024);
-    ULONG index = 0;
-    if (!queryGrowing(types, [](void* data, ULONG size, ULONG* needed) {
+    return listHandles(
+        type,
+        [](void* data, ULONG size, ULONG* needed) {
             return NtQueryObject(nullptr, OBJECT_INFORMATION_CLASS(objectTypesInformation), data, size, needed);
-        }) || !typeIndex(types.data(), types.size(), type, index)) {
-        return false;
-    }
-    std::vector<BYTE> buffer(64 * 1024);
-    if (!queryGrowing(buffer, [](void* data, ULONG size, ULONG* needed) {
+        },
+        [](void* data, ULONG size, ULONG* needed) {
             return NtQueryInformationProcess(GetCurrentProcess(), PROCESSINFOCLASS(processHandleInformation), data,
                                              size, needed);
-        })) {
-        return false;
-    }
-    return matchHandles(buffer.data(), buffer.size(), index, found);
+        },
+        found);
 }
 
 inline std::string win(LSTATUS status) {
