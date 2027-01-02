@@ -919,8 +919,8 @@ Scan scan(const ScanInput& input) {
 
 // Runs scan on a thread of its own, within scanLimit, so a query that blocks cannot hold up the launcher. What the
 // scan uses it owns, so one left behind after its deadline touches nothing the launcher closes or frees. It waits on
-// parent, Renkan's process, and on the scan together, so Renkan's death ends the wait at once, however long the scan
-// would still take. Only the test build sets stallMillis, through RENKAN_HELPER_SCAN_STALL_MILLIS, to hold a scan back.
+// parent, Renkan's process, on the helper and on the scan together, so Renkan's death or the helper's end ends the
+// wait at once, however long the scan would still take. Only the test build sets stallMillis, through RENKAN_HELPER_SCAN_STALL_MILLIS, to hold a scan back.
 Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE controlEnd, HANDLE dataEnd,
                 const std::vector<relay::Target>& targets, HANDLE parent, DWORD stallMillis) {
     Scan found;
@@ -946,11 +946,16 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
         task();
         SetEvent(input->done.get());
     }).detach();
-    HANDLE waits[] = {input->done.get(), parent};
-    DWORD which = WaitForMultipleObjects(2, waits, FALSE, DWORD(std::chrono::milliseconds(scanLimit).count()));
+    HANDLE waits[] = {input->done.get(), parent, process};
+    DWORD which = WaitForMultipleObjects(3, waits, FALSE, DWORD(std::chrono::milliseconds(scanLimit).count()));
     if (which == WAIT_OBJECT_0 + 1) {
         found.parentGone = true;
         found.refused = "scan interrupted";
+        return found;
+    }
+    // The helper ended while the scan looked, so the launcher ends it and Renkan's output now, not once the scan would.
+    if (which == WAIT_OBJECT_0 + 2) {
+        found.unseen = "helper ended during the scan";
         return found;
     }
     if (which != WAIT_OBJECT_0) {
