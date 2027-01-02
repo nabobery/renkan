@@ -63,9 +63,13 @@ class ScheduledCopyIntegrationDeviceTest {
         instrumentation.sendStatus(2, Bundle().apply { putString("scheduledIntegration", message) })
     }
 
-    /** Uses only this test's own provider, so it runs in every device suite and leaves nothing behind. */
+    /**
+     * Uses only this test's own provider, so it runs in every device suite and leaves nothing behind. That provider can't
+     * report free space, so it stands for unsupported storage, and wrapped to claim support for a supported folder whose
+     * space is unknown. Each result saves a retry, and the clock moves to it before the next attempt.
+     */
     @Test
-    fun unknownSpaceMissingKeyAndLostAccessStayDistinct() = runBlocking<Unit> {
+    fun unsupportedStorageUnknownSpaceMissingKeyAndLostAccessStayDistinct() = runBlocking<Unit> {
         val tree = DocumentsContract.buildTreeDocumentUri("${context.packageName}.picked", "scheduled-space")
         val reference = tree.toString()
         val grants = TestTreePermissions(resolver) { it == tree }
@@ -95,13 +99,30 @@ class ScheduledCopyIntegrationDeviceTest {
             val store = AndroidSecretStore(work.resolve("keys"), AndroidBackupKeys(namespace))
             store.save(SECRET, RecoverySecret.generate())
             val journal = TreeJournal(work.resolve("schedule").toPath())
+            var now = 0L
+            var claimsSupport = false
             val schedule = TreeSchedule(
                 TreeAccess(grants, journal, Mutex()) { emptySet() },
-                { uri, calls -> AndroidTreeDocuments(context, uri, calls) },
-                memory, capacity, { work.usableSpace }, { 0L }, store.supplier(SECRET),
+                { uri, calls ->
+                    val provider = AndroidTreeDocuments(context, uri, calls)
+                    if (claimsSupport) object : TreeDocuments by provider { override val supportsCopies = true } else provider
+                },
+                memory, capacity, { work.usableSpace }, { now },
+                // As TreeScheduledBackups reads the secret: a store that fails is temporary, one that answers without it is not.
+                {
+                    try {
+                        store.load(SECRET) ?: throw SecretLost()
+                    } catch (_: SecretStoreFailed) {
+                        null
+                    }
+                },
             )
             schedule.confirm(reference, DailyOptions(2, encrypted = true), 0, acknowledged = true)
-            withBlockingCalls { assertNull(AndroidTreeDocuments(context, reference, it).available()) }
+            withBlockingCalls {
+                val provider = AndroidTreeDocuments(context, reference, it)
+                assertFalse(provider.supportsCopies)
+                assertNull(provider.available())
+            }
             database(work.resolve("library.db")) { db ->
                 fun assertRecorded(expected: CopyResult) {
                     val status = checkNotNull(journal.read()?.statusOfSchedule())
@@ -110,11 +131,25 @@ class ScheduledCopyIntegrationDeviceTest {
                     assertFalse(status.unfinished)
                     assertEquals("0", journal.read()?.getProperty("number"))
                 }
+                suspend fun untilTheSavedRetry() {
+                    val due = checkNotNull(schedule.status()).nextDue
+                    check(due > now)
+                    assertEquals(CopyResult.NotDue, schedule.onForeground(db))
+                    now = due
+                }
+                assertEquals(CopyResult.FolderUnsupported, schedule.onForeground(db))
+                assertRecorded(CopyResult.FolderUnsupported)
+                claimsSupport = true
+                untilTheSavedRetry()
                 assertEquals(CopyResult.CapacityUnavailable, schedule.onForeground(db))
                 assertRecorded(CopyResult.CapacityUnavailable)
+                untilTheSavedRetry()
                 keyStore().deleteEntry(namespace + SECRET)
-                assertEquals(CopyResult.KeyUnavailable, schedule.onForeground(db))
-                assertRecorded(CopyResult.KeyUnavailable)
+                // Android 11's Keystore answers a failed lookup as it does a missing key, so only later versions can say it is lost.
+                val missingKey = if (Build.VERSION.SDK_INT >= 31) CopyResult.KeyLost else CopyResult.KeyUnavailable
+                assertEquals(missingKey, schedule.onForeground(db))
+                assertRecorded(missingKey)
+                untilTheSavedRetry()
                 grants.releaseWrite(reference)
                 assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
                 assertRecorded(CopyResult.LostAccess)
@@ -151,7 +186,6 @@ class ScheduledCopyIntegrationDeviceTest {
         val root = context.noBackupFilesDir.resolve("scheduled-integration").resolve(folder)
         val state = root.resolve("trial.properties")
         val source = root.resolve("source.db")
-        var declined = 0
 
         /** Each call reopens the secret store and the schedule's journal, as a restarted app would. */
         fun schedule(
@@ -171,7 +205,7 @@ class ScheduledCopyIntegrationDeviceTest {
         /** A store that holds nothing, as on a new device. Loading from it creates no key. */
         fun emptyStore() = AndroidSecretStore(root.resolve("empty-keys"), AndroidBackupKeys("${alias}empty."))
 
-        /** The production adapter, restricted to documents this trial created. It never deletes a document. */
+        /** The production adapter, restricted to documents this trial created. It has no way to delete a document. */
         fun documents(uri: String, calls: BlockingCalls, folder: IntegrationFolder, unknownSpace: Boolean = false): TreeDocuments {
             check(uri == reference)
             val provider = AndroidTreeDocuments(context, uri, calls)
@@ -181,12 +215,6 @@ class ScheduledCopyIntegrationDeviceTest {
                 override fun create(name: String) = provider.create(name).also(folder::created)
                 override fun input(id: String) = provider.input(folder.requireCreated(id))
                 override fun output(id: String) = provider.output(folder.requireCreated(id))
-
-                override fun deleteIfUnchanged(id: String, digest: String): Boolean {
-                    check(!provider.deleteIfUnchanged(folder.requireCreated(id), digest))
-                    declined++
-                    return false
-                }
             }
         }
 
@@ -241,8 +269,10 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(DAY, unknown.lastSuccess)
                 assertFalse(unknown.unfinished)
                 assertEquals(2, folder.documents.size)
+                assertEquals(CopyResult.NotDue, schedule.onForeground(db))
+                now = unknown.nextDue
                 repeat(3) { run ->
-                    assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+                    assertEquals(CopyResult.Saved, schedule.onForeground(db))
                     if (run == 1) {
                         val near = checkNotNull(schedule.retention())
                         assertEquals(TreeRoom.OneLeft, near.room)
@@ -261,7 +291,6 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(CopyResult.TooLarge, blocked.schedule.result)
                 assertEquals(now - DAY, blocked.schedule.lastSuccess)
                 assertEquals(capacity.maxFiles, folder.documents.size)
-                assertEquals(3, trial.declined)
                 val oldest = withBlockingCalls { calls ->
                     val documents = trial.documents(trial.reference, calls, folder)
                     for (document in folder.documents) requireEncrypted(documents, calls, document)
@@ -302,7 +331,7 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(TreeSizeLimit.Folder, freed.sizeLimit)
                 assertEquals(now - DAY, freed.schedule.lastSuccess)
                 now += DAY
-                assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
                 val journal = checkNotNull(TreeJournal(trial.root.resolve("schedule").toPath()).read())
                 assertEquals("6", journal.getProperty("number"))
                 assertFalse(journal.containsKey("owned.1"))
@@ -312,7 +341,6 @@ class ScheduledCopyIntegrationDeviceTest {
                 assertEquals(TreeRoom.Blocked, resumed.room)
                 assertEquals(TreeCleanup.Pending, resumed.cleanup)
                 assertNull(resumed.sizeLimit)
-                assertEquals(1, trial.declined)
                 withBlockingCalls { calls -> requireEncrypted(trial.documents(trial.reference, calls, folder), calls, folder.documents.last()) }
 
                 val locked = trial.schedule(folder, journal = "locked", locked = true).discover(trial.reference)

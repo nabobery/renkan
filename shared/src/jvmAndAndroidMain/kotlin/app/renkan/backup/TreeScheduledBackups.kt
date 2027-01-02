@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -207,9 +208,18 @@ internal class TreeScheduledBackups(
     /** The name a secret is kept under. Its identifier isn't secret: the schedule's records hold it. */
     private fun keyName(identifier: String) = identifier.take(32)
 
+    /**
+     * The secret the records name, or null while the store can't be read. Throws [SecretLost] when the store answers
+     * and holds none under that name, since then no wait brings it back.
+     */
     private suspend fun storedSecret(): RecoverySecret? = withContext(Dispatchers.IO) {
         val identifier = access.journal.read()?.getProperty("secretId") ?: return@withContext null
-        keys.loadOrNull(keyName(identifier))
+        val secret = try {
+            keys.load(keyName(identifier))
+        } catch (_: SecretStoreFailed) {
+            return@withContext null
+        }
+        secret ?: throw SecretLost()
     }
 
     /**
@@ -225,7 +235,7 @@ internal class TreeScheduledBackups(
 
     /** Only encrypted schedules may name a secret, and they must name a valid one. */
     private fun owner(settings: Properties): DailyStatus? = try {
-        settings.statusOfSchedule()?.takeIf { status -> status.encrypted == (status.secretId?.let(::Sha256) != null) }
+        settings.treeStatus()?.takeIf { status -> status.encrypted == (status.secretId?.let(::Sha256) != null) }
     } catch (_: RuntimeException) {
         null
     }
@@ -245,9 +255,14 @@ internal class TreeScheduledBackups(
                 if (failure is CancellationException) throw failure
                 null
             }
+            var hidden = false
             val result = if (opened == null) CopyResult.Failed else withContext(NonCancellable) {
                 try {
-                    schedule.onForeground(opened) { admitted(current) }
+                    schedule.onForeground(opened) {
+                        val shown = visible.value
+                        hidden = !shown
+                        admitted(current, shown)
+                    }
                 } catch (_: Exception) {
                     CopyResult.Failed
                 }
@@ -255,6 +270,12 @@ internal class TreeScheduledBackups(
             // A reading cancelled when every window was hidden is made again once one is shown.
             if ((result != CopyResult.NotDue && report(current, result)) || first) refresh()
             first = false
+            // A window can be shown again before this loop hears that every one was hidden, which then goes unnoticed,
+            // so a check refused while hidden is made again once one is shown.
+            if (hidden) {
+                visible.first { it }
+                continue
+            }
             val next = try {
                 schedule.status()?.nextDue
             } catch (failure: Exception) {
@@ -272,8 +293,8 @@ internal class TreeScheduledBackups(
         }
     }
 
-    /** Whether a copy may still start for the schedule started at [current], once the operation lock is held. */
-    private fun admitted(current: Long) = !closed && visible.value && active.value == current
+    /** Whether a copy may still start for the schedule started at [current] while a window is [shown], once the operation lock is held. */
+    private fun admitted(current: Long, shown: Boolean) = !closed && shown && active.value == current
 
     /** A tree the person picked. A picker that fails counts as one they cancelled. */
     private suspend fun pick(): String? = try {
@@ -313,7 +334,11 @@ internal class TreeScheduledBackups(
             state.copy(
                 schedule = describe(read),
                 manualCleanup = read.room.cleanup(),
-                problem = state.problem.takeUnless { it == ScheduleProblem.SettingsUnreadable },
+                // A refusal while a copy was checked holds only until that check ends.
+                problem = state.problem.takeUnless {
+                    it == ScheduleProblem.SettingsUnreadable || (it == ScheduleProblem.CopyUnfinished && !schedule.writing)
+                },
+                forgetUnfinished = state.forgetUnfinished.takeIf { read.schedule.unfinished },
             ).noticed(state)
         }
     }
@@ -367,7 +392,8 @@ internal class TreeScheduledBackups(
             mutableState.update { it.copy(working = true, problem = null) }
             val room = schedule.folderRoom(tree)
             chosen = tree
-            mutableState.update { it.copy(folder = label(tree), manualCleanup = room.cleanup(), working = false) }
+            val problem = ScheduleProblem.FolderUnsupported.takeIf { room == TreeRoom.Unsupported }
+            mutableState.update { it.copy(folder = label(tree), manualCleanup = room.cleanup(), working = false, problem = problem) }
         }
     }
 
@@ -377,7 +403,11 @@ internal class TreeScheduledBackups(
             access.update { settings ->
                 requireNotNull(settings)
                 require(settings.getProperty("tree") == tree && owner(settings)?.unfinished == true)
-                settings
+                // Renewed access is the person's answer to a failure, so the check it wakes needn't wait.
+                settings.apply {
+                    remove("retry")
+                    remove("failures")
+                }
             }
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
@@ -397,6 +427,7 @@ internal class TreeScheduledBackups(
             val tree = chosen ?: return@background refuse(ScheduleProblem.NoFolder)
             mutableState.update { it.copy(working = true, problem = null) }
             val room = schedule.folderRoom(tree)
+            if (room == TreeRoom.Unsupported) return@background refuse(ScheduleProblem.FolderUnsupported)
             if (room == TreeRoom.Blocked) {
                 mutableState.update { it.copy(manualCleanup = ManualCleanup.Blocked) }
                 return@background refuse(ScheduleProblem.FolderUnusable)
@@ -487,7 +518,8 @@ internal class TreeScheduledBackups(
 
     /**
      * Stops the timer, checks an attempt left unfinished, then saves that the schedule is off before its secret is removed.
-     * The schedule stays on while an unfinished copy can't be checked, as [ScheduledBackups.turnOff] says.
+     * While an unfinished copy can't be checked, the schedule stays on and [ScheduleState.forgetUnfinished] asks whether
+     * to forget it, as [ScheduledBackups.turnOff] says.
      */
     override fun turnOff() = background {
         changes.withLock {
@@ -495,26 +527,67 @@ internal class TreeScheduledBackups(
             if (!shown.scheduled) return@background
             stopTimer()
             choosing++
-            mutableState.update { it.copy(working = true, problem = null) }
+            mutableState.update { it.copy(working = true, problem = null, forgetUnfinished = null) }
             // A copy that started, or holds the lock to start, finishes or declines before the schedule is checked.
             access.operations.withLock {}
             val problem = try {
+                // A folder or key read as missing can be a temporary failure, so only the person lets the copy go.
+                checkUnfinished()?.let { copy ->
+                    // Asked before the timer starts again, so that a reading which finds the copy checked drops it.
+                    mutableState.update { it.copy(forgetUnfinished = copy) }
+                    keepOn()
+                    return@background mutableState.update { it.copy(working = false) }
+                }
                 stop()
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 ScheduleProblem.SettingsFailed
             }
             if (problem == null) return@background showOff()
-            val tree = readSettings().getOrNull()?.getProperty("tree")
-            if (tree != null) {
-                start(tree)
-            } else {
-                // Whether the schedule is off isn't known: it stays shown, its timer reads the records before a copy, and
-                // they are read again, and a turn-off saved again, when a window is shown or foreground runs.
-                settingsUnknown = true
-                startTimer()
-            }
+            keepOn()
             refuse(problem)
+        }
+    }
+
+    override fun forgetUnfinished(copy: UnfinishedCopy) = background {
+        changes.withLock {
+            val shown = mutableState.value
+            if (!shown.scheduled || shown.forgetUnfinished != copy) return@background
+            // A copy being made or checked now can finish or replace the attempt, so the answer waits for it to end. The
+            // refusal is shown only while that check still runs, since a reading after it clears the refusal.
+            if (schedule.writing) {
+                return@background mutableState.update { if (schedule.writing) it.copy(problem = ScheduleProblem.CopyUnfinished) else it }
+            }
+            stopTimer()
+            choosing++
+            mutableState.update { it.copy(working = true, problem = null) }
+            val problem = try {
+                stop(abandoning = copy)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                ScheduleProblem.SettingsFailed
+            }
+            if (problem == null) return@background showOff()
+            mutableState.update { it.copy(forgetUnfinished = null) }
+            keepOn()
+            refuse(problem)
+        }
+    }
+
+    override fun keepChecking() = background {
+        changes.withLock { mutableState.update { it.copy(forgetUnfinished = null) } }
+    }
+
+    /** Shows the schedule again, with its timer, after it stayed on. */
+    private suspend fun keepOn() {
+        val tree = readSettings().getOrNull()?.getProperty("tree")
+        if (tree != null) {
+            start(tree)
+        } else {
+            // Whether the schedule is off isn't known: it stays shown, its timer reads the records before a copy, and
+            // they are read again, and a turn-off saved again, when a window is shown or foreground runs.
+            settingsUnknown = true
+            startTimer()
         }
     }
 
@@ -523,7 +596,7 @@ internal class TreeScheduledBackups(
         mutableState.update {
             it.copy(
                 folder = null, scheduled = false, schedule = null, working = false, problem = null, notice = null,
-                manualCleanup = ManualCleanup.Normal,
+                manualCleanup = ManualCleanup.Normal, forgetUnfinished = null,
             )
         }
     }
@@ -537,22 +610,43 @@ internal class TreeScheduledBackups(
         }
     }
 
-    private suspend fun stop(): ScheduleProblem? {
+    /**
+     * Checks a copy the records leave unfinished and returns the question turning off asks while one still is. Throws
+     * when the records can't be read or name no well-formed schedule.
+     */
+    private suspend fun checkUnfinished(): UnfinishedCopy? {
+        val settings = withContext(Dispatchers.IO) { access.journal.read() } ?: return null
+        checkNotNull(owner(settings))
+        if (settings.unfinishedAttempt() == null) return null
+        report(epoch, schedule.onForeground(library.openDatabase()))
+        val after = withContext(Dispatchers.IO) { access.journal.read() } ?: return null
+        val status = checkNotNull(owner(after))
+        val attempt = after.unfinishedAttempt() ?: return null
+        return UnfinishedCopy(encrypted = status.encrypted, attempt = attempt)
+    }
+
+    /**
+     * Saves that the schedule is off, then removes its secret. With [abandoning], the unfinished copy it names is
+     * forgotten, and only while the records still name it. Its file stays in the folder.
+     */
+    private suspend fun stop(abandoning: UnfinishedCopy? = null): ScheduleProblem? {
         val settings = withContext(Dispatchers.IO) { access.journal.read() }
         val current = settings?.let { owner(it) ?: return ScheduleProblem.SettingsFailed }
-        if (current?.unfinished == true) {
-            report(epoch, schedule.onForeground(library.openDatabase()))
-            if (schedule.status()?.unfinished == true) return ScheduleProblem.CopyUnfinished
-        }
+        if (abandoning != null && settings?.unfinishedAttempt() != abandoning.attempt) return ScheduleProblem.UnfinishedCopyChanged
         val name = current?.secretId?.let(::keyName)
         if (name != null && !withContext(Dispatchers.IO) { removals.record(name) }) return ScheduleProblem.SettingsFailed
+        val disable: suspend () -> Unit = if (abandoning == null) ({ schedule.disable() }) else ({ schedule.abandon(abandoning.attempt) })
         try {
-            schedule.disable()
+            disable()
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
+            if (failure is UnfinishedCopyChanged) {
+                if (name != null) withContext(Dispatchers.IO) { removals.drop(name) }
+                return ScheduleProblem.UnfinishedCopyChanged
+            }
             // A failed save can be readable before it lasts, so only a save that returns lets the secret go.
             val saved = try {
-                schedule.disable()
+                disable()
                 true
             } catch (again: Exception) {
                 if (again is CancellationException) throw again
@@ -733,7 +827,7 @@ internal fun TreeRoom.cleanup() = when (this) {
     TreeRoom.Available -> ManualCleanup.Normal
     TreeRoom.OneLeft -> ManualCleanup.NearLimit
     TreeRoom.Blocked -> ManualCleanup.Blocked
-    TreeRoom.Unknown -> ManualCleanup.Unknown
+    TreeRoom.Unknown, TreeRoom.Unsupported -> ManualCleanup.Unknown
 }
 
 private val treeTimes = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)

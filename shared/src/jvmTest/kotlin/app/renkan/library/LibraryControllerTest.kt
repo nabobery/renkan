@@ -2,6 +2,7 @@ package app.renkan.library
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import app.renkan.activation.PackageApproval
@@ -70,6 +71,8 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -339,6 +342,11 @@ class LibraryControllerTest {
             }
         }
 
+        /** Guards [running], which is true while [runUntil] runs a held coroutine. */
+        private val lock = ReentrantLock()
+        private val ran = lock.newCondition()
+        private var running = false
+
         /**
          * Runs held coroutines one at a time on the calling thread until [controller] shows a state
          * that satisfies [predicate], and returns it. Nothing held runs after that state is shown.
@@ -351,7 +359,28 @@ class LibraryControllerTest {
                 check(System.nanoTime() < deadline) { "Never showed the expected state: $state" }
                 // Work that finished elsewhere may show the state without dispatching here, so the wait is short.
                 val (_, block) = held.poll(1, MILLISECONDS) ?: continue
-                block.run()
+                lock.withLock { running = true }
+                try {
+                    block.run()
+                } finally {
+                    lock.withLock {
+                        running = false
+                        ran.signalAll()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Waits, on the library's thread as a transaction begins, until the coroutine [runUntil] runs has suspended. A
+         * transaction that ended before its caller suspended would hand its result back without a dispatch, and the
+         * caller would go on within the same run, past the states [runUntil] stops at.
+         */
+        fun awaitHeldSuspended() = lock.withLock {
+            var left = 10_000_000_000L
+            while (running) {
+                check(left > 0) { "A held coroutine ran on while the library waited for it." }
+                left = ran.awaitNanos(left)
             }
         }
     }
@@ -2400,9 +2429,20 @@ class LibraryControllerTest {
     fun actionsStayUnavailableFromAcceptingRemovalsAndRestoresUntilTheLastOneIsShownEvenWhenOneFails() = library {
         val dispatcher = PausableDispatcher()
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                val connection = BundledSQLiteDriver().open(fileName)
+                return object : SQLiteConnection by connection {
+                    override fun prepare(sql: String): SQLiteStatement {
+                        if (sql.startsWith("BEGIN")) dispatcher.awaitHeldSuspended()
+                        return connection.prepare(sql)
+                    }
+                }
+            }
+        }
         try {
             picker.choose(series(), archive("Other/Ch. 9.cbz", "9"))
-            val controller = open(scope = scope)
+            val controller = open(scope = scope, database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
             controller.run { addFolder() }
             val (series, other) = controller.run { addFile() }.editions
             val asked = picker.asked.toList()

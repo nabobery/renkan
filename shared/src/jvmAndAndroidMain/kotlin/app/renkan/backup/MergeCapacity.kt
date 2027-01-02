@@ -17,7 +17,10 @@ internal enum class MergePhase {
 }
 
 /** [effects] counts what the plan would write, and is 0 until it is known. */
-internal data class MergeUsage(val phase: MergePhase, val file: RestoreUsage, val limits: MergeLimits, val effects: Int = 0)
+internal data class MergeUsage(val phase: MergePhase, val file: RestoreUsage, val limits: MergeLimits, val effects: Int = 0) {
+    /** The least a set of this comparison's facts may take: what the measured runs asked for, so that two sets fit. */
+    fun leastBytes() = limits.maxKeptBytes + limits.maxTitleBytes
+}
 
 /**
  * Names the bytes that the facts and one plan of a comparison may take beside the decoded file, or null to decline.
