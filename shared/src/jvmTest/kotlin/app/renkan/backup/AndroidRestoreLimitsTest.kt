@@ -22,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,14 +67,14 @@ class AndroidRestoreLimitsTest {
         }
     }
 
-    private class Phone(path: String, freeSpace: (Path) -> Long, nativeRoom: () -> Long?) {
+    private class Phone(path: String, freeSpace: (Path) -> Long, nativeRoom: () -> Long?, budget: Long = PHONE_BUDGET) {
         val driver = RestoreDriver()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope, LocalChapterIndexer(), {}, null, open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) })
-        val restores = androidRestores(library, Path.of("$path.backups"), PHONE_BUDGET, scope, freeSpace, nativeRoom)
+        val restores = androidRestores(library, Path.of("$path.backups"), budget, scope, freeSpace, nativeRoom)
 
         fun window(bytes: ByteArray) = restores.openWindow { entry ->
             if (!entry.claim()) return@openWindow null
@@ -99,10 +100,11 @@ class AndroidRestoreLimitsTest {
         before: Fields? = null,
         freeSpace: (Path) -> Long = { ANDROID_WRITE_SPACE },
         nativeRoom: () -> Long? = { ANDROID_NATIVE_RESERVE },
+        budget: Long = PHONE_BUDGET,
         block: suspend Phone.(String) -> Unit,
     ) = libraryTest { path ->
         if (before != null) seed(path, fields = before)
-        val phone = Phone(path, freeSpace, nativeRoom)
+        val phone = Phone(path, freeSpace, nativeRoom, budget)
         withTimeout(60_000) {
             try {
                 phone.library.state.first { it.loaded && it.categoriesCurrent }
@@ -124,6 +126,22 @@ class AndroidRestoreLimitsTest {
             frame.step == RestoreStep.Refused || frame.merge != null || frame.state is BackupState.Shown || frame.state is BackupState.AppNeeded
         if (w.frame.first(::settled).state is BackupState.AppNeeded) w.readAs(AndroidBackupApp.Komikku)
         return w to w.frame.first { settled(it) && it.state !is BackupState.AppNeeded }
+    }
+
+    @Test
+    fun aPhoneWithNoHeapLeftForBackupsRefusesAFileWithoutOfferingAMerge() {
+        // A heap of 64 MiB leaves less than nothing once an open chapter and the native reserve are set aside.
+        for (budget in listOf(0L, -16 * MIB)) phone(before = content, budget = budget) { path ->
+            driver.seesMerges = true
+            val rows = libraryRows(path)
+            val (w, refused) = chosen(proto(later))
+            assertEquals(RestoreStep.Refused, refused.step, "budget $budget")
+            assertEquals(BackupState.Idle(PreviewProblem.NotEnoughMemory), refused.state, "budget $budget")
+            assertNull(refused.merge, "budget $budget")
+            w.current().end()
+            assertEquals(0, driver.writes, "budget $budget")
+            assertEquals(rows, libraryRows(path))
+        }
     }
 
     @Test
