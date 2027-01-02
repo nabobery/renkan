@@ -808,7 +808,8 @@ CanaryResult canaryCheck(HANDLE process, const std::vector<relay::Target>& targe
 // outside. The scan's pipe ends are duplicates of the launcher's own handles to the helper's ends of its pipes, the
 // only pipes it may hold.
 Scan scan(const ScanInput& input) {
-    if (input.stallMillis) Sleep(input.stallMillis);
+    // A helper that ends cuts the stall short, so the scan's copies of the helper's pipe ends close soon after it.
+    if (input.stallMillis) WaitForSingleObject(input.process.get(), input.stallMillis);
     Scan found;
     auto refuse = [&](const string& why) {
         if (found.refused.empty()) found.refused = why;
