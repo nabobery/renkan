@@ -24,6 +24,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.reader.ReaderLimits
 import java.io.File
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -56,6 +57,8 @@ class AndroidRestoresDeviceTest {
     /** What the app leaves for backups beside an open chapter and everything else it holds. */
     private val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - 32L * 1024 * 1024
 
+    /** Also runs first, so a run stopped before its own clean-up leaves the next one nothing. */
+    @BeforeTest
     @AfterTest
     fun tearDown() {
         runCatching { context.contentResolver.releasePersistableUriPermission(uri, READ) }
