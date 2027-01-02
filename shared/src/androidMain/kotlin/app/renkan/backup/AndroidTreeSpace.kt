@@ -19,6 +19,9 @@ import kotlinx.coroutines.CancellationException
 
 private const val EXTERNAL_STORAGE = "com.android.externalstorage.documents"
 
+/** Whether a tree from [authority] can report free space on Android [sdk]: only this device's own storage, from Android 11. */
+internal fun treeReportsSpace(sdk: Int, authority: String?) = sdk >= 30 && authority == EXTERNAL_STORAGE
+
 internal class AndroidTreeSpace(private val context: Context, private val calls: BlockingCalls) {
     private val resolver = context.contentResolver
 
@@ -38,6 +41,20 @@ internal class AndroidTreeSpace(private val context: Context, private val calls:
         }
         calls.checkpoint()
         return bytes
+    }
+
+    /** Whether the volume that holds [tree] is mounted, or null when that can't be told, as for other providers. */
+    fun volumeMounted(tree: Uri): Boolean? {
+        if (tree.authority != EXTERNAL_STORAGE) return null
+        val id = try {
+            DocumentsContract.getTreeDocumentId(tree)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (':' !in id) return null
+        val storage = context.getSystemService(StorageManager::class.java) ?: return null
+        val volumes = storage.storageVolumes.map { StoredVolume(it.uuid, it.isPrimary, it.state == Environment.MEDIA_MOUNTED) }
+        return treeVolumeMounted(id.substringBefore(':'), volumes)
     }
 
     @RequiresApi(30)
@@ -84,6 +101,15 @@ internal fun mediaVolume(item: Uri?): String? {
     val name = MediaStore.getVolumeName(item)
     return name.takeIf { item == MediaStore.Files.getContentUri(name, id) }
 }
+
+internal class StoredVolume(val uuid: String?, val primary: Boolean, val mounted: Boolean)
+
+/**
+ * Whether the one volume a storage tree id names by [volume], `primary` or a removable volume's identifier, is mounted.
+ * Null when no volume or more than one matches.
+ */
+internal fun treeVolumeMounted(volume: String, volumes: List<StoredVolume>): Boolean? =
+    volumes.singleOrNull { if (volume == "primary") it.primary else !it.primary && it.uuid.equals(volume, ignoreCase = true) }?.mounted
 
 internal class TreeVolume(val name: String?, val primary: Boolean, val mounted: Boolean, val available: () -> Long?)
 

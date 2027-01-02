@@ -21,6 +21,9 @@ internal interface SecretStore {
 /** The store failed. It never carries the secret, a path or what a store tool printed. */
 internal class SecretStoreFailed : Exception()
 
+/** The store answered that it holds no secret under the name a schedule's records give. */
+internal class SecretLost : Exception()
+
 /** A name can't start with a hyphen, which a store tool would read as an option. */
 internal val storedName = Regex("[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 
