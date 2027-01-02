@@ -516,10 +516,10 @@ class SourceControllerTest {
         assertEquals(SourceProblem.ServerFailed, assertIs<PageStatus.Failed>(state.sources[1].status).cause.sourceProblem())
 
         sources.searchMore(state.sources[0].source)
-        assertEquals(listOf("seed 1", "seed 2"), found { it.sources[0].status == PageStatus.Complete }.sources[0].entries.map { it.title })
+        assertEquals(listOf("seed 1", "seed 2"), found { it.sources.getOrNull(0)?.status == PageStatus.Complete }.sources[0].entries.map { it.title })
         failing = false
         sources.retrySearch(state.sources[1].source)
-        assertEquals(second.id, found { it.sources[1].status == PageStatus.More }.sources[1].source.id)
+        assertEquals(second.id, found { it.sources.getOrNull(1)?.status == PageStatus.More }.sources[1].source.id)
         assertEquals(first.id, state.sources[0].source.id)
         assertEquals(emptyList(), library.openDatabase().read { it.series() })
         sources.search(" ")
@@ -1359,9 +1359,9 @@ class SourceControllerTest {
         until { state -> state.sources.map { it.standing } == listOf(SourceStanding.OffWithoutExtension, SourceStanding.ExtensionMissing) }
 
         approve(address = "https://again.example/index.pb")
-        val offered = until { state -> state.sources.all { it.standing is SourceStanding.OtherExtension } }.sources
+        val offered = until { state -> state.sources.size == 2 && state.sources.all { it.standing is SourceStanding.OtherExtension } }.sources
         sources.reconnect(offered[0])
-        val after = until { it.sources[0].standing == SourceStanding.Ready }.sources
+        val after = until { it.sources.getOrNull(0)?.standing == SourceStanding.Ready }.sources
         assertEquals(instances.map { it.id }, after.map { it.id })
         assertIs<SourceStanding.OtherExtension>(after[1].standing)
         assertEquals(before, stored())
@@ -1473,7 +1473,7 @@ class SourceControllerTest {
 
         secrets.keeping = {}
         sources.changeKey(shown.sources.single().id, "the-key")
-        until { it.notice == null && it.sources.single().standing == SourceStanding.Ready }
+        until { it.notice == null && it.sources.singleOrNull()?.standing == SourceStanding.Ready }
     }
 
     @Test
@@ -2655,7 +2655,7 @@ class SourceControllerTest {
         val add = assertNotNull(sources.currentOpeningEnd)
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        until { state -> state.sources.single { it.id == source.id }.standing == SourceStanding.ExtensionDamaged }
+        until { state -> state.sources.singleOrNull { it.id == source.id }?.standing == SourceStanding.ExtensionDamaged }
         go.complete(Unit)
         // The add's end shares the wait for its start with the half second its end was once watched for.
         withTimeout(20_500.milliseconds - started.elapsedNow()) { add() }
