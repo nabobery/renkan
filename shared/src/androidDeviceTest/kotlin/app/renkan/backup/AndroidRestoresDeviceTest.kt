@@ -196,7 +196,7 @@ class AndroidRestoresDeviceTest {
     fun aBackupOneChapterPastTheCapIsRefusedWithNothingWritten() {
         // Made first, so that listing it can only come back empty when it is.
         assertTrue(copies.isDirectory || copies.mkdirs())
-        pick(CapacitySpec(Shape.Uniform, chapters = ANDROID_CHAPTER_CAP, seed = 3, overBy = 1))
+        pick(CapacitySpec(Shape.Uniform, chapters = ANDROID_RESTORE_CHAPTER_CAP, seed = 3, overBy = 1))
         app {
             assertTrue(isFresh())
             // Opening the library may write its schema. Only what the file does from here on counts.

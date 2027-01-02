@@ -11,10 +11,11 @@ import kotlinx.coroutines.CoroutineScope
  * [directory] while they are read. [availableBytes] is the heap left beside everything else the app may hold while a
  * backup is shown, and splits into a share for the preview and one for a merge.
  *
- * A backup with more than [ANDROID_CHAPTER_CAP] chapters is refused before anything is written. So is a write while the
- * volume that holds the library has less than [ANDROID_WRITE_SPACE] bytes free, or any work while the system can give
- * the process less than [ANDROID_NATIVE_RESERVE] bytes of native memory, and when either can't be read. The app doesn't
- * make one yet: restoring and merging stay off on Android until the 2 s write target is settled for phones (ADR 0020).
+ * A backup with more than [ANDROID_RESTORE_CHAPTER_CAP] chapters is refused before anything is written, and a merge of
+ * one with more than [ANDROID_MERGE_CHAPTER_CAP] before anything is compared. So is a write while the volume that holds
+ * the library has less than [ANDROID_WRITE_SPACE] bytes free, or any work while the system can give the process less
+ * than [ANDROID_NATIVE_RESERVE] bytes of native memory, and when either can't be read. The app doesn't make one yet:
+ * restoring and merging stay off on Android (ADR 0020).
  */
 class AndroidRestores internal constructor(
     library: LibraryController,
