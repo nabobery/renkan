@@ -1089,6 +1089,7 @@ class SourceControllerTest {
         }
         val ending = CompletableDeferred<Unit>()
         val ended = CompletableDeferred<Unit>()
+        var asking: Job? = null
         try {
             val checked = gateway.sourceChanges.value
             extensionsChanged()
@@ -1110,16 +1111,20 @@ class SourceControllerTest {
             // Shown Off while turning it off still ends it. The gateway refuses it at once meanwhile and asks it nothing.
             // Asked apart from the test, since one that waited for the end instead could not be cancelled meanwhile.
             assertTrue(running.alive)
-            val asking = scope.async { runCatching { gateway.titles(source.id, SourceQuery.Popular, 1) } }
-            val refused = assertIs<SourceFailure>(withTimeout(20_000) { asking.await() }.exceptionOrNull())
+            val call = scope.async { runCatching { gateway.titles(source.id, SourceQuery.Popular, 1) } }
+            asking = call
+            val refused = assertIs<SourceFailure>(withTimeout(20_000) { call.await() }.exceptionOrNull())
             assertEquals(SourceProblem.Unavailable, refused.problem)
             ended.complete(Unit)
             withTimeout(20_000) { running.ending.await() }
             assertEquals(before, running.asked.get())
             assertEquals(listOf(running), runner.started.toList())
         } finally {
+            // Cancelled before the end is let go, so a call still waiting behind it stops there instead of starting a source.
+            asking?.cancel()
             showing.complete(Unit)
             ended.complete(Unit)
+            withContext(NonCancellable) { withTimeoutOrNull(20_000) { asking?.join() } }
         }
     }
 
