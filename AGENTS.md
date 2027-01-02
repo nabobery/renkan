@@ -23,6 +23,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
 | `desktopApp` | Desktop launcher, AWT and Swing pickers, DMG and MSI packaging | Thin launcher and window wiring only. |
 | `macHost` | Standalone macOS XPC confinement probe | Use synthetic fixtures only. Live checks erase the contents of the fixed test worker's Data directory. See [the probe guide](macHost/README.md) before running them. |
+| `windowsHost/` | Windows helper confinement prototype: launcher, trusted probe and denial suite. | Not wired into the app. No extension code. |
 | `iosApp` | Xcode project and SwiftUI wrapper linking the static `Shared` framework | Thin Apple shell only. |
 
 ## Commands
