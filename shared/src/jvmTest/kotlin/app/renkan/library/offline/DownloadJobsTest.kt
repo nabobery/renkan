@@ -10,6 +10,7 @@ import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadState
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceProblem
+import app.renkan.testing.Gate
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -17,6 +18,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -185,7 +187,24 @@ class DownloadJobsTest {
         clock = { error("Cannot check the time") }
         enqueue(chapters(source()).first())
         checkJob(retry = true)
-        assertEquals(DownloadQueueStop.StatusNotSaved, queue.state.value.stopped)
+        // A wake after the job's last check starts another turn, which stores the unsaved check and clears the stop
+        // before its pick fails again, so the queue's state can show no stop. An idle check says why it stopped.
+        val picking = CompletableDeferred<Unit>()
+        val pick = Gate("the next pick")
+        queue.beforePick = {
+            picking.complete(Unit)
+            pick.pass(10.seconds)
+        }
+        try {
+            queue.wake()
+            picking.await()
+            val idle = scope.async(start = CoroutineStart.UNDISPATCHED) { queue.awaitIdle() }
+            pick.release()
+            assertEquals(DownloadQueueStop.StatusNotSaved, idle.await().stopped)
+        } finally {
+            pick.release()
+        }
+        pick.open()
     }
 
     private suspend fun QueueFixture.checkJob(retry: Boolean, kept: String? = null) {
