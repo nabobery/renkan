@@ -1,6 +1,7 @@
 package app.renkan.activation
 
 import app.renkan.activation.DesktopExtensionBench.Listing
+import app.renkan.library.storage.SourceServer
 import app.renkan.library.storage.libraryTest
 import app.renkan.source.ChildProcessLauncher
 import app.renkan.source.HelperFrameType
@@ -10,6 +11,8 @@ import app.renkan.source.HelperProcess
 import app.renkan.source.HelperSupervisor
 import app.renkan.source.HelperVerdict
 import app.renkan.source.ScriptedHelper
+import app.renkan.source.SourceAccess
+import app.renkan.source.SourceBroker
 import app.renkan.source.HelperWire
 import app.renkan.source.TestCode
 import java.io.FilterInputStream
@@ -221,6 +224,24 @@ internal class DesktopTrialTest {
         } finally {
             withTimeout(60.seconds) { bench.close() }
         }
+    }
+
+    @Test
+    fun closingTheBenchEndsTheHelperOfASourceItOpened() = libraryTest { path ->
+        val fixtures = FixtureJars(directory)
+        val bench = DesktopExtensionBench.open(path, directory.resolve("store"), Judged(scripted("echo"), PASSED), fixtures.signer, limits)
+        val packageName = "fixture.calm"
+        val broker = SourceBroker(SourceAccess.Server(SourceServer.parse("http://127.0.0.1:9")!!, "X-API-Key", "key"), allowLoopbackHttp = true)
+        val guest = try {
+            bench.listings = listOf(Listing(packageName, 20, ScriptedHelper.TRIAL_SOURCE.id.value, fixtures.jar(packageName, 20, "fixture.calm.CalmFactory", "fixture/calm")))
+            assertNull(bench.install(bench.addRepository(), packageName).problem)
+            // A test that fails before it ends the source leaves it to the bench.
+            bench.open(packageName, ScriptedHelper.TRIAL_SOURCE.id.value, broker).first
+        } finally {
+            withTimeout(60.seconds) { bench.close() }
+        }
+        assertTrue(guest.died)
+        assertTrue(withTimeout(10.seconds) { guest.awaitExit() })
     }
 
     private companion object {

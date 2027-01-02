@@ -109,6 +109,9 @@ internal class DesktopExtensionBench private constructor(
     /** Every helper the bench started, in order. */
     val helpers = CopyOnWriteArrayList<WatchedHelper>()
 
+    /** The source helpers [open] started, which [close] ends. */
+    private val opened = CopyOnWriteArrayList<DesktopGuest>()
+
     /** One helper: everything it sent Renkan, and when the supervisor ended it and when the system confirmed it gone. */
     class WatchedHelper internal constructor(val process: HelperProcess) {
         val sent = HelperIngress()
@@ -228,14 +231,19 @@ internal class DesktopExtensionBench private constructor(
     suspend fun open(packageName: String, sourceId: Long, broker: SourceBroker): Pair<DesktopGuest, SourceRelay> {
         val active = checkNotNull(record(packageName).active) { "$packageName has no active version." }
         val jar = checkNotNull(JarPackageInspector.snapshot(files, active)) { "The active version no longer passes its checks." }
-        val guest = supervisor.start()
+        val guest = supervisor.start().also(opened::add)
         val relay = SourceRelay(guest, broker, 20.seconds, imageDeadline = { delay(it) })
         relay.awaitOpen(guest.open(SourceId(sourceId), emptyMap(), jar, relay), 20.seconds)
         return guest to relay
     }
 
+    /** Ends every source helper [open] started, also one a failed test left running, and then the controllers. */
     suspend fun close() {
         withTimeout(LIMIT) {
+            opened.forEach { guest ->
+                guest.end()
+                guest.awaitExit()
+            }
             extensions.close()
             repositories.close()
         }
