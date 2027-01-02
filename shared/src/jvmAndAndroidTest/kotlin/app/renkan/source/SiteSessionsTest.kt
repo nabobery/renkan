@@ -30,6 +30,7 @@ class SiteSessionsTest {
         override suspend fun delete(id: SourceInstanceId) {
             kept.remove(id)
         }
+        override suspend fun checkKeyStore() = KeyStoreCheck.Ready
     }
 
     private val site = SiteOrigin.of("https://manga.example")!!

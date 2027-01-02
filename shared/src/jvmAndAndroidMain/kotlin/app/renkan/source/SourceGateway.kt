@@ -68,11 +68,11 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -144,8 +144,19 @@ class SourceGateway(
     /** How long the gateway waits before it asks a key store that could not answer again. The last wait repeats. */
     internal var keyStoreRetries: List<Duration> = listOf(15.seconds, 1.minutes, 5.minutes)
 
-    /** The sources whose key store the gateway asks again until it answers. */
-    private val awaitingKeyStore: MutableSet<SourceInstanceId> = ConcurrentHashMap.newKeySet()
+    /** What tells how long ago the key store was last checked. */
+    internal var keyStoreTime: TimeSource = TimeSource.Monotonic
+
+    /** The one wait for the key store, whichever sources it keeps from starting. */
+    private val keyStore = KeyStoreWait(sessions.scope, secrets::checkKeyStore, { keyStoreRetries }, { keyStoreTime }) {
+        mutableSourceChanges.update { it + 1 }
+    }
+
+    /** Whether the key store is being checked. */
+    val keyStoreChecking: StateFlow<Boolean> get() = keyStore.checking
+
+    /** How many checks of the key store ended, and what the last one answered. */
+    val keyStoreChecked: StateFlow<CheckedKeyStore> get() = keyStore.checked
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
@@ -539,7 +550,7 @@ class SourceGateway(
                 CurrentAccount(session.token, session.isTokenUnsaved, session)
             }
         } catch (failure: SourceSecretsUnavailableException) {
-            throw keyStoreFailure(source, failure)
+            throw keyStoreFailure(failure)
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.Unavailable, cause = failure)
         }
@@ -1074,7 +1085,7 @@ class SourceGateway(
     private suspend fun secret(source: SourceInstanceId): String = try {
         secrets.read(source)
     } catch (failure: SourceSecretsUnavailableException) {
-        throw keyStoreFailure(source, failure)
+        throw keyStoreFailure(failure)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }?.let(ServerKey::decode)?.key ?: throw SourceFailure(SourceProblem.SignInNeeded)
@@ -1083,38 +1094,29 @@ class SourceGateway(
     private suspend fun siteSession(source: SourceInstanceId): SiteSession = try {
         siteSessions.known(source) ?: siteSessions.open(source)
     } catch (failure: SourceSecretsUnavailableException) {
-        throw keyStoreFailure(source, failure)
+        throw keyStoreFailure(failure)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }
 
     /**
+     * Checks the key store now, or joins the check under way, and ends the wait for it if it answers. Changes nothing
+     * the store keeps. Just after a check ended, answers what it did without asking again.
+     */
+    suspend fun checkKeyStore(): KeyStoreCheck = keyStore.checkAgain()
+
+    /** Waits for a key store that could not answer, unless that is under way, as after a source failed for it. */
+    internal fun awaitKeyStore() = keyStore.await()
+
+    /**
      * A key store that could not answer keeps what the person signed in with, so it is no reason to sign in again. The
      * source can't be started for anything until the store answers, and nothing kept is deleted or replaced meanwhile.
-     * The store is asked again after each of [keyStoreRetries] until it answers, which counts as a source change.
+     * One wait for every such source checks the store after each of [keyStoreRetries] until it answers, which counts
+     * as one source change.
      */
-    private fun keyStoreFailure(source: SourceInstanceId, failure: SourceSecretsUnavailableException): SourceFailure {
-        if (awaitingKeyStore.add(source)) sessions.scope.launch { awaitKeyStore(source) }
+    private fun keyStoreFailure(failure: SourceSecretsUnavailableException): SourceFailure {
+        keyStore.await()
         return SourceFailure(failure.problem.sourceProblem, cause = failure, notStarted = true)
-    }
-
-    private suspend fun awaitKeyStore(source: SourceInstanceId) {
-        try {
-            var asked = 0
-            while (true) {
-                delay(keyStoreRetries[minOf(asked++, keyStoreRetries.lastIndex)])
-                try {
-                    secrets.read(source)
-                    break
-                } catch (_: SourceSecretsUnavailableException) {
-                } catch (_: IOException) {
-                    break
-                }
-            }
-        } finally {
-            awaitingKeyStore.remove(source)
-        }
-        mutableSourceChanges.update { it + 1 }
     }
 
     /** The sites [source] may use with [session], which the source that starts now gets in place of the one before. */

@@ -46,7 +46,12 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,7 +60,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -304,6 +312,105 @@ class SourceGatewayTest {
         secrets.locked = null
         gateway.titles(source, SourceQuery.Popular, 1)
         assertEquals("key-0", runner.started.single().start.access.secret)
+    }
+
+    @Test
+    fun sourcesWaitingForTheKeyStoreShareOneCheckAndGoOnWithOneChange() = gatewayTest { waitingSourcesShareOneCheck() }
+
+    private suspend fun Fixture.waitingSourcesShareOneCheck() = coroutineScope {
+        val sources = listOf(source(0), source(1))
+        secrets.locked = KeyStoreProblem.Locked
+        val entered = Channel<Unit>(Channel.UNLIMITED)
+        val answer = CompletableDeferred<Unit>()
+        secrets.checking = {
+            entered.send(Unit)
+            answer.await()
+        }
+        gateway.keyStoreRetries = listOf(10.milliseconds)
+        val changes = gateway.sourceChanges.value
+        for (source in sources) assertProblem(SourceProblem.KeyStoreLocked) { gateway.titles(source, SourceQuery.Popular, 1) }
+        withTimeout(10.seconds) { entered.receive() }
+        // Taken while the one check waits at its start, where it has counted itself and nothing else can count.
+        val sourceReads = secrets.storeReads.get() - secrets.checks.get()
+        assertTrue(gateway.keyStoreChecking.value)
+
+        // Asked again while the store's check runs, which joins it.
+        val manual = async(start = CoroutineStart.UNDISPATCHED) { gateway.checkKeyStore() }
+        // A wait of each source's own would have asked the store again by now.
+        delay(300.milliseconds)
+        assertTrue(entered.isEmpty, "One check runs for every waiting source.")
+        assertEquals(1, secrets.checks.get())
+        assertEquals(sourceReads, secrets.storeReads.get() - secrets.checks.get(), "The wait reads no source's secret.")
+
+        secrets.locked = null
+        answer.complete(Unit)
+        assertEquals(KeyStoreCheck.Ready, manual.await())
+        withTimeout(10.seconds) { gateway.sourceChanges.first { it > changes } }
+        delay(200.milliseconds)
+        assertEquals(changes + 1, gateway.sourceChanges.value, "An answer counts once, however many sources waited.")
+        assertEquals(1, secrets.checks.get(), "The wait ended with the check that answered.")
+        assertFalse(gateway.keyStoreChecking.value)
+        for (source in sources) gateway.titles(source, SourceQuery.Popular, 1)
+    }
+
+    @Test
+    fun aCheckWhoseCallerLeavesEndsTheWaitOnceAndALaterFailureWaitsAgain() = gatewayTest { leavingCallerEndsTheWaitOnce() }
+
+    private suspend fun Fixture.leavingCallerEndsTheWaitOnce() = coroutineScope {
+        val source = source()
+        secrets.locked = KeyStoreProblem.Unreadable
+        gateway.keyStoreRetries = listOf(1.hours)
+        val failure = assertFailsWith<SourceFailure> { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertEquals(SourceProblem.KeyStoreUnreadable, failure.problem)
+        assertEquals(KeyStoreProblem.Unreadable, failure.keyStoreProblem())
+        assertTrue(failure.notStarted)
+
+        val entered = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        secrets.checking = {
+            entered.complete(Unit)
+            answer.await()
+        }
+        val changes = gateway.sourceChanges.value
+        val leaving = launch { gateway.checkKeyStore() }
+        withTimeout(10.seconds) { entered.await() }
+        leaving.cancelAndJoin()
+        assertTrue(gateway.keyStoreChecking.value, "The check goes on for whatever else waits for it.")
+        secrets.locked = null
+        answer.complete(Unit)
+        // Published once the check has settled the wait, so the count below starts after it.
+        val checked = withTimeout(10.seconds) { gateway.keyStoreChecked.first { it.checks >= 1 } }
+        assertEquals(CheckedKeyStore(1, KeyStoreCheck.Ready), checked)
+        assertFalse(gateway.keyStoreChecking.value)
+        assertEquals(changes + 1, gateway.sourceChanges.value)
+        assertEquals(1, secrets.checks.get())
+        assertEquals("key-0", secrets.kept[source])
+
+        secrets.checking = {}
+        secrets.locked = KeyStoreProblem.Locked
+        gateway.keyStoreRetries = listOf(10.milliseconds)
+        assertProblem(SourceProblem.KeyStoreLocked) { gateway.titles(source, SourceQuery.Popular, 1) }
+        // Two checks that found it locked: the failure waits again, and the wait goes on.
+        val locked = withTimeout(10.seconds) { gateway.keyStoreChecked.first { it.checks >= checked.checks + 2 } }
+        assertEquals(KeyStoreCheck.Waiting(KeyStoreProblem.Locked), locked.answer)
+        secrets.locked = null
+        withTimeout(10.seconds) { gateway.sourceChanges.first { it > changes + 1 } }
+        gateway.titles(source, SourceQuery.Popular, 1)
+    }
+
+    @Test
+    fun checkAgainRightAfterACheckEndedAsksNothing() = gatewayTest {
+        val time = TestTimeSource()
+        gateway.keyStoreTime = time
+        secrets.locked = KeyStoreProblem.Locked
+        assertEquals(KeyStoreCheck.Waiting(KeyStoreProblem.Locked), gateway.checkKeyStore())
+        secrets.locked = null
+        time += 1.seconds
+        assertEquals(KeyStoreCheck.Waiting(KeyStoreProblem.Locked), gateway.checkKeyStore(), "What the last check answered.")
+        assertEquals(1, secrets.checks.get())
+        time += 1.seconds
+        assertEquals(KeyStoreCheck.Ready, gateway.checkKeyStore())
+        assertEquals(2, secrets.checks.get())
     }
 
     @Test

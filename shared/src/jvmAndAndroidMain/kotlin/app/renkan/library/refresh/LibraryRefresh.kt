@@ -289,7 +289,7 @@ class LibraryRefresh(
         SourceProblem.SignInNeeded -> RefreshOutcome.SignInNeeded
         SourceProblem.OriginNotApproved -> RefreshOutcome.SiteNotApproved
         SourceProblem.RuntimeUnsupported -> RefreshOutcome.RuntimeUnsupported
-        SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable,
+        SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable, SourceProblem.KeyStoreUnreadable,
         SourceProblem.HostUnsupported, SourceProblem.PermissionDenied -> RefreshOutcome.SourceUnavailable
         SourceProblem.Unavailable -> library.read { reader ->
             val instance = reader.remote.remoteEdition(edition)?.sourceId?.let(reader.remote::source)

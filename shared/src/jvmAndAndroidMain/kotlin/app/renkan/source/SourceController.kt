@@ -175,6 +175,8 @@ class SourceController(
     override val found: StateFlow<SearchState<SearchedSource, ListedTitle>> = search.state
 
     init {
+        // Read before anything is launched, the first publish included, so a check that ends meanwhile is still seen.
+        val checksBefore = gateway.keyStoreChecked.value.checks
         scope.launch(work) {
             combine(repositories, extensions) { known, installed ->
                 known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to
@@ -203,6 +205,25 @@ class SourceController(
                 endVisit()
             }
         }
+        scope.launch(work) { gateway.keyStoreChecking.collect { checking -> synchronized(lock) { mutableState.update { it.copy(checkingKeyStore = checking) } } } }
+        scope.launch(work) {
+            var seen = checksBefore
+            gateway.keyStoreChecked.collect { checked ->
+                if (checked.checks == seen) return@collect
+                // One passed over may have ended the wait.
+                val skipped = checked.checks > seen + 1
+                seen = checked.checks
+                when (val answer = checked.answer) {
+                    is KeyStoreCheck.Waiting -> if (skipped) publish() else showKeyStoreWaiting(answer.problem)
+                    KeyStoreCheck.Ready, KeyStoreCheck.NoKey -> publish()
+                    null -> if (skipped) publish()
+                }
+            }
+        }
+    }
+
+    override fun checkKeyStore() {
+        scope.launch(work) { gateway.checkKeyStore() }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -1312,6 +1333,22 @@ class SourceController(
         publish()
     }
 
+    /**
+     * Shows [problem] for every source the key store keeps from starting, which a check found it still has, without
+     * reading each source's secret again.
+     */
+    private suspend fun showKeyStoreWaiting(problem: KeyStoreProblem) = publishing.withLock {
+        synchronized(lock) {
+            mutableState.update { state ->
+                state.copy(
+                    sources = state.sources.map { source ->
+                        if (source.standing is SourceStanding.KeyStoreUnavailable) source.copy(standing = SourceStanding.KeyStoreUnavailable(problem)) else source
+                    },
+                )
+            }
+        }
+    }
+
     private suspend fun publish() = publishing.withLock {
         val known = this.known
         if (!known.loaded) return@withLock
@@ -1334,6 +1371,7 @@ class SourceController(
                 if (source.configuration.server == null) gateway.isSignedIn(source.id) else secrets.read(source.id) != null
             } catch (failure: SourceSecretsUnavailableException) {
                 unanswered[source.id] = failure.problem
+                gateway.awaitKeyStore()
                 false
             } catch (_: IOException) {
                 false
@@ -1470,6 +1508,7 @@ class SourceController(
             KeyStoreProblem.Locked -> "this device's key store is locked. Unlock it, then $then."
             KeyStoreProblem.Denied -> "the system key store refused Renkan. Check that you're signed in to the same user account as before, then $then."
             KeyStoreProblem.Unavailable -> "this device's key store can't be used."
+            KeyStoreProblem.Unreadable -> "Windows can't unlock the key Renkan keeps in this device's key store. What you signed in with is kept."
         }
 
         /** Said once for the sign-ins that the sites of the sources [names] ended by themselves. */

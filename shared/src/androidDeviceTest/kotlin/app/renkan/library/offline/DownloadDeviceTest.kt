@@ -27,6 +27,7 @@ import app.renkan.library.storage.SourceLabels
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.SourceServer
 import app.renkan.source.FixtureSource
+import app.renkan.source.KeyStoreCheck
 import app.renkan.source.ListedTitle
 import app.renkan.source.ServerSignIn
 import app.renkan.source.SourceGateway
@@ -126,6 +127,7 @@ internal fun fixtureGateway(context: Context, db: LibraryDatabase, sessions: Sou
         override suspend fun read(id: SourceInstanceId): String = "device-test"
         override suspend fun write(id: SourceInstanceId, secret: String) = Unit
         override suspend fun delete(id: SourceInstanceId) = Unit
+        override suspend fun checkKeyStore() = KeyStoreCheck.Ready
     }
 
     val code = ActiveCode(PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), usesRuntime = false)

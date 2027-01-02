@@ -27,6 +27,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -76,6 +77,7 @@ import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
 import app.renkan.source.IncludeRule
+import app.renkan.source.KeyStoreProblem
 import app.renkan.source.LinkSourceSelection
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
@@ -273,6 +275,10 @@ class SourcesScreenTest {
             calls += "refresh ${editionId.value}"
         }
 
+        override fun checkKeyStore() {
+            calls += "check key store"
+        }
+
         override fun dismissNotice() = state.update { it.copy(notice = null) }
     }
 
@@ -387,6 +393,29 @@ class SourcesScreenTest {
         sources.state.update { it.copy(sources = listOf(work, ready)) }
         onNode(hasText("Change key") and hasAnyAncestor(isDialog())).performClick()
         assertEquals(listOf("key s new"), sources.calls)
+    }
+
+    @Test
+    fun aSourceTheKeyStoreKeepsFromStartingOffersCheckAgainUntilACheckRuns() {
+        val said = mapOf(
+            KeyStoreProblem.Locked to "checks again",
+            KeyStoreProblem.Denied to "same user account",
+            KeyStoreProblem.Unavailable to "can't be used",
+            KeyStoreProblem.Unreadable to "password is reset",
+        )
+        for ((problem, text) in said) {
+            val waiting = ready.copy(standing = SourceStanding.KeyStoreUnavailable(problem))
+            test(SourcesState(loaded = true, sources = listOf(waiting))) { sources ->
+                onNode(hasText(text, substring = true)).assertIsDisplayed()
+                onAllNodesWithText("restart", substring = true, ignoreCase = true).assertCountEquals(0)
+                onAllNodesWithText("Start over").assertCountEquals(0)
+                onNode(hasText("Check again") and hasClickAction()).assertIsEnabled().performClick()
+                assertEquals(listOf("check key store"), sources.calls)
+                sources.state.update { it.copy(checkingKeyStore = true) }
+                onNode(hasText("Check again") and hasClickAction()).assertIsNotEnabled()
+            }
+        }
+        test(SourcesState(loaded = true, sources = listOf(ready))) { onAllNodesWithText("Check again").assertCountEquals(0) }
     }
 
     @Test

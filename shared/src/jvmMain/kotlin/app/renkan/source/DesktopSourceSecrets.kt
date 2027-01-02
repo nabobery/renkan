@@ -93,6 +93,17 @@ class DesktopSourceSecrets(private val directory: Path, private val keys: Wrappi
         Unit
     }
 
+    /** Answers from the key held, or asks the store once and keeps the key it gives. Reads no file and makes no key. */
+    override suspend fun checkKeyStore(): KeyStoreCheck = withContext(Dispatchers.IO) {
+        files.withLock {
+            try {
+                if (keptKey() != null) KeyStoreCheck.Ready else KeyStoreCheck.NoKey
+            } catch (failure: SourceSecretsUnavailableException) {
+                KeyStoreCheck.Waiting(failure.problem)
+            }
+        }
+    }
+
     /** The bytes of [file], or null when there is none or it is not one this class could have written. */
     private fun stored(file: Path): ByteArray? {
         val attributes = try {

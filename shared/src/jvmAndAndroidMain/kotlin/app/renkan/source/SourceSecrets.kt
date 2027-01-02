@@ -15,6 +15,24 @@ interface SourceSecrets {
     /** Does nothing when there is none. */
     @Throws(IOException::class)
     suspend fun delete(id: SourceInstanceId)
+
+    /**
+     * Whether the key store can give the key now. Asks the store even where no source has a secret, and never reads,
+     * writes or deletes a secret, or makes, replaces or removes a key.
+     */
+    suspend fun checkKeyStore(): KeyStoreCheck
+}
+
+/** What [SourceSecrets.checkKeyStore] found. */
+sealed interface KeyStoreCheck {
+    /** The key store gave the key. */
+    data object Ready : KeyStoreCheck
+
+    /** The key store holds no key, so no secret can be read, and the next one written makes a key. */
+    data object NoKey : KeyStoreCheck
+
+    /** The key store could not answer now, because of [problem]. */
+    data class Waiting(val problem: KeyStoreProblem) : KeyStoreCheck
 }
 
 /**
