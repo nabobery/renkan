@@ -77,7 +77,8 @@ internal class AndroidMergeCapacity(private val disk: DatabaseSpace, private val
 /**
  * Restores and merges into the Android [library] within the limits the phone measurements support. No Android build
  * calls this: restoring and merging stay off there (ADR 0020).
- * [freeSpace] reads the free bytes of a directory and [nativeRoom] the native memory the system can still give.
+ * [freeSpace] reads the free bytes of a directory and [nativeRoom] the native memory the system can still give. When
+ * [availableBytes] leaves no share for a merge, it offers restores only, as the desktop does.
  */
 internal fun androidRestores(
     library: LibraryController,
@@ -89,9 +90,10 @@ internal fun androidRestores(
 ): RestoreController {
     val disk = DatabaseSpace(freeSpace, ANDROID_WRITE_SPACE)
     val native = NativeRoom(nativeRoom)
-    val shares = BackupShares.within(availableBytes, merging = true)
+    val merging = BackupShares.within(availableBytes, merging = true).mergeLimits != null
+    val shares = BackupShares.within(availableBytes, merging)
     return RestoreController(
         library, directory, availableBytes, scope, AndroidRestoreCapacity(shares, disk, native),
-        merge = MergePolicy.within(shares, AndroidMergeCapacity(disk, native)),
+        merge = if (merging) MergePolicy.within(shares, AndroidMergeCapacity(disk, native)) else null,
     )
 }
