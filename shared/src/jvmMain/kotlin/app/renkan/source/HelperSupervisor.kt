@@ -152,24 +152,24 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
 
         /** Ends this epoch without asking the helper. Calling it again, or after [end], does nothing more. */
         fun invalidate(cause: IOException) {
-            valid = false
-            answeredWhole.completeExceptionally(cause)
-            if (ending.compareAndSet(false, true)) {
-                this.cause = cause
-                scope.launch { tearDown(graceful = false, cause) }
-            }
+            if (ending.compareAndSet(false, true)) beginEnding(cause) { tearDown(graceful = false, cause) }
         }
 
         /** Asks the helper to end, ends it if it does not, and returns once its end is confirmed or cannot be. */
         suspend fun end(): Boolean {
-            valid = false
             if (ending.compareAndSet(false, true)) {
                 val cause = IOException("The helper was ended.")
-                answeredWhole.completeExceptionally(cause)
-                this.cause = cause
-                scope.launch { tearDown(graceful = true, cause) }
+                beginEnding(cause) { tearDown(graceful = true, cause) }
             }
             return withContext(NonCancellable) { exited.await() }
+        }
+
+        /** Records [cause] before anything can see the epoch ended, so whoever wakes for its end learns why. */
+        private fun beginEnding(cause: IOException, tearDown: () -> Unit) {
+            this.cause = cause
+            valid = false
+            answeredWhole.completeExceptionally(cause)
+            scope.launch { tearDown() }
         }
 
         /** Ends the epoch if call [number] has no whole answer within [HelperLimits.call], or a trial on stream 0 within [HelperLimits.trial]. */

@@ -531,6 +531,20 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     }
 
     @Test
+    fun aTrialWokenByItsEpochEndingAlreadySeesWhyItEnded() = test {
+        val guest = HelperSupervisor(Scripted("trial-early"), limits.copy(trial = 300.milliseconds)).started(open = false)
+        // Unconfined resumes the waiter inside the epoch's own completion, before the rest of the ending runs.
+        val seen = async(Dispatchers.Unconfined) {
+            assertFailsWith<IOException> { guest.awaitAnsweredWhole() }
+            guest.endedBecause
+        }
+        // More code than any pipe holds, which this helper never reads, so only the trial limit ends the epoch.
+        guest.trial(TestCode.jar("large" to ByteArray(4 shl 20))).close()
+        assertIs<HelperDeadlineException>(seen.await())
+        assertEndedAndGone(guest)
+    }
+
+    @Test
     fun aTrialCodeAHelperWouldRefuseIsNeverSent() = test {
         val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
         val tooMany = TestCode.jar(*Array(HelperCode.MAX_ENTRIES) { "r/$it" to ByteArray(0) })
