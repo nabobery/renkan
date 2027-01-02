@@ -1027,6 +1027,18 @@ class Results(unittest.TestCase):
                                      ("allow", dict(control="allowed", vm="inconclusive"))]:
             self.assertFalse(run.tcc_conclusive(decision, classified), (decision, classified))
 
+    def test_tcc_disk_image_must_mount_directly_under_volumes(self):
+        def attached(*points):
+            return {"system-entities": [{"dev-entry": "/dev/disk9"}] + [{"mount-point": p} for p in points]}
+
+        self.assertEqual(run.volumes_mount(attached("/Volumes/RenkanTCCProbe")), Path("/Volumes/RenkanTCCProbe"))
+        self.assertEqual(run.volumes_mount(attached("/Volumes/RenkanTCCProbe 1")), Path("/Volumes/RenkanTCCProbe 1"))
+        for entities in [attached(), attached("/private/tmp/tcc/mnt"), attached("/Volumes/a/b"),
+                         attached("/Volumes/RenkanTCCProbe", "/Volumes/Other"), {}]:
+            with self.subTest(entities=entities):
+                with self.assertRaises(run.Inconclusive):
+                    run.volumes_mount(entities)
+
     def test_tcc_keeps_both_decisions(self):
         booted = {"event": "attributed", "vm": 3}
         denied = self.denied(self.ROOT)

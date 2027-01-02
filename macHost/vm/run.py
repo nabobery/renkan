@@ -1160,13 +1160,30 @@ def gate_responsibility(repeats=3):
 TCC_VOLUME = "RenkanTCCProbe"
 
 
+def volumes_mount(attached):
+    """The one mount point `hdiutil attach -plist` reported, which must sit directly under /Volumes. macOS mounts
+    drives and opened disk images there, and its removable-volume protection does not cover a volume mounted in an
+    ordinary folder."""
+    points = [Path(e["mount-point"]) for e in attached.get("system-entities", []) if e.get("mount-point")]
+    if len(points) != 1 or points[0].parent != Path("/Volumes"):
+        raise Inconclusive(f"the probe's disk image did not mount directly under /Volumes: {points}")
+    return points[0]
+
+
 def tcc_volume(work):
-    """A disposable APFS disk image volume holding a copy of the root image and a control file, nothing else."""
-    image, mount = work / "volume.dmg", work / "mnt"
+    """A disposable APFS disk image volume, mounted under /Volumes as an opened disk image is, holding a copy of the
+    root image and a control file, nothing else."""
+    image = work / "volume.dmg"
     subprocess.run(["hdiutil", "create", "-size", "64m", "-fs", "APFS", "-volname", TCC_VOLUME, image], check=True,
                    stdout=subprocess.DEVNULL)
-    mount.mkdir()
-    subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", mount, image], check=True, stdout=subprocess.DEVNULL)
+    attached = plistlib.loads(subprocess.check_output(["hdiutil", "attach", "-plist", image]))
+    try:
+        mount = volumes_mount(attached)
+    except Inconclusive:
+        for entity in attached.get("system-entities", []):
+            if entity.get("mount-point"):
+                subprocess.run(["hdiutil", "detach", entity["mount-point"]], check=False, stdout=subprocess.DEVNULL)
+        raise
     shutil.copy2(ASSETS / "root.img", mount / "root.img")
     (mount / "control.txt").write_text("synthetic\n")
     info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", mount]))
