@@ -16,6 +16,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -277,11 +278,16 @@ class AndroidRestoreLimitsTest {
             val (w, _) = chosen(bytes)
             w.asked()
             w.answerCollection(1)
+            driver.seesMerges = true
+            val begun = AtomicInteger()
+            driver.beforeBegin = { begun.incrementAndGet() }
             w.merge.compare()
             assertEquals(MergeProblem.TooLarge, w.refused())
+            // The size alone refuses it, before the comparison reads the library or a write begins.
+            assertEquals(0 to 0, begun.get() to driver.writes, "transactions begun and merges attempted")
+            driver.beforeBegin = {}
             w.close()
             w.current().end()
-            assertEquals(0, driver.writes)
             assertEquals(1, receipts())
             assertEquals(rows, libraryRows(path))
         }
