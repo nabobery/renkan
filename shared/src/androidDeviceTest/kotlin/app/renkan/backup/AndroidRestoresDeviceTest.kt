@@ -75,7 +75,9 @@ class AndroidRestoresDeviceTest {
         )
         val restores = AndroidRestores(context, library, copies.toPath(), available, scope)
 
+        /** Opens the library first, so a database that cannot open fails here rather than at the timeout. */
         suspend fun ready() {
+            library.openDatabase()
             library.state.first { it.loaded && it.categoriesCurrent }
             window().status.first { it !is RestoreStatus.Loading }
         }
@@ -100,6 +102,7 @@ class AndroidRestoresDeviceTest {
     }
 
     private fun app(block: suspend App.() -> Unit) = runBlocking {
+        check(root.isDirectory || root.mkdirs()) { "Could not make $root" }
         val app = App()
         try {
             withTimeout(120_000) {
