@@ -34,6 +34,9 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -60,10 +63,23 @@ internal class DesktopTrialTest {
 
     /** Starts helpers with [launcher] whose trusted side says [verdict] once each is gone. */
     private class Judged(private val launcher: HelperLauncher, @Volatile var verdict: HelperVerdict) : HelperLauncher {
+        /** When set, each helper's trusted side gives its verdict only once this is released, as a launcher that exits late would. */
+        @Volatile
+        var held: CountDownLatch? = null
+
+        /** Completes when a held verdict was asked for. */
+        val askedHeld = CompletableDeferred<Unit>()
+
         override fun start(): HelperProcess {
             val process = launcher.start()
             return object : HelperProcess by process {
-                override fun awaitVerdict(timeout: Duration) = verdict
+                override fun awaitVerdict(timeout: Duration): HelperVerdict {
+                    held?.let {
+                        askedHeld.complete(Unit)
+                        it.await()
+                    }
+                    return verdict
+                }
             }
         }
     }
@@ -229,7 +245,8 @@ internal class DesktopTrialTest {
     @Test
     fun closingTheBenchEndsTheHelperOfASourceItOpened() = libraryTest { path ->
         val fixtures = FixtureJars(directory)
-        val bench = DesktopExtensionBench.open(path, directory.resolve("store"), Judged(scripted("echo"), PASSED), fixtures.signer, limits)
+        val launcher = Judged(scripted("echo"), PASSED)
+        val bench = DesktopExtensionBench.open(path, directory.resolve("store"), launcher, fixtures.signer, limits)
         val packageName = "fixture.calm"
         val broker = SourceBroker(SourceAccess.Server(SourceServer.parse("http://127.0.0.1:9")!!, "X-API-Key", "key"), allowLoopbackHttp = true)
         val guest = try {
@@ -237,8 +254,22 @@ internal class DesktopTrialTest {
             assertNull(bench.install(bench.addRepository(), packageName).problem)
             // A test that fails before it ends the source leaves it to the bench.
             bench.open(packageName, ScriptedHelper.TRIAL_SOURCE.id.value, broker).first
-        } finally {
+        } catch (failure: Throwable) {
             withTimeout(60.seconds) { bench.close() }
+            throw failure
+        }
+        // A launcher's verdict comes once it exited, so a bench that waits for it leaves no launcher holding its lock.
+        val release = CountDownLatch(1)
+        launcher.held = release
+        coroutineScope {
+            val closing = async { withTimeout(60.seconds) { bench.close() } }
+            try {
+                launcher.askedHeld.await()
+                assertTrue(closing.isActive, "The bench closed before the launcher's verdict came.")
+            } finally {
+                release.countDown()
+            }
+            closing.await()
         }
         assertTrue(guest.died)
         assertTrue(withTimeout(10.seconds) { guest.awaitExit() })

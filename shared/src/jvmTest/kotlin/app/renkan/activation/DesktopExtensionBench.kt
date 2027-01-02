@@ -237,18 +237,25 @@ internal class DesktopExtensionBench private constructor(
         return guest to relay
     }
 
-    /** Ends every source helper [open] started, also one a failed test left running, and then the controllers. */
+    /**
+     * Ends every source helper [open] started, also one a failed test left running, and waits for its verdict, which
+     * comes once its launcher exited, so the next launch can take the launcher's lock. Then it closes the rest, and
+     * fails if the system did not confirm a helper gone.
+     */
     suspend fun close() {
+        var confirmed = true
         withTimeout(LIMIT) {
             opened.forEach { guest ->
                 guest.end()
-                guest.awaitExit()
+                confirmed = guest.awaitExit() && confirmed
+                guest.awaitVerdict()
             }
             extensions.close()
             repositories.close()
         }
         scope.cancel()
         db.close()
+        check(confirmed) { "The system did not confirm a source helper gone." }
     }
 
     companion object {
