@@ -235,6 +235,16 @@ On the desktop, **Backups** under **More** sets up a daily copy of your library 
 - A copy holds up to 1,000,000 rows and at most 256 MiB. Every row of the library counts, including each series, edition, chapter, page revision, page and reading record, so a library of 22,000 chapters with two 20-page revisions each already has about 1,015,000. A larger library is refused as too large before anything reaches the copy folder. The same limits apply with or without encryption. New [encrypted copies](backups/encrypted-copies.md) need a version of Renkan that reads envelope version 2. Older encrypted copies still open with the same secret. While Renkan takes a copy of a library that large, saving your place waits for up to several seconds. The [capacity measurements](capacity/scheduled-copies.md#desktop-limits-in-use) explain the limits.
 - Copies hold no chapter files. A recovered library has your titles and reading but no access to files or sources.
 
+### Exporting for another app
+
+On the desktop, **Backups** under **More** has **Export a backup**, which saves the titles under **Titles added from sources**, or one imported collection, as a file for Mihon 0.21.3, Komikku 1.14.2 or Aidoku 0.9.1. Android and iOS don't offer it yet. For Mihon and Komikku, [ADR 0023](adr/0023-android-backup-export.md) describes the export, and [ADR 0056](adr/0056-android-export-destination-capacity-and-komikku.md) what Android still needs. [ADR 0024](adr/0024-aidoku-backup-export.md) describes the Aidoku file.
+
+- Every file needs title and chapter paths, so you have to agree to include them for each export, whichever app it is for. For Mihon and Komikku, notes have their own choice, and for Komikku, saved searches too. All of these start unchecked.
+- A saved search without filters is written with filters `[]`, so restoring the same file again in Komikku adds no second copy. A search whose filters were never given comes back as one with no filters.
+- For Komikku, confirm that you'll use the file only with a fresh Komikku library. Komikku can replace add dates, move your reading position backwards and replace category assignments with the file's.
+- For Aidoku, confirm that you understand what a restore does. Restoring the file in Aidoku replaces its library, categories, chapters and history. The file's titles have no source in Aidoku and can't update.
+- **Review the export** shows what the file holds and leaves out. **Save the file…** saves it only if the library hasn't changed since the review.
+
 ### Reading
 
 Open an edition in the library and choose a chapter to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. On Android, where Renkan has a single window, the back arrow, Escape or the Android Back gesture returns to the edition or history you opened the chapter from.
