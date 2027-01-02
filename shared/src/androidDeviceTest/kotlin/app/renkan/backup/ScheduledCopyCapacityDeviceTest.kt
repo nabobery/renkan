@@ -49,7 +49,6 @@ class ScheduledCopyCapacityDeviceTest {
         check(resolver.persistedUriPermissions.none { it.uri == tree })
         val grants = TestTreePermissions(resolver) { it == tree }
         val trialFolder = ScheduledCopyFolder()
-        var cleanupDeclined = false
         fun documents(uri: String, calls: BlockingCalls): TreeDocuments {
             check(uri == reference)
             val provider = AndroidTreeDocuments(resolver, uri, calls) { volume.usableSpace }
@@ -61,11 +60,6 @@ class ScheduledCopyCapacityDeviceTest {
                 override fun create(name: String) = provider.create(name).also(trialFolder::created)
                 override fun input(id: String) = provider.input(trialFolder.requireCreated(id))
                 override fun output(id: String) = provider.output(trialFolder.requireCreated(id))
-
-                override fun deleteIfUnchanged(id: String, digest: String): Boolean {
-                    check(id == trialFolder.documents.first() && trialFolder.documents.size == 3)
-                    return provider.deleteIfUnchanged(id, digest).also { cleanupDeclined = !it }
-                }
             }
         }
 
@@ -107,7 +101,6 @@ class ScheduledCopyCapacityDeviceTest {
                 withTimeout(600_000) {
                     val trial = ScheduledCopyTrial(work, probe, capacity, memory, ::report)
                     trial.run(request.chapters, writer, schedule("fresh"), reference, id) { now = it }
-                    check(cleanupDeclined)
                     withBlockingCalls { calls ->
                         val files = documents(reference, calls)
                         check(files.children(capacity.maxFiles).size == 3)

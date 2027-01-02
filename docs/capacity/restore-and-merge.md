@@ -44,7 +44,7 @@ No other build ran on the machine during the kept runs. An earlier emulator matr
 
 The gates are experiment thresholds, not observed limits or promises. The 2 s timings and the 20,000 chapter size are provisional development targets, not device limits. A boundary holds when it has at least five fresh passing runs and no failures, and when every passing run holds every gate:
 
-- the write, competing save, post-commit publication wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s
+- the write, competing save, reading-place save, post-commit publication wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s. The competing save is a category save that stands in for a reader's. The reading-place save is the reader's own, and only runs from after it was added record it
 - a reopen and a rescan with nothing connected take at most 5 s
 - the Java peak, less the unused allocations, leaves 20% of the class free
 - free space on the database's volume is at least 1.25 times the database's growth plus 32 MiB
@@ -415,6 +415,28 @@ The desktop app applies this profile's desktop cap as a provisional development 
 
 These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. Before preparing a restore or merge and again before writing it, the desktop requires 72 MiB free on the disk that holds the library: 1.25 times 32 MiB, twice the largest database and journal measured at 20,000 chapters, plus 32 MiB. It refuses the write when it can't read the free space. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
 
+### Android limits, encoded but off
+
+[`AndroidRestoreLimits.kt`](../../shared/src/jvmAndAndroidMain/kotlin/app/renkan/backup/AndroidRestoreLimits.kt) holds the limits the [phone](#phone) supports, as `RestoreCapacity` and `MergeCapacity` implementations. No Android build uses them. The app still stops at the preview, as [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) requires, and `androidRestores` has no caller outside the tests. [AndroidRestoreLimitsTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/AndroidRestoreLimitsTest.kt) drives the real `RestoreController` and `LibraryController` through them. Each refusal there leaves no write and the same library rows, as the desktop's free-space tests do.
+
+| Limit | Value | Measurement it rests on |
+| --- | --- | --- |
+| Chapters in a backup | 1,000 | In the phone's first batch on 2026-12-24, every restore and merge of 1,000 chapters, five runs in each of four shapes, passed every defined gate. The slowest write took 390 ms and the longest save wait 412 ms. Every 20,000 chapter run missed the 2 s write target, with writes of 3,701–5,620 ms across the original and sustained batches. |
+| Free space on the library's volume, before preparing and again before writing | 72 MiB | The desktop's rule: 1.25 times twice the largest database and journal at 20,000 chapters, plus 32 MiB. The phone's largest at 20,000 chapters was 16 MiB, the same as the desktop's, so the figure is the same. The full-disk merge on 2026-12-30 failed with 9,400,320 bytes free against 44,376,642 needed. This check would have refused it before writing. |
+| Native memory the system can still give, at every admission | 32 MiB | The reserve proposed from the phone's figures. A started process held 12–14 MiB. The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, and a preview the limits refused at 200,000 chapters at 30 MiB. The highest SQLite page cache sample on the library connection was 2,111,975 bytes. |
+| Heap | 112/192 of the class | Unchanged. The restore keeps three quarters of the preview's lease and an eighth of the rest of its share, and a merge share is a quarter of the budget, as the phone was measured with. |
+
+The native reserve is applied as an admission check. `NativeRoom` asks how much memory the system can still give before it reports low memory. On Android, `androidNativeRoom` reads that from `ActivityManager.MemoryInfo` as `availMem` less `threshold`, and as nothing while `lowMemory` holds. An unknown or failed reading refuses. The capacity harness's `nativeHeadroom` gate still reads `undefined`. Nothing on a device has checked the Android reading.
+
+**Decided: the write target.** The encoded limits stay as they are until the phone is measured again: 2 s and 1,000 chapters. The measured figures so far: the slowest 20,000 chapter merge wrote in 5,620 ms and the longest competing save, the category save that stands in for a reader's, waited 5,807 ms. The plan:
+
+1. After statement reuse ([#234](https://github.com/nabobery/renkan/pull/234)), measure the phone again at 1,000, 5,000, 10,000 and 20,000 chapters, in all four shapes, five runs each. Each run times a real reading-place save made during the write, `readingPlaceSave`, beside the category save proxy, `competingSave`, as the [harness guide](../../tools/capacity/README.md) describes.
+2. If 20,000 chapters passes 2 s, raise the cap to 20,000.
+3. Otherwise, a fresh restore into an empty library gets about 5 s and a cap of 20,000, because no reading-place save can wait behind it: the library has no chapter until the restore commits. A merge keeps 2 s, with the largest measured cap that passes.
+4. The write stays one transaction. It isn't split to shorten it.
+
+The limits rest on one phone with a 256 MiB class, as the [list below](#still-needed-from-a-physical-device) explains.
+
 ## Where the write spends time
 
 The [optional SQLite profile](../../tools/capacity/README.md#profiling-sqlite) separates preparation
@@ -474,7 +496,8 @@ remainder took 48–60%, preparing 23–31% and stepping 12–15%. The repeat ac
 chapters says preparation is the largest cost the change
 could remove. [Statement reuse](#statement-reuse) now removes it, keeping row checks, receipts and
 the single atomic write. It has been measured on the desktop only, and the phone needs its own
-batches again. The 2 s target is still undecided. Android restore and merge remain unavailable.
+batches again. The 2 s target and the 1,000 chapter cap stand until then, as [the decision above](#android-limits-encoded-but-off)
+records. Android restore and merge remain unavailable.
 
 In every 20,000 chapter diagnostic run on the phone, the highest pager cache sample was
 2,111,975 bytes during both the write and the first listing. At 1,000 chapters the highest
@@ -485,9 +508,9 @@ suggests a limit. These readings cannot establish that the cache was full.
 
 ### A native reserve
 
-No reserve is set, because no document or code says where Android's native budget lives: the
-`nativeHeadroom` gate reads `undefined` until whoever owns that bound sets it. From the phone's
-figures, a reserve of **32 MiB** of native memory beside the Java budget would hold every run measured:
+[The Android limits](#android-limits-encoded-but-off) now encode a reserve of **32 MiB** of native
+memory, checked before each admission of a restore or merge. Nothing in the app calls them yet. The
+value comes from these phone figures, which it holds for every run measured:
 
 - A process that has only started holds 12–14 MiB of native memory.
 - The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, and a preview the limits
@@ -495,8 +518,9 @@ figures, a reserve of **32 MiB** of native memory beside the Java budget would h
 - SQLite page cache usage overlaps native memory and PSS. The highest sample on the library
   connection was 2,111,975 bytes. Higher usage between samples could have gone unrecorded.
 
-Before encoding it, decide where it applies: a native gate in `tools/capacity/summarize.py`, a
-deduction from what Android gives a restore, or both. It rests on one phone with a 256 MiB class.
+It rests on one phone with a 256 MiB class. It is proposed, not validated: nothing on a device
+has checked the Android admission reading, and the harness's `nativeHeadroom` gate in
+`tools/capacity/summarize.py` still reads `undefined` because no document or code defines it.
 
 ### Statement reuse
 
@@ -580,13 +604,14 @@ batches.
 
 ## Still needed from a physical device
 
-[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS, SQLite's page cache on the library's own connections, a run under sustained load and a merge on a full data volume. A [native reserve](#a-native-reserve) is proposed but not set.
+[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS, SQLite's page cache on the library's own connections, a run under sustained load and a merge on a full data volume. A [native reserve](#a-native-reserve) is encoded for Android but not validated on a device.
 
 Record the device model, Android version, regular memory class, build revision, test conditions, outcomes and failed attempts alongside each set of results. Still needed:
 
 - A low-memory phone below 192 MiB, an older Android version and a second device of any class. These are deferred.
-- Where the native reserve applies, and its value.
+- A definition of the harness's `nativeHeadroom` gate, and a device check of the Android admission reading against it.
 - A cold launch of a release-like build of the app. The scripts build none, and opening the library in the test process doesn't count.
+- A full disk on the device's own file system with the free-space check in force. The harness fills the database by capping its page count, and the full-disk merge above recorded free space without refusing on it.
 - The system picker and file grants on the restore path. The harness hands the backup over directly, and the apps don't restore on Android yet.
 - A second preview after the app restarts. The harness has no scenario for it.
 - A run under thermal throttling. Sustained runs didn't make this phone throttle, and nothing was done to heat it.

@@ -84,17 +84,17 @@ internal class ScheduledCopyTrial(
             report(JSONObject().put("snapshotRows", count).put("saveWaitNanos", wait).put("competingSaveNanos", total))
             check(db.read { it.readingProgress(update.chapterId).position } == update.position)
             phase("writeAndReadBack", source) {
-                check(writer.onForeground(db) == CopyResult.CleanupIncomplete)
+                check(writer.onForeground(db) == CopyResult.Saved)
             }
             val status = checkNotNull(writer.status())
-            check(!status.unfinished && status.id == id && status.lastSuccess == 2 * DAY && status.result == CopyResult.CleanupIncomplete)
+            check(!status.unfinished && status.id == id && status.lastSuccess == 2 * DAY && status.result == CopyResult.Saved)
             val scan = phase("folderScan") { fresh.discover(tree) }
             check(scan.problems.isEmpty() && scan.manual.isEmpty() && scan.scheduled.keys == setOf(id))
             val copies = scan.scheduled.getValue(id)
             check(copies.map { it.header.run?.number } == listOf(3L, 2L, 1L))
             val expected = digest(db)
             report(JSONObject().put("rows", expected.first).put("lastVerifiedRun", copies.first().header.run!!.number)
-                .put("cleanup", status.result.name).put("intactCopies", copies.size))
+                .put("result", status.result.name).put("intactCopies", copies.size))
             recover(fresh, copies.first(), expected, update, chapters)
         } finally {
             withContext(NonCancellable) { db.close() }

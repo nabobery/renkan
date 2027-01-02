@@ -4,8 +4,19 @@ package app.renkan.capacity
 object TimingNames {
     const val ImportWrite = "importWrite"
 
-    /** How long a save asked for inside the import's write waits for its listing. */
+    /**
+     * A proxy for a reader's save: how long a category made inside the import's write waits for its listing.
+     * [ReadingPlaceSave] times the save itself.
+     */
     const val CompetingSave = "competingSave"
+
+    /**
+     * How long a reading-place save asked for inside the import's write takes, from the ask until its own write
+     * returns: the save a reader makes, through `LibraryDatabase.saveReadingPosition`. A merge saves a place in
+     * one of its local chapters. A fresh restore writes into an empty library, so the same save waits its turn and
+     * then finds no chapter, which is why no reader's save can wait behind a restore.
+     */
+    const val ReadingPlaceSave = "readingPlaceSave"
 
     /** From a listing request during the write until any newer listing is published after commit. */
     const val PostCommitPublication = "postCommitPublication"

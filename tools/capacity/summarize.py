@@ -16,6 +16,7 @@ MIB = 1024 * 1024
 TIMINGS = [
     "importWrite",
     "competingSave",
+    "readingPlaceSave",
     "postCommitPublication",
     "firstListing",
     "bookmarkRelist",
@@ -34,6 +35,7 @@ TIMINGS = [
 RESTORE_FIGURES = [
     "importWrite",
     "competingSave",
+    "readingPlaceSave",
     "postCommitPublication",
     "firstListing",
     "bookmarkRelist",
@@ -45,6 +47,7 @@ RESTORE_FIGURES = [
 
 MERGE_FIGURES = [
     "importWrite",
+    "readingPlaceSave",
     "firstListing",
     "mixedRescan",
     "localOnlyRescan",
@@ -55,11 +58,14 @@ MERGE_FIGURES = [
     "foreignKeyCheck",
 ]
 
+# Merges measured before the harness timed a reading-place save during the write.
+MEASURED_MERGE_FIGURES = [name for name in MERGE_FIGURES if name != "readingPlaceSave"]
+
 REQUIRED_TIMINGS = {
     "restore": RESTORE_FIGURES,
     "cold": ["reopen", "integrityCheck", "foreignKeyCheck"],
     "merge": MERGE_FIGURES,
-    "mergemeasured": MERGE_FIGURES,
+    "mergemeasured": MEASURED_MERGE_FIGURES,
     "rollback": ["importWrite", "reopen", "integrityCheck"],
     "nocapacity": ["reopen"],
     "overcap": ["reopen"],
@@ -67,7 +73,9 @@ REQUIRED_TIMINGS = {
 
 PROVISIONAL_MS = {
     "transaction": ("importWrite", 2000),
+    # A category save, standing in for a reader's save. readingPlaceSave times the save itself.
     "competingSave": ("competingSave", 2000),
+    "readingPlaceSave": ("readingPlaceSave", 2000),
     "postCommitPublication": ("postCommitPublication", 2000),
     "firstListing": ("firstListing", 2000),
     "bookmarkRelist": ("bookmarkRelist", 1000),
