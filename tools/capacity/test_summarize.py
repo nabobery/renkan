@@ -278,6 +278,22 @@ class SummarizeTest(unittest.TestCase):
         self.assertFalse(gates_of(lines)["passingRuns"])
         self.assertFalse(gates_of(lines)["noFailures"])
 
+    def test_a_foreground_run_that_left_the_top_fails_the_gates(self):
+        def foreground(run, **held):
+            line = normal_heap_run(run)
+            line["normalHeap"] = dict(line["normalHeap"], foreground=True)
+            line["scheduling"] = {"started": {}, "ended": {}, **held}
+            return line
+
+        kept = [foreground(run, stayedOnTop=True) for run in range(1, 6)]
+        self.assertTrue(gates_of(kept)["passingRuns"])
+        self.assertTrue(gates_of(kept)["noFailures"])
+        for held in (dict(stayedOnTop=False), {}):
+            with self.subTest(held=held):
+                lines = kept + [foreground(6, **held)]
+                self.assertFalse(gates_of(lines)["passingRuns"], "a run that left the top counted as passing")
+                self.assertFalse(gates_of(lines)["noFailures"], "a run that left the top left the group clean")
+
     def test_normal_heap_counts_a_killed_attempt_in_either_order(self):
         killed = runner_line("merge", 6, "processEnded", False, "killed", platform="android", heap=128)
         passed = [normal_heap_run(i) for i in range(1, 6)]

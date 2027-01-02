@@ -78,7 +78,7 @@ class CapacityDeviceTest {
         val started = scheduling()
         var ended: JSONObject? = null
         var stayedOnTop = false
-        val result = try {
+        val measured = try {
             runBlocking {
                 runCapacity(
                     config,
@@ -99,6 +99,7 @@ class CapacityDeviceTest {
             work.deleteRecursively()
             if (!keep) root.deleteRecursively()
         }
+        val result = if (foreground) measured.heldInFront(stayedOnTop) else measured
         val line = result.toJsonLine()
         val path = if (batch == null) write(line) else {
             val device = JSONObject().put("model", Build.MODEL).put("api", Build.VERSION.SDK_INT).put("batch", batch)
@@ -110,7 +111,6 @@ class CapacityDeviceTest {
         Log.i(TAG, "the result of $entry run $run at $heapMiB MiB is at ${path.absolutePath}")
         instrumentation.sendStatus(STATUS_RESULT, Bundle().apply { putString(STATUS_PATH, path.absolutePath) })
         assertTrue(result.passed, "${result.scenario} did not pass: ${result.reason}; checks ${result.checks}")
-        if (foreground) assertTrue(stayedOnTop, "ForegroundActivity left the resumed state during the run")
     }
 
     /** Starts [ForegroundActivity] and returns it once it is resumed, with the screen on and the phone unlocked. */

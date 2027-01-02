@@ -228,7 +228,7 @@ def timing_gate(runs, timing, limit, scenario):
     """
     if timing not in REQUIRED_TIMINGS.get(scenario, ()):
         return None
-    passing = [run for run in runs if run.get("passed")]
+    passing = [run for run in runs if run_passed(run)]
     if not passing:
         return False
     found = []
@@ -240,16 +240,25 @@ def timing_gate(runs, timing, limit, scenario):
     return max(found) <= limit
 
 
+def run_passed(run):
+    """Whether [run] passed. A foreground run passes only if its activity stayed on top, which older lines do not say."""
+    if not run.get("passed"):
+        return False
+    if (run.get("normalHeap") or {}).get("foreground") is True:
+        return (run.get("scheduling") or {}).get("stayedOnTop") is True
+    return True
+
+
 def passing_gate(runs):
     """At least [LEAST_RUNS] distinct runs passed, and every run that was performed passed."""
-    passed = {int(run["run"]) for run in runs if run.get("passed")}
-    return len(passed) >= LEAST_RUNS and all(run.get("passed") for run in runs)
+    passed = {int(run["run"]) for run in runs if run_passed(run)}
+    return len(passed) >= LEAST_RUNS and all(run_passed(run) for run in runs)
 
 
 def no_failures_gate(runs):
     """No run of the group was killed, timed out, crashed, or recorded a check that did not hold."""
     for run in runs:
-        if not run.get("passed") or str(run.get("outcome")).lower() in FAILED_OUTCOMES:
+        if not run_passed(run) or str(run.get("outcome")).lower() in FAILED_OUTCOMES:
             return False
         if any(held is not True for held in run.get("checks", {}).values()):
             return False
@@ -394,7 +403,7 @@ def ledger(rows):
         out.append("| heap MiB | chapters | scenario | shape | runs | passed | outcomes |")
         out.append("| --- | --- | --- | --- | --- | --- | --- |")
         for row in here:
-            passed = sum(1 for run in row["runs"] if run["passed"])
+            passed = sum(1 for run in row["runs"] if run_passed(run))
             out.append(
                 f"| {row['heap']} | {row['chapters']} | {row['scenario']} | {row['shape']} | "
                 f"{len(row['runs'])} | {passed} | {outcomes_of(row['runs'])} |"
