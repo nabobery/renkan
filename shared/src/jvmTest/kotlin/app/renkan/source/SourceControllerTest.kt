@@ -347,7 +347,7 @@ class SourceControllerTest {
             sources.resumeSearch()
             assertEquals(PageStatus.TimedOut, sources.found.value.sources.single().status)
             sources.retrySearch(result.source)
-            assertEquals(1, found { it.sources.single().status == PageStatus.More }.sources.single().pages)
+            assertEquals(1, found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single().pages)
         }
     }
 
@@ -516,10 +516,10 @@ class SourceControllerTest {
         assertEquals(SourceProblem.ServerFailed, assertIs<PageStatus.Failed>(state.sources[1].status).cause.sourceProblem())
 
         sources.searchMore(state.sources[0].source)
-        assertEquals(listOf("seed 1", "seed 2"), found { it.sources[0].status == PageStatus.Complete }.sources[0].entries.map { it.title })
+        assertEquals(listOf("seed 1", "seed 2"), found { it.sources.getOrNull(0)?.status == PageStatus.Complete }.sources[0].entries.map { it.title })
         failing = false
         sources.retrySearch(state.sources[1].source)
-        assertEquals(second.id, found { it.sources[1].status == PageStatus.More }.sources[1].source.id)
+        assertEquals(second.id, found { it.sources.getOrNull(1)?.status == PageStatus.More }.sources[1].source.id)
         assertEquals(first.id, state.sources[0].source.id)
         assertEquals(emptyList(), library.openDatabase().read { it.series() })
         sources.search(" ")
@@ -708,7 +708,7 @@ class SourceControllerTest {
         assertEquals(emptyList(), Files.list(root.resolve("pages")).use { it.toList() })
 
         sources.setEnabled(source.id, false)
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
         assertNull(sources.cover(source.id, "/1", visit = visit()))
     }
 
@@ -919,7 +919,7 @@ class SourceControllerTest {
         // Nothing tells the controller, as in the moment before it hears of the change.
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
         sources.searchMore(found.source)
-        val failed = found { it.sources.single().status is PageStatus.Failed }.sources.single()
+        val failed = found { it.sources.singleOrNull()?.status is PageStatus.Failed }.sources.single()
         assertEquals(SourceProblem.Unavailable, (failed.status as PageStatus.Failed).cause.sourceProblem())
         sources.openFound(found.source, found.entries.single())
         assertEquals(SourceProblem.Unavailable, browsing { it.opened?.loading == false }.opened!!.problem)
@@ -927,7 +927,7 @@ class SourceControllerTest {
         val opened = visit()
         assertNull(sources.cover(source.id, "/1", visit = opened))
         extensionsChanged()
-        until { it.sources.single().connection != found.source.connection }
+        until { it.sources.singleOrNull()?.let { only -> only.connection != found.source.connection } == true }
         // The visit was over the connection before, and only one over this connection asks for covers.
         assertNull(sources.cover(source.id, "/1", visit = opened))
         sources.browse(source.id)
@@ -947,7 +947,7 @@ class SourceControllerTest {
         server.abilities = { asked += "abilities"; SourceAbilities(latest = true, filters = emptyList()) }
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
         extensionsChanged()
-        until { it.sources.single().connection != source.connection }
+        until { it.sources.singleOrNull()?.let { only -> only.connection != source.connection } == true }
 
         sources.more()
         val listed = browsing { it.problem != null }
@@ -1043,22 +1043,22 @@ class SourceControllerTest {
     fun sourceOffOrWithoutItsExtensionEndsAndCanUseAnotherOneOnlyWhenChosen() = sourcesTest {
         val source = setUp()
         sources.setEnabled(source.id, false)
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
         assertFalse(runner.started.single().alive)
         sources.setEnabled(source.id, true)
-        until { it.sources.single().standing == SourceStanding.Ready }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
 
         val repository = library.openDatabase().read { it.catalog.repositories().single().id }
         library.openDatabase().write { it.catalog.removeRepository(repository) }
         extensionsChanged()
-        until { it.sources.single().standing == SourceStanding.ExtensionMissing }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionMissing }
         approve(versionCode = 2, address = "https://other.example/index.pb")
-        val offered = until { it.sources.single().standing is SourceStanding.OtherExtension }.sources.single()
+        val offered = until { it.sources.singleOrNull()?.standing is SourceStanding.OtherExtension }.sources.single()
         assertEquals("https://other.example/index.pb", assertIs<SourceStanding.OtherExtension>(offered.standing).address)
         sources.reconnect(offered.copy(connection = offered.connection - 1))
         assertTrue("changed meanwhile" in until { it.notice != null }.notice!!)
         sources.reconnect(offered)
-        assertEquals(source.id, until { it.sources.single().standing == SourceStanding.Ready }.sources.single().id)
+        assertEquals(source.id, until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }.sources.single().id)
     }
 
     @Test
@@ -1070,7 +1070,7 @@ class SourceControllerTest {
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         suspend fun stands(standing: Standing, version: PackageApproval, expected: SourceStanding) {
             installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = version, standing = standing)))
-            assertEquals(source.connection, until { it.sources.single().standing == expected }.sources.single().connection)
+            assertEquals(source.connection, until { it.sources.singleOrNull()?.standing == expected }.sources.single().connection)
         }
 
         for ((standing, expected) in listOf(Standing.Damaged to SourceStanding.ExtensionDamaged, Standing.Unreadable to SourceStanding.ExtensionUnreadable)) {
@@ -1100,7 +1100,7 @@ class SourceControllerTest {
         val status = ExtensionStatus(KOMGA, active = library.openDatabase().read { it.activation.record(KOMGA).active }!!)
         suspend fun stands(status: ExtensionStatus, expected: SourceStanding) {
             installed.value = ExtensionsState(loaded = true, extensions = listOf(status))
-            until { it.sources.single().standing == expected }
+            until { it.sources.singleOrNull()?.standing == expected }
         }
 
         // What already runs may finish with a damaged file, so it is still asked for covers.
@@ -1121,9 +1121,9 @@ class SourceControllerTest {
         secrets.kept.clear()
         stands(status.copy(activeUsesRuntime = true), SourceStanding.RuntimeUnsupported)
         sources.setEnabled(source.id, false)
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
         sources.setEnabled(source.id, true)
-        until { it.sources.single().standing == SourceStanding.RuntimeUnsupported }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.RuntimeUnsupported }
         secrets.kept[source.id] = "the-key"
 
         // Only a rejected update needs it, or another version than the active one.
@@ -1235,15 +1235,15 @@ class SourceControllerTest {
     fun sourceThatIsOffSaysSoDifferentlyOnceItsExtensionIsGone() = sourcesTest {
         val source = setUp()
         sources.setEnabled(source.id, false)
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
 
         library.openDatabase().write { it.activation.remove(KOMGA) }
         extensionsChanged()
-        until { it.sources.single().standing == SourceStanding.OffWithoutExtension }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.OffWithoutExtension }
         assertFalse(library.openDatabase().read { it.remote.source(source.id) }!!.enabled)
 
         sources.setEnabled(source.id, true)
-        until { it.sources.single().standing == SourceStanding.ExtensionMissing }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionMissing }
     }
 
     @Test
@@ -1251,16 +1251,16 @@ class SourceControllerTest {
         val source = setUp()
         val repository = library.openDatabase().read { it.catalog.repositories().single().id }
         sources.setEnabled(source.id, false)
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
         library.openDatabase().write { it.catalog.setRepositoryEnabled(repository, false) }
         extensionsChanged()
-        until { it.sources.single().standing == SourceStanding.OffWithoutExtension }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.OffWithoutExtension }
 
         library.openDatabase().write { it.catalog.setRepositoryEnabled(repository, true) }
         extensionsChanged()
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
         sources.setEnabled(source.id, true)
-        until { it.sources.single().standing == SourceStanding.Ready }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
     }
 
     @Test
@@ -1295,7 +1295,7 @@ class SourceControllerTest {
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         code = null
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
-        until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionUnreadable }
 
         sources.setUp(sources.state.value.offers[1], "https://library.example", "the-key")
         val refusal = until { it.notice != null || it.sources.size > 1 }.notice.orEmpty()
@@ -1359,9 +1359,9 @@ class SourceControllerTest {
         until { state -> state.sources.map { it.standing } == listOf(SourceStanding.OffWithoutExtension, SourceStanding.ExtensionMissing) }
 
         approve(address = "https://again.example/index.pb")
-        val offered = until { state -> state.sources.all { it.standing is SourceStanding.OtherExtension } }.sources
+        val offered = until { state -> state.sources.size == 2 && state.sources.all { it.standing is SourceStanding.OtherExtension } }.sources
         sources.reconnect(offered[0])
-        val after = until { it.sources[0].standing == SourceStanding.Ready }.sources
+        val after = until { it.sources.getOrNull(0)?.standing == SourceStanding.Ready }.sources
         assertEquals(instances.map { it.id }, after.map { it.id })
         assertIs<SourceStanding.OtherExtension>(after[1].standing)
         assertEquals(before, stored())
@@ -1372,9 +1372,9 @@ class SourceControllerTest {
         val source = setUp()
         secrets.kept.clear()
         extensionsChanged()
-        until { it.sources.single().standing == SourceStanding.KeyMissing }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.KeyMissing }
         sources.changeKey(source.id, "new-key")
-        until { it.sources.single().standing == SourceStanding.Ready }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
         sources.browse(null)
         assertNull(sources.state.value.browsing)
         sources.browse(source.id)
@@ -1473,7 +1473,7 @@ class SourceControllerTest {
 
         secrets.keeping = {}
         sources.changeKey(shown.sources.single().id, "the-key")
-        until { it.notice == null && it.sources.single().standing == SourceStanding.Ready }
+        until { it.notice == null && it.sources.singleOrNull()?.standing == SourceStanding.Ready }
     }
 
     @Test
@@ -1496,7 +1496,7 @@ class SourceControllerTest {
         library.openDatabase().write { it.catalog.removeRepository(repository) }
         val address = "https://other.example/index.pb"
         approve(versionCode = 2, address = address)
-        val offered = until { it.sources.single().standing is SourceStanding.OtherExtension }.sources.single()
+        val offered = until { it.sources.singleOrNull()?.standing is SourceStanding.OtherExtension }.sources.single()
         library.openDatabase().write { it.listExtension(versionCode = 3, address = address) }
 
         sources.reconnect(offered)
@@ -1506,7 +1506,7 @@ class SourceControllerTest {
 
         approve(versionCode = 3, address = address)
         sources.reconnect(offered)
-        assertEquals(source.id, until { it.sources.single().standing == SourceStanding.Ready }.sources.single().id)
+        assertEquals(source.id, until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }.sources.single().id)
     }
 
     @Test
@@ -1685,7 +1685,7 @@ class SourceControllerTest {
             } finally {
                 gate.release()
             }
-            until { it.sources.single().standing == SourceStanding.Ready }
+            until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
             if (matching) {
                 val shown = awaitOpening()
                 assertEquals(listOf(edition), storedEditions())
@@ -1713,7 +1713,7 @@ class SourceControllerTest {
             val gate = ReadGate()
             driver.beforeReceipt = gate::hold
             val next = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-                sources.state.first { it.sources.single().standing == SourceStanding.Ready }
+                sources.state.first { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
                 sources.add()
             }
             try {
@@ -1819,7 +1819,7 @@ class SourceControllerTest {
             library.closeChapter()
 
             installed.value = ExtensionsState(loaded = true)
-            until { it.sources.single().standing == SourceStanding.Ready }
+            until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
             assertTrue(awaitOpening().matches.isEmpty())
             assertNull(library.reader.value, "Recovery must not replay Read")
             assertNotNull(opened, "Read should run when the choice is withdrawn")
@@ -1914,7 +1914,7 @@ class SourceControllerTest {
 
                 damageExtension()
                 installed.value = ExtensionsState(loaded = true)
-                until { it.sources.single().standing == SourceStanding.Ready }
+                until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
                 assertTrue(assertIs<MatchLookup.Known>(awaitOpening().matchLookup).matches.isEmpty())
                 assertNull(library.reader.value, "Recovery must not replay Read")
                 assertEquals(listOf(edition), storedEditions())
@@ -1957,7 +1957,7 @@ class SourceControllerTest {
                 sources.linkToSource(pending)
                 match.release()
                 link.awaitRead()
-                if (recovering) until { it.sources.single().standing == SourceStanding.Ready } else awaitOpening()
+                if (recovering) until { it.sources.singleOrNull()?.standing == SourceStanding.Ready } else awaitOpening()
                 opened = visit()
                 // The held read lasts until changing the secret ends the link's visit, as a read that outlasts it would.
                 releaseOnceTheVisitEnds = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -2047,7 +2047,7 @@ class SourceControllerTest {
             val attempts = AtomicInteger()
             driver.beforeReceipt = { if (attempts.incrementAndGet() <= 3) throw IOException("unreadable backups") }
             installed.value = ExtensionsState(loaded = true)
-            val ready = until { it.sources.single().standing == SourceStanding.Ready }
+            val ready = until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
             assertIs<MatchLookup.Failed>(ready.browsing!!.opened!!.matchLookup)
 
             suspend fun assertBlocked() {
@@ -2343,7 +2343,7 @@ class SourceControllerTest {
     private suspend fun Fixture.damageExtension(): OpenedTitle {
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        return until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
+        return until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
     }
 
     @Test
@@ -2394,7 +2394,7 @@ class SourceControllerTest {
             val reads = AtomicInteger()
             driver.beforeReceipt = { if (reads.incrementAndGet() == 3) throw IOException("unreadable collection") }
             installed.value = ExtensionsState(loaded = true)
-            val ready = until { it.sources.single().standing == SourceStanding.Ready }
+            val ready = until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
             assertEquals(3, reads.get())
             val failed = assertIs<MatchLookup.Failed>(ready.browsing!!.opened!!.matchLookup)
             assertTrue(failed.matches.isEmpty())
@@ -2462,7 +2462,7 @@ class SourceControllerTest {
         val next = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
         // Start the next visit as the new connection is published, before the controller checks the previous visit.
         val started = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            sources.state.first { it.sources.single().connection != source.connection }
+            sources.state.first { it.sources.singleOrNull()?.let { only -> only.connection != source.connection } == true }
             sources.linkToSource(next)
         }
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
@@ -2597,10 +2597,10 @@ class SourceControllerTest {
         val edition = openMatch()
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        assertTrue(until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!.matches.isEmpty())
+        assertTrue(until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!.matches.isEmpty())
 
         installed.value = ExtensionsState(loaded = true)
-        val ready = until { it.sources.single().standing == SourceStanding.Ready }
+        val ready = until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
         assertEquals(edition, ready.browsing!!.opened!!.matches.singleOrNull()?.editionId)
         sources.read("/b/1")
         sources.linkMatch(edition)
@@ -2617,13 +2617,13 @@ class SourceControllerTest {
         val before = storedEditions()
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        val damaged = until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
+        val damaged = until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
         assertTrue(damaged.matches.isEmpty())
         assertFalse(damaged.keepsApart)
         assertFalse(damaged.asksSameTitle)
 
         installed.value = ExtensionsState(loaded = true)
-        val ready = until { it.sources.single().standing == SourceStanding.Ready }.browsing!!.opened!!
+        val ready = until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }.browsing!!.opened!!
         assertEquals(edition, ready.matches.singleOrNull()?.editionId)
         assertFalse(ready.keepsApart)
         assertEquals(before, storedEditions())
@@ -2655,7 +2655,7 @@ class SourceControllerTest {
         val add = assertNotNull(sources.currentOpeningEnd)
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        until { state -> state.sources.single { it.id == source.id }.standing == SourceStanding.ExtensionDamaged }
+        until { state -> state.sources.singleOrNull { it.id == source.id }?.standing == SourceStanding.ExtensionDamaged }
         go.complete(Unit)
         // The add's end shares the wait for its start with the half second its end was once watched for.
         withTimeout(20_500.milliseconds - started.elapsedNow()) { add() }
@@ -2675,10 +2675,10 @@ class SourceControllerTest {
         assertEquals(2, stored.size)
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }
 
         installed.value = ExtensionsState(loaded = true)
-        val ready = until { it.sources.single().standing == SourceStanding.Ready }.browsing!!.opened!!
+        val ready = until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }.browsing!!.opened!!
         assertTrue(ready.matches.isEmpty())
         assertEquals(stored, storedEditions())
         assertNull(importedLink(edition))
@@ -2694,7 +2694,7 @@ class SourceControllerTest {
         browsing { it.opened?.link != null }
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
         extensionsChanged()
-        until { it.sources.single().connection != source.connection }
+        until { it.sources.singleOrNull()?.let { only -> only.connection != source.connection } == true }
         pending.agreement.awaitInvalidation()
 
         sources.read("/b/1")
@@ -2758,7 +2758,7 @@ class SourceControllerTest {
         browsing { it.titles.isNotEmpty() }
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
-        until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionUnreadable }
         sources.open(ListedTitle("/s/1", "Title 1"), visit())
         assertTrue(browsing { it.opened?.chapters != null }.opened!!.matches.isEmpty())
     }
@@ -2773,7 +2773,7 @@ class SourceControllerTest {
         browsing { it.opened?.matches?.isNotEmpty() == true }
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        val changed = until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+        val changed = until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }
         assertTrue(changed.browsing!!.opened!!.matches.isEmpty())
         sources.linkMatch(edition)
         sources.add(allowSameTitle = true)
@@ -2792,7 +2792,7 @@ class SourceControllerTest {
 
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
         extensionsChanged()
-        until { it.sources.single().connection != source.connection }
+        until { it.sources.singleOrNull()?.let { only -> only.connection != source.connection } == true }
         pending.agreement.awaitInvalidation()
         assertNull(sources.state.value.link)
         assertNull(sources.state.value.browsing?.opened?.link)
@@ -2808,7 +2808,7 @@ class SourceControllerTest {
         val result = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }
 
         sources.openFound(result.source, result.entries.single())
         assertNull(browsing { it.opened?.chapters != null }.opened?.link)
@@ -2826,7 +2826,7 @@ class SourceControllerTest {
         until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
-        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionDamaged }
 
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
@@ -2851,7 +2851,7 @@ class SourceControllerTest {
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         // Confirm on the publication itself, before the publisher ends the visit.
         val confirmation = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            val changed = sources.state.first { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+            val changed = sources.state.first { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionUnreadable }
             assertNotNull(changed.link)
             sources.confirmLink()
             sources.state.value
@@ -3233,7 +3233,7 @@ class SourceControllerTest {
             sources.browse(SourceInstanceId("missing"))
             assertTrue(pending.agreement.active)
             installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
-            until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+            until { it.sources.singleOrNull()?.standing == SourceStanding.ExtensionUnreadable }
             pending.agreement.awaitInvalidation()
         } finally {
             gate.gate.complete(Unit)
@@ -3333,7 +3333,7 @@ class SourceControllerTest {
         // Connected again, under a new connection, which the listing was not asked under.
         library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
         extensionsChanged()
-        until { it.sources.single().connection != source.connection }
+        until { it.sources.singleOrNull()?.let { only -> only.connection != source.connection } == true }
 
         // The offer and the dialog go with the visit, and so does the agreement behind them.
         val closed = browsing { it.opened?.link == null }
@@ -3355,7 +3355,7 @@ class SourceControllerTest {
         browsing { it.opened?.link != null }
 
         sources.setEnabled(source.id, false)
-        until { it.sources.single().standing == SourceStanding.Off }
+        until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
 
         val closed = browsing { it.opened?.link == null }
         assertNull(closed.opened?.link)

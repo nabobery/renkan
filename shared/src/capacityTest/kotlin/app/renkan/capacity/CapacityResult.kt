@@ -85,6 +85,9 @@ data class MergeUsageRow(
 /** Whether the disk the library writes to had room for what the run added. */
 data class DiskGate(val freeBytes: Long, val neededBytes: Long, val passed: Boolean)
 
+/** The check a foreground run records: whether the activity that held it in front stayed on top throughout. */
+internal const val CHECK_STAYED_IN_FRONT = "stayedInFront"
+
 /** Everything one capacity run measured, and how it went. It names no file and holds no text of a library. */
 internal data class CapacityResult(
     val platform: String,
@@ -136,6 +139,13 @@ internal data class CapacityResult(
         val needed = grown + grown / 4 + RESERVE_BYTES
         return DiskGate(freeBytesDb, needed, freeBytesDb >= needed)
     }
+
+    /** This run as it counts when the activity that held it in front [stayed] on top throughout, and failed when it did not. */
+    fun heldInFront(stayed: Boolean): CapacityResult = if (stayed) this else copy(
+        passed = false,
+        reason = listOfNotNull(reason, "the activity that held the run in front left the top").joinToString("; "),
+        checks = checks + (CHECK_STAYED_IN_FRONT to false),
+    )
 
     /** One JSON object on one line, so that runs can be appended and read back without a parser of their own. */
     fun toJsonLine(): String = JsonLine().apply {
