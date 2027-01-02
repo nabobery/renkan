@@ -32,6 +32,7 @@
             android:authorities="${applicationId}.picked"
             android:exported="false">
             <grant-uri-permission android:pathPrefix="/tree/" />
+            <grant-uri-permission android:path="/picked-backup" />
         </provider>
         <service
             android:name="app.renkan.library.downloads.DownloadJobService"
