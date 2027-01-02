@@ -143,6 +143,9 @@ class SourceControllerTest {
         val secrets = FakeSecrets()
         /** Runs whenever the gateway turns to the library. */
         @Volatile var beforeLibrary: suspend () -> Unit = {}
+
+        /** Runs whenever the sources' controller turns to the library: to show what is stored, and for its own reads and writes. */
+        @Volatile var beforeControllerLibrary: suspend () -> Unit = {}
         @Volatile var code: ActiveCode? = SourceFixture.code()
         @Volatile var readable = true
         @Volatile var libraryFails = false
@@ -166,7 +169,7 @@ class SourceControllerTest {
             private set
 
         private fun controller(gateway: SourceGateway, secrets: SourceSecrets) =
-            SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, controllerScope)
+            SourceController({ beforeControllerLibrary(); if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, controllerScope)
 
         /** Starts the sources again with [secrets], as Renkan does when it starts, and with nothing read before. */
         suspend fun restart(secrets: SourceSecrets) {
@@ -1044,7 +1047,8 @@ class SourceControllerTest {
         val source = setUp()
         sources.setEnabled(source.id, false)
         until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
-        assertFalse(runner.started.single().alive)
+        // Off is what is stored, which a check begun before may show while the change still ends the source.
+        withTimeout(20_000) { runner.started.single().ending.await() }
         sources.setEnabled(source.id, true)
         until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }
 
@@ -1059,6 +1063,69 @@ class SourceControllerTest {
         assertTrue("changed meanwhile" in until { it.notice != null }.notice!!)
         sources.reconnect(offered)
         assertEquals(source.id, until { it.sources.singleOrNull()?.standing == SourceStanding.Ready }.sources.single().id)
+    }
+
+    @Test
+    fun sourceShownOffBeforeItEndedIsAskedNothingAndEnds() = sourcesTest {
+        val source = setUp()
+        browsing { it.offers != null }
+        val running = runner.started.single()
+        // What the visit asked has been answered, so only what this test asks reaches the source from here on.
+        val answered = running.asked.get()
+        gateway.titles(source.id, SourceQuery.Popular, 1)
+        assertEquals(answered + 1, running.asked.get())
+
+        // The first to turn to the controller's library from here on waits. That is publish() or showSaved(), which both
+        // hold `publishing`, so every later publish() waits behind it. So the check that the changed extensions start
+        // ends nothing, since the source is still on, and shows it only once it was turned off.
+        val held = CompletableDeferred<Unit>()
+        val showing = CompletableDeferred<Unit>()
+        val first = AtomicBoolean(true)
+        beforeControllerLibrary = {
+            if (first.compareAndSet(true, false)) {
+                held.complete(Unit)
+                showing.await()
+            }
+        }
+        val ending = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        var asking: Job? = null
+        try {
+            val checked = gateway.sourceChanges.value
+            extensionsChanged()
+            // Before the source is turned off, or its own write would be the one held, and nothing would let it go.
+            withTimeout(20_000) {
+                held.await()
+                gateway.sourceChanges.first { it > checked }
+            }
+            runner.ending = {
+                ending.complete(Unit)
+                ended.await()
+            }
+            val before = running.asked.get()
+            sources.setEnabled(source.id, false)
+            withTimeout(20_000) { ending.await() }
+            showing.complete(Unit)
+            until { it.sources.singleOrNull()?.standing == SourceStanding.Off }
+
+            // Shown Off while turning it off still ends it. The gateway refuses it at once meanwhile and asks it nothing.
+            // Asked apart from the test, since one that waited for the end instead could not be cancelled meanwhile.
+            assertTrue(running.alive)
+            val call = scope.async { runCatching { gateway.titles(source.id, SourceQuery.Popular, 1) } }
+            asking = call
+            val refused = assertIs<SourceFailure>(withTimeout(20_000) { call.await() }.exceptionOrNull())
+            assertEquals(SourceProblem.Unavailable, refused.problem)
+            ended.complete(Unit)
+            withTimeout(20_000) { running.ending.await() }
+            assertEquals(before, running.asked.get())
+            assertEquals(listOf(running), runner.started.toList())
+        } finally {
+            // Cancelled before the end is let go, so a call still waiting behind it stops there instead of starting a source.
+            asking?.cancel()
+            showing.complete(Unit)
+            ended.complete(Unit)
+            withContext(NonCancellable) { withTimeoutOrNull(20_000) { asking?.join() } }
+        }
     }
 
     @Test
