@@ -74,18 +74,34 @@ Run `aapt dump xmltree "$apk" AndroidManifest.xml` from your SDK build tools. Ch
 Check that the package list is empty and the serial matches the designated device.
 Stop if any check fails. Start a fresh batch and run one restore.
 
-Measure only while the phone is otherwise quiet. Before each attempt, check that its screen is off,
-with `dumpsys power` reporting an `mWakefulness` other than `Awake`, and that its CPU was at most
-about 15% busy over 3 s, from two readings of the first line of `/proc/stat`. On the phone measured,
-runs with the screen on took up to 14 times as long. Before each batch, record the battery level
-and charging state from `dumpsys battery`, the thermal status from `dumpsys thermalservice` and the
-free space on `/data`. Stop at thermal status 3 or above.
+Measure with the harness in front and the screen on, as a person would restore. Each run of a
+batch starts the test's `ForegroundActivity`, which keeps the screen on, and fails if that activity
+leaves the resumed state before the run ends. It refuses to start while the screen is off or the
+phone is locked, so unlock the phone first. Keep it from locking with `svc power stayon usb` while
+it charges over USB. Record `settings get global stay_on_while_plugged_in` first and put that value
+back afterwards. `-e renkan.capacityForeground false` leaves the activity out, for a control run only.
+
+Measure only while the phone is otherwise quiet. Before each attempt, check that `dumpsys power`
+reports `mWakefulness=Awake`, that `dumpsys window` reports `isKeyguardShowing=false`, and that the
+phone's CPU was at most about 15% busy over 3 s, from two readings of the first line of `/proc/stat`.
+Stop if the phone locks or disconnects. On the phone measured, runs while its CPU was busy with
+other work took up to 14 times as long. Before each batch, record the battery level and charging
+state from `dumpsys battery`, the thermal status from `dumpsys thermalservice` and the free space on
+`/data`. Pause below 15% battery. Stop at thermal status 3 or above.
+
+Each result line records, under `scheduling`, the test process's cgroups, `oom_score_adj` and
+importance at the start and end of the run. A foreground run should read `top-app` and importance 100.
+To confirm from the host during a run, read `/proc/<pid>/cgroup` for the test package's process and
+`dumpsys activity processes app.renkan.shared.capacity`. Read nothing of other packages beyond the
+name of the top activity.
 
 ```sh
 batch=lab-a-01
 out=shared/build/capacity/$batch
 mkdir -p shared/build/capacity
 mkdir "$out" || exit 1
+"$adb" -s "$serial" shell settings get global stay_on_while_plugged_in >"$out/stay-on-before.txt"
+"$adb" -s "$serial" shell svc power stayon usb
 "$adb" -s "$serial" install -t "$apk" || exit 1
 entry=restore:Uniform:1000
 run=1
@@ -99,7 +115,9 @@ Repeat only the instrumentation command. Change `entry` and `run` for each attem
 Cover the restore and merge rows of [matrix.txt](matrix.txt) at 1,000 and 20,000 chapters,
 five runs each. Keep every log. Stop on a crash, missing result path or missing `OK (1 test)`.
 Record the attempt as a failure even if Android killed the process before it wrote a line.
-Pull the cumulative file once per batch, using the path printed as `capacityResult`.
+Pull the cumulative file once per batch, using the path printed as `capacityResult`. Afterwards, put
+the stay-on setting back, for example with
+`"$adb" -s "$serial" shell settings put global stay_on_while_plugged_in "$(cat "$out/stay-on-before.txt")"`.
 
 ```sh
 "$adb" -s "$serial" pull "/sdcard/Android/data/$package/files/capacity-result.jsonl" "$out/results.jsonl"

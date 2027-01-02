@@ -347,7 +347,7 @@ The same phone was measured again on 2027-01-01 from 18:51 to 21:48 UTC, after [
 
 A, B, C and D ran restore and merge in all four shapes at 1,000, 5,000, 10,000 and 20,000 chapters, five runs each. F ran merges at 15,000 chapters, five runs in each shape, to narrow the merge boundary between 10,000 and 20,000. E is the profile batch described [under statement reuse](#statement-reuse). The revisions differ only in the test package's manifest, which e488509 keeps out of the system's backups. Free space on the data volume stayed at least 139 GB.
 
-**Interference.** A and B ran while the phone's screen was often on and its own CPU busy. In A, the phone's free space fell by 1.2 GB while the batch ran. Of the runs with the screen on, 88 of 225 wrote more than 1.5 times as slowly as the slowest run of the same entry in D, and up to 14 times as slowly: a 20,000 chapter restore took up to 12,841 ms, and a merge of 1,000 chapters up to 1,400 ms. Only 2 of 95 screen-off runs were that slow. D and F therefore waited before each run, for up to 5 minutes, until the screen was off and the phone's CPU had been at most 15% busy for 3 s. Six runs in D had to wait. The A and B figures are kept below as what a busy phone can do to any size. They are not used for the caps.
+**Interference.** A and B ran while the phone's screen was often on and its own CPU busy. In A, the phone's free space fell by 1.2 GB while the batch ran. Of the runs with the screen on, 88 of 225 wrote more than 1.5 times as slowly as the slowest run of the same entry in D, and up to 14 times as slowly: a 20,000 chapter restore took up to 12,841 ms, and a merge of 1,000 chapters up to 1,400 ms. Only 2 of 95 screen-off runs were that slow. D and F therefore waited before each run, for up to 5 minutes, until the screen was off and the phone's CPU had been at most 15% busy for 3 s. Six runs in D had to wait. The A and B figures are kept below as what a busy phone can do to any size. They are not used for the caps. [Batches G and H](#in-the-foreground-with-the-screen-on) later showed that the screen being on does not itself slow a run.
 
 **The killed run.** In C, the system started a full backup of the newly installed test package during a 20,000 chapter merge, and the backup stopped the process. The attempt left no result line, so the whole batch is void. The test package now sets `allowBackup="false"`, and D, E and F were built with that change.
 
@@ -424,7 +424,61 @@ What the caps rest on:
 - **Merges.** At 15,000 chapters, quiet merges wrote in 1,602–1,789 ms, and the reading-place save returned in 1,612–1,800 ms. Every gate holds. At 20,000 chapters, every shape missed 2 s, with writes of 2,082–2,433 ms and reading-place saves of 2,090–2,443 ms. A merge's reading-place save returned 6–21 ms after its write.
 - **Statement reuse.** Against the December batches, a 20,000 chapter write fell from 3,701–5,006 ms to 1,586–2,318 ms for a restore, and from 4,245–5,620 ms to 2,082–2,433 ms for a merge.
 - **Memory.** The highest readings were 23.9 MiB of Java heap, 20.0 MiB of native memory and 125 MiB of PSS, all in 20,000 chapter merges. December's highest were 23.8, 20.6 and 122 MiB.
-- **Margin.** A 15,000 chapter merge keeps 10% of its 2 s. On a busy phone, as in A and B, merges of 5,000 chapters already took up to 4,678 ms. The cap holds in quiet conditions only, as every measured cap here does.
+- **Margin.** A 15,000 chapter merge keeps 10% of its 2 s, and 7% in [batch G](#in-the-foreground-with-the-screen-on), with Renkan in front. On a busy phone, as in A and B, merges of 5,000 chapters already took up to 4,678 ms. The cap holds on a quiet phone only, as every measured cap here does.
+
+#### In the foreground, with the screen on
+
+D and F ran with the screen off, so no app was in front. A restore or merge a person starts runs with the screen on and Renkan in front. Two more batches ran on the same phone on 2027-01-02, at revision 3e3c584, with the normal-heap build. Each normal-heap run now starts a blank test activity that keeps the screen on, and fails if the activity leaves the resumed state before the run ends. `renkan.capacityForeground false` leaves the activity out. The phone was unlocked and charging over USB. For both batches, `stay_on_while_plugged_in` was set to 2 so that the phone would not lock, and set back to its earlier value of 0 afterwards.
+
+| Batch | When (UTC) | Runs | What was in front | Conditions |
+| --- | --- | --- | --- | --- |
+| G | 04:58–05:29 | 120, all passing | The harness's activity, resumed through every run | Screen on, thermal status 0, battery 94–95% and 33 °C, the phone's CPU 8–15% busy before a run |
+| H | 05:29–05:31 | 5, all passing | The launcher, with the test process behind it | As G |
+
+G ran restore and merge in all four shapes at 10,000, 15,000 and 20,000 chapters, five runs each. H ran a uniform merge of 20,000 chapters five times, pressing Home before each run. Before each run, both waited for the phone's CPU to be at most 15% busy, as D did. Free space on the data volume stayed at least 139 GB. Earlier attempts at G are not counted. A two-run check passed, a first attempt measured nothing because of a fault in the host script, and a second stopped after 21 runs when the phone's power button put it to sleep and it locked.
+
+The test read its own `/proc/self/cgroup`, `/proc/self/oom_score_adj` and importance at the start and end of each run. The host read the test process's `/proc/<pid>/cgroup`, its entry in `dumpsys activity processes` and the top activity a few seconds into each run. Every reading in a batch was the same:
+
+| Batch | cpuset and cpu cgroup | Process state | `oom_score_adj` | Importance | Top activity |
+| --- | --- | --- | --- | --- | --- |
+| G | `top-app` | 2, top | 0 | 100, foreground | The harness's activity |
+| H | `nt_foreground` | 4, foreground service | 0 | 125, foreground service | The launcher |
+
+Each figure is the median and then the worst of the five runs, except the category save in D, which is the worst. The D and F columns are the same entry in the screen-off batches, which did not measure restores at 15,000 chapters.
+
+| Scenario | Shape | Chapters | Passed | Write (ms) | Write in D or F (ms) | Reading-place save (ms) | Category save (ms) | Category save in D (ms) | First listing (ms) |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| restore | largesttitle | 10,000 | 5/5 | 805 / 822 | 802 / 966 | 814 / 832 | 1,143 / 1,174 | 1,347 | 340 / 352 |
+| restore | skew | 10,000 | 5/5 | 957 / 984 | 942 / 1,078 | 958 / 994 | 1,344 / 1,385 | 1,542 | 387 / 402 |
+| restore | uniform | 10,000 | 5/5 | 953 / 976 | 945 / 1,146 | 953 / 982 | 1,356 / 1,372 | 1,637 | 397 / 405 |
+| restore | widetext | 10,000 | 5/5 | 973 / 988 | 965 / 976 | 988 / 989 | 1,385 / 1,416 | 1,374 | 415 / 426 |
+| restore | largesttitle | 15,000 | 5/5 | 1,225 / 1,236 | - | 1,226 / 1,241 | 1,709 / 1,718 | - | 484 / 493 |
+| restore | skew | 15,000 | 5/5 | 1,412 / 1,465 | - | 1,413 / 1,475 | 1,959 / 2,015 | - | 549 / 562 |
+| restore | uniform | 15,000 | 5/5 | 1,443 / 1,466 | - | 1,453 / 1,478 | 1,996 / 2,042 | - | 554 / 576 |
+| restore | widetext | 15,000 | 5/5 | 1,474 / 1,479 | - | 1,475 / 1,492 | 2,035 / 2,051 | - | 560 / 574 |
+| restore | largesttitle | 20,000 | 5/5 | 1,639 / 1,660 | 1,593 / 1,646 | 1,649 / 1,661 | 2,282 / 2,291 | 2,292 | 630 / 644 |
+| restore | skew | 20,000 | 5/5 | 1,852 / 1,856 | 1,838 / 2,318 | 1,854 / 1,870 | 2,544 / 2,555 | 3,171 | 689 / 711 |
+| restore | uniform | 20,000 | 5/5 | 1,917 / 1,954 | 1,887 / 2,227 | 1,918 / 1,956 | 2,627 / 2,691 | 3,095 | 717 / 747 |
+| restore | widetext | 20,000 | 5/5 | 1,958 / 1,971 | 1,869 / 2,199 | 1,959 / 1,982 | 2,670 / 2,692 | 2,927 | 722 / 727 |
+| merge | largesttitle | 10,000 | 5/5 | 1,095 / 1,118 | 1,089 / 1,105 | 1,103 / 1,127 | - | - | 402 / 406 |
+| merge | skew | 10,000 | 5/5 | 1,220 / 1,225 | 1,194 / 1,280 | 1,227 / 1,238 | - | - | 440 / 452 |
+| merge | uniform | 10,000 | 5/5 | 1,202 / 1,215 | 1,187 / 1,224 | 1,214 / 1,225 | - | - | 457 / 474 |
+| merge | widetext | 10,000 | 5/5 | 1,223 / 1,247 | 1,193 / 1,249 | 1,234 / 1,256 | - | - | 449 / 480 |
+| merge | largesttitle | 15,000 | 5/5 | 1,642 / 1,662 | 1,632 / 1,648 | 1,648 / 1,669 | - | - | 554 / 591 |
+| merge | skew | 15,000 | 5/5 | 1,733 / 1,808 | 1,693 / 1,727 | 1,744 / 1,819 | - | - | 600 / 610 |
+| merge | uniform | 15,000 | 5/5 | 1,743 / 1,843 | 1,731 / 1,764 | 1,751 / 1,852 | - | - | 618 / 625 |
+| merge | widetext | 15,000 | 5/5 | 1,777 / 1,815 | 1,757 / 1,789 | 1,793 / 1,825 | - | - | 626 / 639 |
+| merge | largesttitle | 20,000 | 5/5 | 2,226 / 2,239 | 2,139 / 2,186 | 2,234 / 2,247 | - | - | 700 / 726 |
+| merge | skew | 20,000 | 5/5 | 2,289 / 2,307 | 2,291 / 2,382 | 2,296 / 2,318 | - | - | 766 / 776 |
+| merge | uniform | 20,000 | 5/5 | 2,371 / 2,419 | 2,333 / 2,433 | 2,385 / 2,435 | - | - | 799 / 805 |
+| merge | widetext | 20,000 | 5/5 | 2,442 / 2,483 | 2,331 / 2,378 | 2,451 / 2,497 | - | - | 786 / 800 |
+
+What G and H show:
+
+- **G matches D.** Every group's median write was 1.00–1.05 times D's or F's, and every run passed. Restores of 20,000 chapters wrote in 1,570–1,971 ms, and their category saves waited 2,200–2,692 ms, within the fresh restore's 5 s target. Merges of 15,000 chapters wrote in 1,621–1,843 ms, and their reading-place saves returned in 1,630–1,852 ms, within 2 s. Merges of 20,000 chapters wrote in 2,190–2,483 ms and missed 2 s, as in D. The first listing, bookmark relist, reopen and rescan held their gates in every run, with the first listing at most 805 ms and the reopen at most 597 ms.
+- **H rejects the explanation that the screen-on runs were throttled in the background.** With the launcher in front, the test process was in this phone's `nt_foreground` group, not a background one, and its merges wrote in 2,337–2,355 ms, against 2,295–2,433 ms in D and 2,315–2,419 ms in G. So the screen being on, with or without Renkan in front, did not slow these runs. What slowed A and B is still unattributed. In those batches the phone's own CPU was up to 55% busy before a run, and in A its free space fell by 1.2 GB. The harness reads nothing of other apps, so it can't say which work that was.
+- **Memory is higher in front.** With the activity on top, a started process held 26 MiB of native memory instead of 12, and 90–104 MiB of PSS instead of 73–80. The highest readings were 50.3 MiB of Java heap, 46.5 MiB of native memory and 201 MiB of PSS, all in 20,000 chapter merges, against 23.9, 20.0 and 125 MiB in D. Native memory grew at most 20.7 MiB above its start, against 7.8 MiB in D. The Java peak counts garbage not yet collected. A likely cause, not checked here, is that Android's runtime lets a foreground process's heap grow further before it collects. The Java headroom gate held in every run. The merge share held at most 28.0 MiB, as before.
+
 
 ### What the results say
 
@@ -453,6 +507,7 @@ On the phone, after statement reuse, in the quiet batches:
 - At 20,000 chapters, every restore and merge completed, and every one missed a 2 s gate: restores wrote in 1,586–2,318 ms and their category saves waited up to 3,171 ms, and merges wrote in 2,082–2,433 ms. Everything else held its gate.
 - Preparing the chapter inserts took at most 0.02% of a 20,000 chapter write in the profiled runs, down from 31–38%.
 - On a busy phone, with the screen on, runs of every size were up to 14 times slower. Those batches are reported but set no cap.
+- With Renkan's test activity in front and the screen on, runs took as long as with the screen off: every group's median write was 1.00–1.05 times the screen-off batches'. With the launcher in front, a merge took as long too, so the earlier slowness was not from the test process running in the background.
 
 On the phone, before statement reuse:
 
@@ -505,7 +560,7 @@ This profile proposes limits. The desktop app applies its 20,000 chapter cap. An
 
 Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file, and the phone's 5 s restore target was not measured past 20,000. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
 
-The emulator rows are emulator results. The phone row rests on the quiet batches [after statement reuse](#after-statement-reuse): every restore and merge passed every defined gate up to 10,000 chapters, every merge of 15,000 chapters passed them too, and every run at 20,000 chapters missed a 2 s gate. A restore into an empty library takes a target of about 5 s instead, which every 20,000 chapter restore met. Native headroom remains undefined.
+The emulator rows are emulator results. The phone row rests on the quiet batches [after statement reuse](#after-statement-reuse): every restore and merge passed every defined gate up to 10,000 chapters, every merge of 15,000 chapters passed them too, and every run at 20,000 chapters missed a 2 s gate. A restore into an empty library takes a target of about 5 s instead, which every 20,000 chapter restore met. [Batch G](#in-the-foreground-with-the-screen-on) measured the same with the screen on and the harness in front, as a person would run a restore, and every group it shares with D and F held the same gates. Native headroom remains undefined.
 
 ### Desktop limits in use
 
@@ -523,10 +578,10 @@ These limits were measured through the harness, which hands the backup over dire
 
 | Limit | Value | Measurement it rests on |
 | --- | --- | --- |
-| Chapters in a backup, read for a restore or a merge | 20,000 | `ANDROID_RESTORE_CHAPTER_CAP`. A fresh restore writes into an empty library, so no reader's save can wait behind it, and its target is about 5 s. In batch D on 2027-01-01, every 20,000 chapter restore, five runs in each of four shapes, wrote in at most 2,318 ms, and a category save asked for during it waited at most 3,171 ms. A larger file is refused as too large while it is read. |
-| Chapters in a backup merged into a library with content | 15,000 | `ANDROID_MERGE_CHAPTER_CAP`, with the 2 s target. In batch F, every 15,000 chapter merge, five runs in each of four shapes, wrote in at most 1,789 ms, and the reader's save asked for during it returned in at most 1,800 ms. Every 20,000 chapter merge in batch D missed 2 s, with writes of 2,082–2,433 ms. A larger file is refused as too large when it is compared, before anything is written. |
+| Chapters in a backup, read for a restore or a merge | 20,000 | `ANDROID_RESTORE_CHAPTER_CAP`. A fresh restore writes into an empty library, so no reader's save can wait behind it, and its target is about 5 s. In batch D on 2027-01-01, every 20,000 chapter restore, five runs in each of four shapes, wrote in at most 2,318 ms, and a category save asked for during it waited at most 3,171 ms. In batch G, with the screen on and the harness in front, they wrote in at most 1,971 ms and the category save waited at most 2,692 ms. A larger file is refused as too large while it is read. |
+| Chapters in a backup merged into a library with content | 15,000 | `ANDROID_MERGE_CHAPTER_CAP`, with the 2 s target. In batch F, every 15,000 chapter merge, five runs in each of four shapes, wrote in at most 1,789 ms, and the reader's save asked for during it returned in at most 1,800 ms. In batch G, in front with the screen on, they wrote in at most 1,843 ms and the save returned in at most 1,852 ms. Every 20,000 chapter merge in batches D and G missed 2 s, with writes of 2,082–2,483 ms. A larger file is refused as too large when it is compared, before anything is written. |
 | Free space on the library's volume, before preparing and again before writing | 72 MiB | The desktop's rule: 1.25 times twice the largest database and journal at 20,000 chapters, plus 32 MiB. The phone's largest at 20,000 chapters was 16 MiB, before and after statement reuse, the same as the desktop's, so the figure is the same. The full-disk merge on 2026-12-30 failed with 9,400,320 bytes free against 44,376,642 needed. This check would have refused it before writing. |
-| Native memory the system can still give, at every admission | 32 MiB | The reserve proposed from the phone's figures. A started process held 12–14 MiB. The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, 20.2 MiB after statement reuse, and a preview the limits refused at 200,000 chapters at 30 MiB. The highest SQLite page cache sample on the library connection was 2,111,975 bytes. |
+| Native memory the system can still give, at every admission | 32 MiB | The reserve proposed from the phone's figures. A started process held 12–14 MiB. The worst restore or merge at 1,000 or 20,000 chapters peaked at 20.6 MiB, 20.2 MiB after statement reuse, and a preview the limits refused at 200,000 chapters at 30 MiB. With the harness in front, a started process held 26 MiB, the worst run peaked at 46.5 MiB, and none grew more than 20.7 MiB above its start. The highest SQLite page cache sample on the library connection was 2,111,975 bytes. |
 | Heap | 112/192 of the class | Unchanged. The restore keeps three quarters of the preview's lease and an eighth of the rest of its share, and a merge share is a quarter of the budget, as the phone was measured with. |
 
 The native reserve is applied as an admission check. `NativeRoom` asks how much memory the system can still give before it reports low memory. On Android, `androidNativeRoom` reads that from `ActivityManager.MemoryInfo` as `availMem` less `threshold`, and as nothing while `lowMemory` holds. An unknown or failed reading refuses. The capacity harness's `nativeHeadroom` gate still reads `undefined`. Nothing on a device has checked the Android reading.
@@ -537,7 +592,7 @@ The [batches after statement reuse](#after-statement-reuse) settled it. 20,000 c
 
 1. A fresh restore gets about 5 s and a cap of 20,000 chapters. Its slowest measured figure was a category save that waited 3,171 ms.
 2. A merge keeps 2 s. It passed at 15,000 chapters, the one size measured between 10,000 and 20,000, with 10% of its 2 s to spare. The cap is 15,000.
-3. Both caps rest on quiet runs. On the same phone with its screen on, runs of every size took up to 14 times as long.
+3. Both caps rest on quiet runs. [Batch G](#in-the-foreground-with-the-screen-on) measured them again with the screen on and the harness in front, and every group matched the screen-off batches, so both caps stand. On the same phone while it was busy with other work, runs of every size took up to 14 times as long.
 
 The limits rest on one phone with a 256 MiB class, as the [list below](#still-needed-from-a-physical-device) explains.
 
@@ -758,7 +813,7 @@ Record the device model, Android version, regular memory class, build revision, 
 - The system picker and file grants on the restore path. The harness hands the backup over directly, and the apps don't restore on Android yet.
 - A second preview after the app restarts. The harness has no scenario for it.
 - A run under thermal throttling. Sustained runs didn't make this phone throttle, and nothing was done to heat it.
-- What a phone in use does to a restore or merge. The caps rest on quiet runs with the screen off. With the screen on, runs of every size took up to 14 times as long, for reasons the harness can't attribute, since it reads nothing of the phone's other apps.
+- What a busy phone does to a restore or merge. The caps rest on quiet runs, with the screen off or with the harness in front. In batches A and B, runs of every size took up to 14 times as long while the phone's own CPU was busy. Batch H showed that a test process behind the launcher stays out of the background groups and runs as fast as in front. The harness reads nothing of other apps, so it can't name the work that slowed A and B.
 - Merges between 15,000 and 20,000 chapters, if the merge cap is to rise.
 - Sizes between 20,000 and 200,000 chapters, if a cap is to rise past 20,000.
 
