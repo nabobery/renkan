@@ -115,13 +115,15 @@ The largest title holds no categories or saved searches because that shape assig
 For each app (`app.komikku`, `eu.kanade.tachiyomi.sy`) and each file:
 
 1. Clear the app's data with `adb shell pm clear`, push the file to the device's Download folder, and start the app once offline. Clear every log buffer with `adb logcat -b all -c`, then record the app's PID with `adb shell pidof <package>`.
-2. Keep `adb logcat -b system,events,crash -v threadtime,uid` running into a file for the whole restore. The restore job runs in the app's process, so this one PID covers it.
+2. Keep `adb logcat -b main,system,events,crash -v threadtime,uid` running into a file for the whole restore. The low-memory killer writes its readable kill reason to the main buffer. The restore job runs in the app's process, so this one PID covers it.
 3. Restore the file from the app's backup settings with the library and categories selected, plus saved searches where the app offers them.
-4. Record whether validation accepted the file, the time from starting the restore to the restore-complete notice, and the restore's outcome. Sample the app's Java heap once a second with `adb shell dumpsys meminfo <package>`. If the PID changes or disappears, find the `am_proc_died` line for that package and the old PID in the events buffer, which confirms the death. Count it as a memory failure only when the same package and PID also has an `OutOfMemoryError` in the crash buffer, or an `am_kill` line or low-memory killer line in the events or system buffer that gives low memory as the reason. Record any other error, such as a failed validation, an exception other than `OutOfMemoryError`, or an error notice, as a restore error with its message.
+4. Record whether validation accepted the file, the time from starting the restore to the restore-complete notice, and the restore's outcome. Sample the app's Java heap once a second with `adb shell dumpsys meminfo <package>`. If the PID changes or disappears, find the `am_proc_died` line for that package and the old PID in the events buffer, which confirms the death. Count it as a memory failure only when the same package and PID also has an `OutOfMemoryError` in the crash buffer, an `am_kill` line in the events buffer that gives low memory as the reason, or a low-memory killer line in the main buffer naming that process and PID. Record any other error, such as a failed validation, an exception other than `OutOfMemoryError`, or an error notice, as a restore error with its message.
 5. Create a backup in the app with library, chapters, categories and saved searches selected. Decode it with `CompressedBackup` and compare its title, chapter, category and saved search counts with the input's counts in the table above. A Komikku file holds ten saved searches, or none in the largest-title shape, and a Mihon file holds none.
 6. Restore the same file a second time, then create a second backup with the same choices. Its saved search count must equal both the input's count and the first backup's. Where the input holds no saved searches, this step checks nothing about them.
 
-Record one row per app, target, shape and size: the outcome, the time, the highest heap sample, and the failure's kind and message. Then give each app, target and shape the largest size that restored and matched its input, and the smallest size that failed twice, with whether that failure was a memory failure or another restore error. A size that fails once and then passes counts as neither and stays in the rows. The recipient's limit lies between those two sizes. When every size passes, the largest is only a lower bound. Put the rows, the APK digests and the device properties in a new table in this document.
+Rerun each size that failed once from step 1, on fresh app data, and record both attempts as separate rows. The replay in step 6 does not count as a second attempt.
+
+Record one row per app, target, shape and size: the outcome, the time, the highest heap sample, and the failure's kind and message. Then give each app, target and shape the largest size that restored and matched its input, and the smallest size that failed twice, with whether that failure was a memory failure or another restore error. A size that fails once and then passes its rerun counts as neither and stays in the rows, and when no failure repeats, the upper bound stays unknown. The recipient's limit lies between those two sizes. When every size passes, the largest is only a lower bound. Put the rows, the APK digests and the device properties in a new table in this document.
 
 ## Repeat the trial
 
@@ -139,7 +141,8 @@ To write the recipient files, run
 
 ```sh
 RENKAN_EXPORT_CHAPTERS=1000,10000,20000 RENKAN_EXPORT_SAMPLES=1 ./gradlew --offline --max-workers=2 \
-  :shared:jvmTest --tests 'app.renkan.backup.AndroidExportCapacityTest'
+  :shared:jvmTest --tests 'app.renkan.backup.AndroidExportCapacityTest' \
+  --tests 'app.renkan.backup.AndroidExportSampleTest'
 ```
 
-It leaves `<Target>-<Shape>-<chapters>.tachibk` files in a new `shared/build/export/capacity-*` folder and prints one `Recipient` line per file, with its counts, gzip bytes and inflated bytes. `RENKAN_EXPORT_SAMPLES=1` also keeps the small `AndroidExportSampleTest` files.
+It leaves `<Target>-<Shape>-<chapters>.tachibk` files in a new `shared/build/export/capacity-*` folder and prints one `Recipient` line per file, with its counts, gzip bytes and inflated bytes. With `RENKAN_EXPORT_SAMPLES=1`, the second filter also keeps the small `AndroidExportSampleTest` files.
