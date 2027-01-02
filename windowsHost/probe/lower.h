@@ -5,6 +5,7 @@
 #include <sddl.h>
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <cwctype>
 #include <map>
 #include <string>
@@ -98,28 +99,66 @@ inline bool typeNamed(const BYTE* info, const wchar_t* type) {
            wmemcmp(name.Buffer, type, name.Length / sizeof(wchar_t)) == 0;
 }
 
-// Picks the handles of the named type from a ProcessHandleInformation snapshot of `size` bytes. typeOf queries
-// a handle's type like NtQueryObject(ObjectTypeInformation). A handle another thread closed during the scan is
-// skipped. Returns false if the snapshot does not fit its buffer or any other query fails.
-template <class TypeOf>
-bool matchHandles(const BYTE* data, size_t size, const wchar_t* type, TypeOf typeOf, std::vector<HANDLE>& found) {
+// One entry of an ObjectTypesInformation table, as Windows lays it out. The type's name follows the entry.
+struct ObjectTypeEntry {
+    UNICODE_STRING name;
+    ULONG totals[12];
+    ULONG invalidAttributes;
+    GENERIC_MAPPING mapping;
+    ULONG validAccess;
+    BOOLEAN securityRequired, maintainHandleCount;
+    UCHAR index;
+    CHAR reservedByte;
+    ULONG poolType, pagedCharge, nonPagedCharge;
+};
+#ifdef _WIN64
+static_assert(sizeof(ObjectTypeEntry) == 0x68 && offsetof(ObjectTypeEntry, index) == 0x5A,
+              "ObjectTypeEntry must match Windows' OBJECT_TYPE_INFORMATION");
+#endif
+
+constexpr ULONG objectTypesInformation = 3;
+
+// Finds the index Windows gives objects of the named type in an ObjectTypesInformation table of `size` bytes.
+// Returns false, so the caller lists nothing, when an entry or name runs past the buffer, a name's lengths or
+// address differ from the layout Windows writes, an index is below 2 or repeats, or the type is missing or
+// listed twice.
+inline bool typeIndex(const BYTE* data, size_t size, const wchar_t* type, ULONG& index) {
+    auto aligned = [](size_t offset) { return (offset + sizeof(ULONG_PTR) - 1) & ~(sizeof(ULONG_PTR) - 1); };
+    if (size < sizeof(ULONG)) return false;
+    ULONG count;
+    memcpy(&count, data, sizeof(count));
+    size_t wanted = wcslen(type) * sizeof(wchar_t), offset = aligned(sizeof(ULONG));
+    bool seen[256]{}, found = false;
+    for (ULONG i = 0; i < count; ++i) {
+        if (offset > size || size - offset < sizeof(ObjectTypeEntry)) return false;
+        ObjectTypeEntry entry;
+        memcpy(&entry, data + offset, sizeof(entry));
+        size_t name = offset + sizeof(ObjectTypeEntry), bytes = entry.name.MaximumLength;
+        if (entry.name.Length > bytes || entry.name.Length % sizeof(wchar_t) || size - name < bytes) return false;
+        if (entry.name.Length && reinterpret_cast<const BYTE*>(entry.name.Buffer) != data + name) return false;
+        if (entry.index < 2 || seen[entry.index]) return false;
+        seen[entry.index] = true;
+        if (entry.name.Length == wanted && memcmp(data + name, type, wanted) == 0) {
+            if (found) return false;
+            found = true;
+            index = entry.index;
+        }
+        offset = aligned(name + bytes);
+    }
+    return found;
+}
+
+// Picks the handles whose snapshot entry carries the given type index from a ProcessHandleInformation snapshot of
+// `size` bytes. The index comes from the snapshot itself, so a value another thread closes or Windows reuses
+// during the scan neither hides an entry nor adds one. Returns false if the snapshot does not fit its buffer.
+inline bool matchHandles(const BYTE* data, size_t size, ULONG index, std::vector<HANDLE>& found) {
     found.clear();
     constexpr size_t header = offsetof(HandleSnapshot, entries);
     if (size < header) return false;
     auto snapshot = reinterpret_cast<const HandleSnapshot*>(data);
     if (snapshot->count > (size - header) / sizeof(HandleEntry)) return false;
-    std::map<ULONG, bool> matches;
     for (ULONG_PTR i = 0; i < snapshot->count; ++i) {
-        const auto& entry = snapshot->entries[i];
-        auto known = matches.find(entry.type);
-        if (known == matches.end()) {
-            alignas(8) BYTE info[1024];
-            NTSTATUS status = typeOf(entry.value, info, ULONG(sizeof(info)));
-            if (status == NTSTATUS(invalidHandle)) continue;
-            if (status < 0) return false;
-            known = matches.emplace(entry.type, typeNamed(info, type)).first;
-        }
-        if (known->second) found.push_back(entry.value);
+        if (snapshot->entries[i].type == index) found.push_back(snapshot->entries[i].value);
     }
     return true;
 }
@@ -145,22 +184,40 @@ Closing closeIfStill(const std::vector<HANDLE>& listed, const wchar_t* type, Typ
     return result;
 }
 
-// Lists this process's handles whose object type has the given name, or returns false if Windows refuses.
-inline bool handles(const wchar_t* type, std::vector<HANDLE>& found) {
-    found.clear();
-    std::vector<BYTE> buffer(64 * 1024);
+// Fills buffer with what query writes, growing it while Windows reports that it needs more room. Returns false
+// if Windows refuses or the result would pass the buffer limit.
+template <class Query>
+bool queryGrowing(std::vector<BYTE>& buffer, Query query) {
     NTSTATUS status = lengthMismatch;
     for (int attempt = 0; attempt < 8 && status == lengthMismatch; ++attempt) {
         ULONG needed = 0;
-        status = NtQueryInformationProcess(GetCurrentProcess(), PROCESSINFOCLASS(processHandleInformation),
-                                           buffer.data(), ULONG(buffer.size()), &needed);
+        status = query(buffer.data(), ULONG(buffer.size()), &needed);
         if (status != lengthMismatch) break;
         auto next = grownSize(buffer.size(), needed);
         if (!next) return false;
         buffer.resize(next);
     }
-    if (status < 0) return false;
-    return matchHandles(buffer.data(), buffer.size(), type, guardedType, found);
+    return status >= 0;
+}
+
+// Lists this process's handles whose object type has the given name, or returns false if Windows refuses.
+inline bool handles(const wchar_t* type, std::vector<HANDLE>& found) {
+    found.clear();
+    std::vector<BYTE> types(64 * 1024);
+    ULONG index = 0;
+    if (!queryGrowing(types, [](void* data, ULONG size, ULONG* needed) {
+            return NtQueryObject(nullptr, OBJECT_INFORMATION_CLASS(objectTypesInformation), data, size, needed);
+        }) || !typeIndex(types.data(), types.size(), type, index)) {
+        return false;
+    }
+    std::vector<BYTE> buffer(64 * 1024);
+    if (!queryGrowing(buffer, [](void* data, ULONG size, ULONG* needed) {
+            return NtQueryInformationProcess(GetCurrentProcess(), PROCESSINFOCLASS(processHandleInformation), data,
+                                             size, needed);
+        })) {
+        return false;
+    }
+    return matchHandles(buffer.data(), buffer.size(), index, found);
 }
 
 inline std::string win(LSTATUS status) {
@@ -328,7 +385,7 @@ inline std::string startModule(DWORD id) {
     HMODULE module;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             static_cast<LPCWSTR>(start), &module)) {
-        return "outside modules";
+        return "unmapped";
     }
     wchar_t path[MAX_PATH];
     DWORD length = GetModuleFileNameW(module, path, MAX_PATH);

@@ -37,8 +37,53 @@ auto fakeType(const std::map<HANDLE, FakeType>& types) {
     };
 }
 
-bool match(const std::vector<BYTE>& data, const std::map<HANDLE, FakeType>& types, std::vector<HANDLE>& found) {
-    return lower::matchHandles(data.data(), data.size(), L"Key", fakeType(types), found);
+struct FakeTypeRow {
+    const wchar_t* name;
+    UCHAR index;
+};
+
+size_t aligned(size_t offset) {
+    return (offset + sizeof(ULONG_PTR) - 1) & ~(sizeof(ULONG_PTR) - 1);
+}
+
+// Lays out an ObjectTypesInformation table as Windows writes it: a count, then each entry aligned to a pointer
+// with its name and a terminator right after it. The names point into the returned buffer, so it must not be copied.
+std::vector<BYTE> typeTable(const std::vector<FakeTypeRow>& rows) {
+    size_t size = aligned(sizeof(ULONG));
+    for (const auto& row : rows) size = aligned(size + sizeof(lower::ObjectTypeEntry) + (wcslen(row.name) + 1) * sizeof(wchar_t));
+    std::vector<BYTE> data(size);
+    ULONG count = ULONG(rows.size());
+    memcpy(data.data(), &count, sizeof(count));
+    size_t offset = aligned(sizeof(ULONG));
+    for (const auto& row : rows) {
+        lower::ObjectTypeEntry entry{};
+        USHORT bytes = USHORT(wcslen(row.name) * sizeof(wchar_t));
+        BYTE* name = data.data() + offset + sizeof(entry);
+        entry.name = {bytes, USHORT(bytes + sizeof(wchar_t)), reinterpret_cast<PWSTR>(name)};
+        entry.index = row.index;
+        memcpy(data.data() + offset, &entry, sizeof(entry));
+        memcpy(name, row.name, bytes + sizeof(wchar_t));
+        offset = aligned(offset + sizeof(entry) + bytes + sizeof(wchar_t));
+    }
+    return data;
+}
+
+// Rewrites the first entry of a table built by typeTable.
+template <class Change>
+void changeFirst(std::vector<BYTE>& table, Change change) {
+    lower::ObjectTypeEntry entry;
+    memcpy(&entry, table.data() + aligned(sizeof(ULONG)), sizeof(entry));
+    change(entry);
+    memcpy(table.data() + aligned(sizeof(ULONG)), &entry, sizeof(entry));
+}
+
+bool indexOf(const std::vector<BYTE>& table, const wchar_t* type, ULONG& index, size_t size = size_t(-1)) {
+    index = 0;
+    return lower::typeIndex(table.data(), (std::min)(size, table.size()), type, index);
+}
+
+bool match(const std::vector<BYTE>& data, ULONG index, std::vector<HANDLE>& found) {
+    return lower::matchHandles(data.data(), data.size(), index, found);
 }
 
 // Closes through closeIfStill with `types` as the type table, recording every handle it tries to close.
@@ -77,27 +122,54 @@ bool handleChecks() {
         }
     };
     constexpr NTSTATUS ok = 0, denied = NTSTATUS(0xC0000022), vanished = NTSTATUS(lower::invalidHandle);
-    std::vector<HANDLE> found;
-    std::map<HANDLE, FakeType> types{{h(4), {ok, L"Key"}}, {h(8), {ok, L"Token"}}, {h(12), {ok, L"Key"}}};
-    expect(match(snapshot(3, {{h(4), 1}, {h(8), 2}, {h(12), 1}}), types, found) &&
-           found == std::vector<HANDLE>{h(4), h(12)}, "missed Key handles");
-    types[h(4)] = {vanished, L"Key"};
-    expect(match(snapshot(2, {{h(4), 1}, {h(12), 1}}), types, found) && found == std::vector<HANDLE>{h(12)},
-           "a handle closed during the scan must be skipped");
-    types[h(4)] = {denied, L"Key"};
-    expect(!match(snapshot(2, {{h(4), 1}, {h(12), 1}}), types, found), "accepted a handle whose type query failed");
-    types[h(4)] = {ok, L"Key"};
-    expect(!match(snapshot(3, {{h(4), 1}, {h(12), 1}}), types, found), "accepted a count past the buffer");
-    std::vector<BYTE> header(sizeof(ULONG_PTR));
-    expect(!match(header, types, found), "accepted a buffer shorter than the header");
+    constexpr ULONG key = 44, file = 37;
+    const std::vector<FakeTypeRow> windows{{L"Type", 2}, {L"File", UCHAR(file)}, {L"Token", 5}, {L"Key", UCHAR(key)}};
+    auto table = typeTable(windows);
+    ULONG index = 0;
+    expect(indexOf(table, L"Key", index) && index == key, "missed the Key type index");
+    expect(indexOf(table, L"Token", index) && index == 5, "missed the Token type index");
+    expect(!indexOf(table, L"Event", index), "found a type the table lacks");
+    expect(!indexOf(table, L"Key", index, table.size() - 1), "accepted a table cut inside its last name");
+    expect(!indexOf(table, L"Key", index, 2), "accepted a table shorter than its count");
+    expect(!indexOf(typeTable({{L"Key", 44}, {L"Key", 45}}), L"Key", index), "accepted a type listed twice");
+    expect(!indexOf(typeTable({{L"Key", 44}, {L"File", 44}}), L"Key", index), "accepted an index given twice");
+    expect(!indexOf(typeTable({{L"Key", 1}}), L"Key", index), "accepted an index below 2");
+    auto extra = typeTable({{L"Key", 44}});
+    ULONG claimed = 2;
+    memcpy(extra.data(), &claimed, sizeof(claimed));
+    expect(!indexOf(extra, L"Key", index), "accepted a count past the table");
+    auto longer = typeTable({{L"Key", 44}, {L"File", 37}});
+    changeFirst(longer, [](lower::ObjectTypeEntry& entry) { entry.name.Length = USHORT(entry.name.MaximumLength + 2); });
+    expect(!indexOf(longer, L"Key", index), "accepted a name longer than its room");
+    auto odd = typeTable({{L"Key", 44}, {L"File", 37}});
+    changeFirst(odd, [](lower::ObjectTypeEntry& entry) { entry.name.Length = 5; });
+    expect(!indexOf(odd, L"Key", index), "accepted a name of odd length");
+    auto moved = typeTable({{L"Key", 44}, {L"File", 37}});
+    changeFirst(moved, [](lower::ObjectTypeEntry& entry) { entry.name.Buffer += 1; });
+    expect(!indexOf(moved, L"Key", index), "accepted a name outside the layout Windows writes");
 
+    std::vector<HANDLE> found;
+    expect(match(snapshot(3, {{h(4), key}, {h(8), 5}, {h(12), key}}), key, found) &&
+           found == std::vector<HANDLE>{h(4), h(12)}, "missed Key handles");
+    expect(!match(snapshot(3, {{h(4), key}, {h(12), key}}), key, found), "accepted a count past the buffer");
+    std::vector<BYTE> header(sizeof(ULONG_PTR));
+    expect(!match(header, key, found), "accepted a buffer shorter than the header");
+
+    // Another thread closes the first Key and Windows gives its value to a File before the scan reaches it.
     std::vector<HANDLE> attempted;
-    std::map<HANDLE, FakeType> live{{h(4), {ok, L"Key"}}, {h(8), {ok, L"Key"}}, {h(12), {ok, L"Key"}}};
-    expect(match(snapshot(3, {{h(4), 1}, {h(8), 1}, {h(12), 1}}), live, found) &&
-           found == std::vector<HANDLE>{h(4), h(8), h(12)}, "missed Key handles before the close");
-    live[h(8)] = {ok, L"File"};
-    live[h(12)] = {vanished, L"Key"};
+    std::map<HANDLE, FakeType> live{{h(4), {ok, L"File"}}, {h(8), {ok, L"Key"}}, {h(12), {ok, L"File"}}};
+    expect(match(snapshot(3, {{h(4), key}, {h(8), key}, {h(12), file}}), key, found) &&
+           found == std::vector<HANDLE>{h(4), h(8)}, "a reused first Key hid a later Key");
     auto closing = closeListed(found, live, attempted);
+    expect(attempted == std::vector<HANDLE>{h(8)} && closing.closed == 1 && closing.skipped == 1,
+           "closed a Key value reused for a File");
+    // Another thread closes the first File and Windows gives its value to a Key before the scan reaches it.
+    live = {{h(4), {ok, L"Key"}}, {h(8), {ok, L"File"}}, {h(12), {ok, L"Key"}}};
+    expect(match(snapshot(3, {{h(4), file}, {h(8), file}, {h(12), key}}), key, found) &&
+           found == std::vector<HANDLE>{h(12)}, "a reused first File listed Files as keys");
+
+    live = {{h(4), {ok, L"Key"}}, {h(8), {ok, L"File"}}, {h(12), {vanished, L"Key"}}};
+    closing = closeListed({h(4), h(8), h(12)}, live, attempted);
     expect(attempted == std::vector<HANDLE>{h(4)}, "closed a value that no longer names a key");
     expect(closing.closed == 1 && closing.skipped == 2 && closing.failed == 0, "miscounted skipped handles");
     live[h(8)] = {denied, L"Key"};
@@ -208,6 +280,13 @@ int main() {
         DWORD flags = 0;
         if (lower::guardedHandleInformation(reinterpret_cast<HANDLE>(ULONG_PTR(0x1FFFFFFC)), flags)) {
             std::cerr << "An unused handle value reported flags " << flags << "\n";
+            passed = false;
+        }
+        auto unused = lower::closeIfStill({reinterpret_cast<HANDLE>(ULONG_PTR(0x1FFFFFFC))}, L"Key",
+                                          lower::guardedType, lower::guardedClose);
+        if (unused.closed || unused.skipped != 1 || unused.failed) {
+            std::cerr << "An unused handle value was not skipped: closed=" << unused.closed
+                      << " skipped=" << unused.skipped << " failed=" << unused.failed << "\n";
             passed = false;
         }
     }
