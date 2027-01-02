@@ -78,6 +78,9 @@ private object SystemOfflineFiles : OfflineFiles {
         Files.move(from, to, ATOMIC_MOVE)
     }
 
+    // Android's allocatable bytes may include cache the system can reclaim. Pages, SQLite and the reader's spill
+    // files are written without requesting an allocation, so the check counts the space usable now (ADR 0029).
+    @Suppress("UsableSpace")
     override fun usableSpace(directory: Path): Long = directory.toFile().usableSpace
 
     override fun attributes(path: Path): BasicFileAttributes? = try {

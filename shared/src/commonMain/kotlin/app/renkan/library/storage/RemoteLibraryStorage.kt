@@ -348,6 +348,8 @@ data class SourceLinkRequest(
     val ticket: SourceTicket,
     val listing: RemoteEditionListing,
     val counts: SourceLinkCounts,
+    /** For a website, the account its session asked as, which the write checks against the session it has then. */
+    val websiteAccount: AccountToken? = null,
 )
 
 /**

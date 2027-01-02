@@ -30,6 +30,7 @@ import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import app.renkan.reader.RealImages
+import app.renkan.reader.showingUnlessFailed
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +49,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * A chapter of a title that came from a backup, once a file is linked to it, opens at its saved place
@@ -341,13 +343,10 @@ class LinkedReadingTest {
         }
     }
 
-    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(30_000) {
-        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing =
+        showingUnlessFailed(30.seconds) { it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } }
 
-    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = withTimeout(30_000) {
-        view.first { it is ReaderView.Showing } as ReaderView.Showing
-    }
+    private suspend fun ChapterReader.firstShown(): ReaderView.Showing = showingUnlessFailed(30.seconds)
 
     @Test
     fun aLinkedChapterOpensAtItsStartSavesNothingUntilMovedAndReopensWhereItSettled() = fixture {

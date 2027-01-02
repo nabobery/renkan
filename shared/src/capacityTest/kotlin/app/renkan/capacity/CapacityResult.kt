@@ -4,8 +4,19 @@ package app.renkan.capacity
 object TimingNames {
     const val ImportWrite = "importWrite"
 
-    /** How long a save asked for inside the import's write waits for its listing. */
+    /**
+     * A proxy for a reader's save: how long a category made inside the import's write waits for its listing.
+     * [ReadingPlaceSave] times the save itself.
+     */
     const val CompetingSave = "competingSave"
+
+    /**
+     * How long a reading-place save asked for inside the import's write takes, from the ask until its own write
+     * returns: the save a reader makes, through `LibraryDatabase.saveReadingPosition`. A merge saves a place in
+     * one of its local chapters. A fresh restore writes into an empty library, so the same save waits its turn and
+     * then finds no chapter, which is why no reader's save can wait behind a restore.
+     */
+    const val ReadingPlaceSave = "readingPlaceSave"
 
     /** From a listing request during the write until any newer listing is published after commit. */
     const val PostCommitPublication = "postCommitPublication"
@@ -75,7 +86,7 @@ data class MergeUsageRow(
 data class DiskGate(val freeBytes: Long, val neededBytes: Long, val passed: Boolean)
 
 /** Everything one capacity run measured, and how it went. It names no file and holds no text of a library. */
-data class CapacityResult(
+internal data class CapacityResult(
     val platform: String,
     val heapClassMiB: Long,
     val maxMemory: Long,
@@ -102,6 +113,7 @@ data class CapacityResult(
     val passed: Boolean,
     val reason: String?,
     val timings: Map<String, Long>,
+    val sqliteProfile: SqliteProfile?,
     val memory: Map<String, Peak>,
     val disk: DiskPeaks,
     val freeBytesDb: Long,
@@ -149,6 +161,11 @@ data class CapacityResult(
             name("passed"); bool(passed)
             name("reason"); str(reason)
             name("timings"); obj { for ((measure, millis) in timings) { name(measure); num(millis) } }
+            if (sqliteProfile != null) {
+                name("sqliteProfile"); obj {
+                    if (passed && admitted) profile(sqliteProfile)
+                }
+            }
             name("memory"); obj {
                 for ((measure, peak) in memory) {
                     name(measure); obj {
@@ -217,6 +234,26 @@ data class CapacityResult(
             name("checks"); obj { for ((check, holds) in checks) { name(check); bool(holds) } }
         }
     }.line()
+
+    private fun JsonLine.profile(profile: SqliteProfile) {
+        name("writeCacheBytes"); num(profile.write.maxBytes)
+        name("writeSamples"); num(profile.write.count)
+        name("listingCacheBytes"); num(profile.listing.maxBytes)
+        name("listingSamples"); num(profile.listing.count)
+        name("beginNanos"); num(profile.beginNanos)
+        name("commitNanos"); num(profile.commitNanos)
+        name("otherNanos"); num(profile.otherNanos)
+        name("statements"); obj {
+            for ((group, times) in profile.statements) {
+                name(group); obj {
+                    name("prepares"); num(times.prepares)
+                    name("steps"); num(times.steps)
+                    name("prepareNanos"); num(times.prepareNanos)
+                    name("stepNanos"); num(times.stepNanos)
+                }
+            }
+        }
+    }
 
     private fun JsonLine.counts(counts: ExpectedCounts) = obj {
         name("titles"); num(counts.titles)

@@ -1,8 +1,13 @@
 package app.renkan.backup
 
 import app.renkan.library.storage.SnapshotLimits
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -38,10 +43,117 @@ class RenkanFilesTest {
         assertEquals(RenkanCopy(manual, listOf(seriesRow)), files.read(frozenEncrypted.inputStream(), frozenSecret))
         assertFailsWith<SecretRequired> { files.read(frozenEncrypted.inputStream()) }
         assertFailsWith<CopyAuthenticationFailed> { files.read(frozenEncrypted.inputStream(), RecoverySecret.generate()) }
+        assertFailsWith<CopyAuthenticationFailed> { files.read(frozenEncrypted.copyOf(30).inputStream(), frozenSecret) }
         fun changed(index: Int) = frozenEncrypted.copyOf().apply { this[index]++ }
-        assertFailsWith<UnsupportedCopyVersion> { files.read(changed(8).inputStream(), frozenSecret) }
+        assertFailsWith<UnsupportedCopyVersion> { files.read(frozenEncrypted.copyOf().apply { this[8] = 3 }.inputStream()) }
         for (index in listOf(9, 20, frozenEncrypted.size - 16, frozenEncrypted.lastIndex)) {
             assertFailsWith<CopyAuthenticationFailed>("byte $index") { files.read(changed(index).inputStream(), frozenSecret) }
+        }
+    }
+
+    @Test
+    fun opensTheFrozenVersionTwoEnvelopeWithTheSameSecret() {
+        // The same portable stream sealed independently with Node's hkdfSync and aes-256-gcm, salt 20..3f.
+        val frozen = (
+            "524e4b454e430d0a02202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000000000" +
+            "d8566ee5eff1d3d932c74664984cc386a30370e2fdf1dcdd6998bb600d5fb744f0e5bc06ef2028def65667bbd2cf03bb" +
+            "751b0f0d4a70df15d791f6f92c3b3eb57debad9d4a2771924ecf7766d5382c19996b5d93f9ed4d0375304409761c657c" +
+            "3ce97659e5cc909759ca0ab070098af851998b9bd591a6d3b6f3b5931484b2b3730f2d6738aa4d33ef82ebc3cb5f4116" +
+            "5f5dbdef0b811a75768f034564c792ff3963ca9da6ad193402d983b8b886529d76fa24a83d45bf11943513a38f58fb19" +
+            "1c2be823faafe0d8f9038c2eb66586f46f531c4b55c24476395cd8d4e720e63f09bfa8bf44e9e69b53"
+        ).hexToByteArray()
+        assertEquals(RenkanCopy(manual, listOf(seriesRow)), files.read(frozen.inputStream(), frozenSecret))
+        val limited = RenkanFiles(limits.copy(encryptedBytes = 215))
+        assertFailsWith<CopyTooLarge> { limited.read(frozenEncrypted.inputStream(), frozenSecret) }
+        assertFailsWith<CopyTooLarge> { limited.read(frozen.inputStream(), frozenSecret) }
+    }
+
+    @Test
+    fun exactAndPartialChunksCountOnlyPlainBytesAgainstTheLimit() {
+        for (size in listOf(65535, 65536, 65537)) {
+            val row = seriesRow.copy(values = listOf("s", "a".repeat(size - 213), null))
+            val value = RenkanCopy(manual, listOf(row))
+            val exact = CopyLimits(size.toLong(), 65536, SnapshotLimits(1, 65536))
+            val codec = RenkanFiles(exact)
+            val output = ByteArrayOutputStream()
+            codec.write(value, key, output)
+            val bytes = output.toByteArray()
+            assertEquals(2, bytes[8].toInt())
+            assertEquals(size + 49 + if (size > 65536) 32 else 16, bytes.size)
+            assertEquals(value, codec.read(bytes.inputStream(), key))
+            val smaller = RenkanFiles(exact.copy(encryptedBytes = size - 1L))
+            assertFailsWith<CopyTooLarge> { smaller.read(bytes.inputStream(), key) }
+            output.reset()
+            assertFailsWith<CopyTooLarge> { smaller.write(value, key, output) }
+            assertEquals(0, output.size())
+        }
+    }
+
+    @Test
+    fun eachChunkMustAuthenticateInPlaceAndTheLastMustEndTheFile() {
+        val codec = RenkanFiles(CopyLimits(300_000, 65536, SnapshotLimits(4, 300_000)))
+        val value = RenkanCopy(manual, List(4) { seriesRow.copy(values = listOf("s$it", "a".repeat(50000), null)) })
+        fun encrypted() = ByteArrayOutputStream().apply { codec.write(value, key, this) }.toByteArray()
+        val bytes = encrypted()
+        val first = 49
+        val second = first + 65536 + 16
+        val third = second + 65536 + 16
+        val fourth = third + 65536 + 16
+        val secondNonce = "000000000000000000000100".hexToByteArray()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key.fileKey(bytes.copyOfRange(9, 41)), GCMParameterSpec(128, secondNonce))
+        cipher.updateAAD(bytes, 0, first)
+        val portable = ByteArrayOutputStream().apply { codec.write(value, CopyProtection.Plain, this) }.toByteArray()
+        assertContentEquals(portable.copyOfRange(65536, 2 * 65536), cipher.doFinal(bytes, second, third - second))
+
+        val input = bytes.inputStream()
+        var visited = 0
+        codec.read(input, key) {
+            if (visited++ == 0) assertEquals(bytes.size - second, input.available())
+        }
+        assertEquals(4, visited)
+        fun rejected(changed: ByteArray, rows: Int) {
+            var seen = 0
+            assertFailsWith<CopyAuthenticationFailed> { codec.read(changed.inputStream(), key) { seen++ } }
+            assertEquals(rows, seen)
+        }
+        for (i in listOf(9, 48, first, second - 1)) rejected(bytes.copyOf().apply { this[i]-- }, 0)
+        rejected(bytes.copyOf().apply { this[second]++ }, 1)
+        rejected(bytes.copyOf().apply { bytes.copyInto(this, second, first, second) }, 1)
+        rejected(bytes.copyOf().apply { encrypted().copyInto(this, second, second, third) }, 1)
+        rejected(bytes.copyOf().apply {
+            bytes.copyInto(this, second, third, fourth)
+            bytes.copyInto(this, third, second, third)
+        }, 1)
+        rejected(bytes.copyOfRange(0, second) + bytes.copyOfRange(third, bytes.size), 1)
+        rejected(bytes.copyOf(fourth), 3)
+        rejected(bytes.copyOf(bytes.lastIndex), 3)
+        rejected(bytes.copyOf().apply { this[lastIndex]++ }, 3)
+        assertFailsWith<CopyAuthenticationFailed> { codec.read((bytes + bytes).inputStream(), key) }
+        val shortReads = object : ByteArrayInputStream(bytes) {
+            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(31, len))
+        }
+        assertEquals(value, codec.read(shortReads, key))
+        val cancelled = bytes.inputStream()
+        var stop = false
+        assertFailsWith<CancellationException> {
+            codec.read(cancelled, key, active = { if (stop) throw CancellationException() }) { stop = true }
+        }
+        assertEquals(bytes.size - second, cancelled.available())
+    }
+
+    @Test
+    fun rejectsInvalidOrExcessiveLengthsBeforeReadingTheFirstChunk() {
+        val bytes = write(key)
+        for (length in listOf(0L, -1L, Long.MAX_VALUE)) {
+            ByteBuffer.wrap(bytes).putLong(41, length)
+            val stream = bytes.inputStream()
+            if (length > limits.totalBytes) {
+                assertFailsWith<CopyTooLarge> { files.read(stream, key) }
+            } else {
+                assertFailsWith<InvalidCopy> { files.read(stream, key) }
+            }
+            assertEquals(bytes.size - 49, stream.available())
         }
     }
 
@@ -103,10 +215,10 @@ class RenkanFilesTest {
     fun anIncompleteEnvelopeIsDamagedAndANewerEnvelopeIsUnsupported() {
         val bytes = write(key)
         assertFailsWith<InvalidCopy> { files.read(bytes.copyOf(8).inputStream(), key) }
-        assertFailsWith<UnsupportedCopyVersion> { files.read(bytes.copyOf().apply { this[8] = 2 }.inputStream(), key) }
+        assertFailsWith<UnsupportedCopyVersion> { files.read(bytes.copyOf().apply { this[8] = 3 }.inputStream()) }
         assertFailsWith<CopyAuthenticationFailed> { files.read(bytes.copyOf().apply { this[9]++ }.inputStream(), key) }
         assertFailsWith<InvalidCopy> { files.read(bytes.copyOf().apply { this[0]++ }.inputStream(), key) }
-        assertFailsWith<CopyAuthenticationFailed> { files.read(bytes.copyOf(30).inputStream(), key) }
+        assertFailsWith<InvalidCopy> { files.read(bytes.copyOf(30).inputStream(), key) }
         assertFailsWith<IllegalArgumentException> { RecoverySecret.parse("A".repeat(42) + "B") }
     }
 }

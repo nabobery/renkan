@@ -68,6 +68,27 @@ internal data class RestoreSpace(val retained: Long, val scratch: Long) {
 internal class RestoreTarget(val database: Path, val staging: Path)
 
 /**
+ * What a restore holds within the preview's share, as the capacity measurements held it: three quarters of the
+ * preview's lease for the decoded file and an eighth of the rest of the share for writing. Null when the share holds
+ * nothing.
+ */
+internal fun BackupShares.restoreSpace(): RestoreSpace? {
+    val share = previewBytes
+    val retained = minOf(PreviewLimits.within(maxOf(share, 1)).reservedBytes, share) * 3 / 4
+    val scratch = maxOf(1, (share - retained) / 8)
+    return if (retained > 0) RestoreSpace(retained, scratch) else null
+}
+
+/** Admits a write while the disk that holds the database has [required] bytes free. Any failure to read it declines. */
+internal class DatabaseSpace(private val freeSpace: (Path) -> Long, private val required: Long) {
+    fun admits(target: RestoreTarget): Boolean = try {
+        freeSpace(target.database.toAbsolutePath().parent) >= required
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
  * Null declines admission for lack of memory, and a [PreviewRefusal] declines it with its own reason. Include
  * resident and concurrent work in each measured bound.
  */

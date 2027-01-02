@@ -36,6 +36,7 @@ internal fun History(
     onOpen: (ChapterId) -> Unit,
     modifier: Modifier = Modifier,
     clock: Clock = Clock.System,
+    readsSources: Boolean = false,
 ) {
     val offsetAt = LocalUtcOffset.current
     val days = remember(entries, offsetAt) { entries.groupBy { it.readAt.localDate(offsetAt(it.readAt)) } }
@@ -79,16 +80,17 @@ internal fun History(
                 )
             }
             items(chapters, key = { "chapter-${it.chapterId.value}" }, contentType = { "chapter" }) { entry ->
-                HistoryRow(entry, now, onOpen)
+                HistoryRow(entry, now, readsSources, onOpen)
             }
         }
     }
 }
 
 @Composable
-private fun HistoryRow(entry: LibraryHistoryEntry, now: Instant, onOpen: (ChapterId) -> Unit) {
+private fun HistoryRow(entry: LibraryHistoryEntry, now: Instant, readsSources: Boolean, onOpen: (ChapterId) -> Unit) {
     val offsetAt = LocalUtcOffset.current
-    val action = if ((entry.disconnected || entry.unlisted) && !entry.downloaded) {
+    val canOpen = entry.canOpen(readsSources)
+    val action = if (!canOpen) {
         Modifier.semantics(mergeDescendants = true) {}
     } else {
         Modifier.clickable(role = Role.Button, onClickLabel = "Read") { onOpen(entry.chapterId) }
@@ -105,12 +107,11 @@ private fun HistoryRow(entry: LibraryHistoryEntry, now: Instant, onOpen: (Chapte
                 append(" · ")
                 append(readAgo(entry.readAt, now, offsetAt, useYesterday = false))
                 if (entry.fromBackup) append(" · In the other app")
-                if (entry.disconnected || entry.unlisted) {
-                    append(when {
-                        entry.downloaded -> " · Downloaded"
-                        entry.disconnected -> " · Not connected"
-                        else -> " · No longer listed"
-                    })
+                when {
+                    entry.downloaded && (entry.disconnected || entry.unlisted == true) -> append(" · Downloaded")
+                    entry.disconnected -> append(" · Not connected")
+                    entry.unlisted == true -> append(" · No longer listed")
+                    !canOpen -> append(" · $SOURCES_UNAVAILABLE")
                 }
             },
             style = MaterialTheme.typography.bodySmall,

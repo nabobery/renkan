@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -43,27 +44,34 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.CopyFileProblem
+import app.renkan.backup.CopyLimit
 import app.renkan.backup.CopyOutcome
 import app.renkan.backup.DailySchedule
 import app.renkan.backup.ExportTarget
 import app.renkan.backup.FEWEST_KEPT_COPIES
 import app.renkan.backup.FoundCopy
 import app.renkan.backup.MOST_KEPT_COPIES
+import app.renkan.backup.ManualCleanup
 import app.renkan.backup.RecoveryProblem
 import app.renkan.backup.RecoveryState
+import app.renkan.backup.ScheduleControl
 import app.renkan.backup.ScheduleProblem
 import app.renkan.backup.ScheduleState
 import app.renkan.backup.ScheduledBackups
 import app.renkan.backup.UNENCRYPTED_COPY_WARNING
+import app.renkan.backup.UnfinishedCopy
 
 internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
+internal const val FORGET_UNFINISHED_FIX_TAG = "forget-unfinished-fix"
 private const val SUGGESTED_KEPT = 7
+private const val NEVER_DELETES = "Renkan never deletes copies in this folder. Remove older ones by hand."
 internal const val BACK_UP_NOW_EXPLANATION =
     "Back up now makes a copy at once, also while the schedule is paused. The schedule never deletes copies made this way."
 internal const val OLD_FOLDER_COPIES =
     "Changing the folder leaves every copy in the current folder where it is. The schedule never deletes those copies, " +
         "or any file that was already in the new folder. It deletes only copies it makes in the new folder."
+private const val UNCHECKED_FOLDER = "Renkan couldn't check how many files this folder holds."
 private const val PAUSED = "Paused. No scheduled copies are made until you resume. Resuming makes one copy if one is due."
 private const val SEPARATE_SCHEDULE = "Setting up again starts a separate schedule, which never deletes the earlier schedule's copies."
 
@@ -95,9 +103,14 @@ internal fun ScheduledBackupsScreen(
                     "titles, chapters and reading, but no chapter files. Copies are encrypted only when you choose it.",
             )
             state.recoverySecret?.let { RecoverySecretShown(it, backups::secretSaved) }
+            state.forgetUnfinished?.let { ForgetUnfinished(state, it, backups) }
             state.problem?.let { problem ->
                 Text(
-                    problem.text(),
+                    when {
+                        problem != ScheduleProblem.CopyUnfinished || state.manualCleanup != null -> problem.text()
+                        state.schedule?.latest in readAsMissing -> "The schedule stays on until Renkan can check the unfinished copy."
+                        else -> problem.text()
+                    },
                     Modifier.repositoryContent().announceWhen(state.recovery == RecoveryState.Idle),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
@@ -126,49 +139,128 @@ internal fun ScheduledBackupsScreen(
 
 private fun Modifier.announceWhen(active: Boolean) = if (active) semantics { liveRegion = LiveRegionMode.Polite } else this
 
+/** How [this] room reads for a folder chosen at setup, before any copy is there. */
+private fun ManualCleanup.setupWarning() = when (this) {
+    ManualCleanup.Normal -> null
+    ManualCleanup.NearLimit -> "This folder is close to Renkan's file limit."
+    ManualCleanup.Blocked -> "Renkan can't save another backup in this folder because it has too many files."
+    ManualCleanup.Unknown -> UNCHECKED_FOLDER
+}
+
+/** How [this] room reads for a running [schedule], with how to make room once the folder fills. */
+private fun ManualCleanup.warning(schedule: DailySchedule) = when (this) {
+    ManualCleanup.Normal -> null
+    ManualCleanup.NearLimit -> "This folder is almost at Renkan's file limit, so later copies may not be saved. ${makeRoom(schedule.kept)}"
+    ManualCleanup.Blocked -> {
+        val last = schedule.lastSuccess?.let { "The last verified copy was saved ${it.text}." }
+            ?: "No verified copy has been saved in this folder yet."
+        "Renkan can't save another copy in this folder because it has too many files. $last ${makeRoom(schedule.kept)}"
+    }
+    ManualCleanup.Unknown -> UNCHECKED_FOLDER
+}
+
+/** What setup says about a folder where Renkan never deletes a copy, with the [kept] count when it is valid. */
+private fun keepsEveryCopy(kept: Int?) = "Renkan keeps every copy it saves in this folder and never deletes one. Remove older copies by hand. " +
+    "Keep ${kept?.let { "at least the newest $it" } ?: "the newest"} verified copies, and leave alone any file you aren't sure about."
+
+/**
+ * How to make room by hand, keeping the newest [kept] verified copies when that count can be read. A failed copy can
+ * leave an incomplete file newer than the verified ones, and the screen can't say which file is which.
+ */
+private fun makeRoom(kept: Int?) = "To make room, use your file manager to move older copies from this schedule to another folder, or delete them. " +
+    "Keep ${kept?.let { "at least the newest $it" } ?: "the newest"} verified copies here. A copy that failed can leave an incomplete " +
+    "file newer than those, so leave alone any file you aren't sure about."
+
+/** Whether [this] room's own warning says how to make room. */
+private val ManualCleanup.full get() = this == ManualCleanup.NearLimit || this == ManualCleanup.Blocked
+
 @Composable
 private fun Running(state: ScheduleState, schedule: DailySchedule, backups: ScheduledBackups) {
+    val manual = state.manualCleanup != null
+    val warning = state.manualCleanup?.warning(schedule)
+    val offered = backups.offered
+    val folderFull = schedule.latest == CopyOutcome.TooLarge && schedule.limit == CopyLimit.FolderFiles
     BackupSection("Daily backup") {
         Line("Folder: ${state.folder}")
-        Line(if (state.paused) PAUSED else "Next copy is due ${schedule.nextDue.text}.")
-        Line(schedule.kept?.let { "Keeps the newest $it copies." } ?: "The number of copies to keep can't be read, so no copy is deleted.")
+        when {
+            state.paused && manual -> Line("Paused. No scheduled copies are made until you resume.")
+            state.paused -> Line(PAUSED)
+            else -> Line("Next copy is due ${schedule.nextDue.text}.")
+        }
+        when {
+            schedule.kept == null -> Line("The number of copies to keep can't be read, so no copy is deleted.")
+            manual -> Line("Aim to keep ${schedule.kept} copies.")
+            else -> Line("Keeps the newest ${schedule.kept} copies.")
+        }
         Explanation(if (schedule.notes) "Includes notes." else "Leaves out notes.")
         Explanation(if (schedule.searches) "Includes saved searches." else "Leaves out saved searches.")
         Explanation(if (schedule.encrypted) "Copies are encrypted." else "Copies aren't encrypted.")
     }
     BackupSection("Latest backup") {
-        Line(schedule.lastSuccess?.let { "Last saved ${it.text}." } ?: "No copy has been saved yet.")
-        Text(
-            schedule.latest.text(schedule.encrypted),
-            Modifier.repositoryContent().testTag(LATEST_COPY_TAG).announceWhen(state.problem == null && state.recovery == RecoveryState.Idle),
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        if (schedule.unfinished) Line("An unfinished copy is checked before the next one.")
-        if (state.backingUp) Line("Making a copy now…")
-        Button(onClick = backups::backUpNow, enabled = !state.working && !state.backingUp, modifier = Modifier.repositoryContent()) {
-            Text("Back up now")
+        val last = schedule.lastSuccess
+        when {
+            last == null -> Line("No copy has been saved yet.")
+            manual -> Line("Last saved and verified ${last.text}.")
+            else -> Line("Last saved ${last.text}.")
         }
-        Explanation(BACK_UP_NOW_EXPLANATION)
+        val result = when {
+            state.needsFolderAccess -> "Renkan lost access to this folder. Choose the same folder so Renkan can check the unfinished copy."
+            folderFull -> "The latest copy wasn't saved because this folder had too many files."
+            state.manualCleanup == ManualCleanup.Blocked && schedule.latest == CopyOutcome.TooLarge && schedule.limit == null ->
+                "The latest copy wasn't saved."
+            else -> schedule.latest.text(offered, schedule.unfinished)
+        }
+        val status = Modifier.repositoryContent().testTag(LATEST_COPY_TAG).announceWhen(state.problem == null && state.recovery == RecoveryState.Idle)
+        if (warning == null) {
+            Text(result, status, style = MaterialTheme.typography.bodyMedium)
+        } else {
+            Column(status.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Line(result)
+                Text(warning, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (manual && schedule.beyondTarget == true) Line("This folder holds more of this schedule's copies than the target.")
+        val crowded = manual && (folderFull || schedule.beyondTarget == true)
+        if (crowded && state.manualCleanup?.full != true) Explanation(makeRoom(schedule.kept))
+        if (state.needsFolderAccess) {
+            OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
+                Text("Restore folder access")
+            }
+        } else if (schedule.unfinished && schedule.latest !in readAsMissing) {
+            Line("An unfinished copy is checked before the next one.")
+        }
+        if (state.backingUp) Line("Making a copy now…")
+        if (ScheduleControl.BackUpNow in offered) {
+            Button(onClick = backups::backUpNow, enabled = !state.working && !state.backingUp, modifier = Modifier.repositoryContent()) {
+                Text("Back up now")
+            }
+            Explanation(if (manual) "The schedule never deletes copies made with Back up now." else BACK_UP_NOW_EXPLANATION)
+        }
     }
     BackupSection("Schedule settings") {
         var kept by rememberSaveable(schedule.kept) { mutableStateOf((schedule.kept ?: SUGGESTED_KEPT).toString()) }
         val count = kept.toIntOrNull()?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES }
-        KeptField(kept) { kept = it }
+        KeptField(kept, manual) { kept = it }
         OutlinedButton(
             onClick = { count?.let(backups::keep) },
             enabled = count != null && count != schedule.kept && !state.working,
             modifier = Modifier.repositoryContent(),
-        ) { Text("Change number to keep") }
-        HorizontalDivider()
-        OutlinedButton(
-            onClick = if (state.paused) backups::resume else backups::pause,
-            enabled = !state.working,
-            modifier = Modifier.repositoryContent(),
-        ) { Text(if (state.paused) "Resume" else "Pause") }
-        Explanation("Pausing keeps the schedule's settings and copies.")
-        HorizontalDivider()
-        OutlinedButton(onClick = backups::changeFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Change folder") }
-        Explanation(OLD_FOLDER_COPIES)
+        ) { Text(if (manual) "Change target" else "Change number to keep") }
+        if (ScheduleControl.Pause in offered) {
+            HorizontalDivider()
+            OutlinedButton(
+                onClick = if (state.paused) backups::resume else backups::pause,
+                enabled = !state.working,
+                modifier = Modifier.repositoryContent(),
+            ) { Text(if (state.paused) "Resume" else "Pause") }
+            Explanation("Pausing keeps the schedule's settings and copies.")
+        }
+        if (ScheduleControl.ChangeFolder in offered) {
+            HorizontalDivider()
+            OutlinedButton(onClick = backups::changeFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Change folder") }
+            Explanation(if (manual) "Changing the folder leaves every copy in the current folder where it is." else OLD_FOLDER_COPIES)
+        }
+        if (manual) Explanation(NEVER_DELETES)
         HorizontalDivider()
         TurnOff(state, backups)
     }
@@ -179,6 +271,49 @@ private fun TurnOff(state: ScheduleState, backups: ScheduledBackups) {
     OutlinedButton(onClick = backups::turnOff, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Turn off") }
     Explanation("Turning off keeps every copy in the folder.")
     Explanation(SEPARATE_SCHEDULE)
+}
+
+internal const val FORGET_UNFINISHED_TITLE = "Turn off backups and stop checking this copy?"
+internal const val FORGET_UNFINISHED =
+    "Renkan will stop scheduled backups and forget the unfinished copy. Files in the folder stay where they are. " +
+        "The unfinished file may be incomplete."
+internal const val FORGET_KEY =
+    "This device will also forget the schedule's key. Earlier copies open only with the recovery secret you saved at setup."
+
+/**
+ * Asks before turning off forgets [copy]. Keeping the schedule on is the default, and where the state has its own fix,
+ * such as restoring folder access, that comes before forgetting.
+ */
+@Composable
+private fun ForgetUnfinished(state: ScheduleState, copy: UnfinishedCopy, backups: ScheduledBackups) {
+    AlertDialog(
+        onDismissRequest = backups::keepChecking,
+        title = { Text(FORGET_UNFINISHED_TITLE) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(FORGET_UNFINISHED)
+                if (copy.encrypted) Text(FORGET_KEY)
+            }
+        },
+        confirmButton = { Button(onClick = backups::keepChecking) { Text("Keep checking") } },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.needsFolderAccess) {
+                    OutlinedButton(
+                        onClick = {
+                            backups.keepChecking()
+                            backups.chooseFolder()
+                        },
+                        enabled = !state.working,
+                        modifier = Modifier.testTag(FORGET_UNFINISHED_FIX_TAG),
+                    ) { Text("Restore folder access") }
+                }
+                TextButton(onClick = { backups.forgetUnfinished(copy) }, enabled = !state.working) {
+                    Text("Turn off and forget it", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -204,10 +339,22 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
                 "A larger library is refused before anything is written.",
         )
         Line(state.folder?.let { "Folder: $it" } ?: "No folder chosen.")
+        if (state.manualCleanup != null) {
+            Explanation(keepsEveryCopy(count))
+            state.manualCleanup.setupWarning()?.let { warning ->
+                val advice = if (state.manualCleanup == ManualCleanup.Unknown) "It checks again before each copy."
+                else "Choose a folder with fewer files."
+                Text(
+                    "$warning $advice",
+                    Modifier.repositoryContent().announceWhen(state.problem == null && state.recovery == RecoveryState.Idle),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
         OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
             Text(if (state.folder == null) "Choose a folder" else "Choose another folder")
         }
-        KeptField(kept) { kept = it }
+        KeptField(kept, state.manualCleanup != null) { kept = it }
     }
     BackupSection("Copy contents") {
         Choice("Include notes", notes) { notes = it }
@@ -219,7 +366,7 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
             Text(UNENCRYPTED_COPY_WARNING, Modifier.repositoryContent(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
             Choice("I understand", acknowledged) { acknowledged = it }
         }
-        val ready = encrypted || acknowledged
+        val ready = (encrypted || acknowledged) && state.manualCleanup != ManualCleanup.Blocked
         Button(
             onClick = { if (count != null && ready) backups.turnOn(count, notes, searches, acknowledged && !encrypted, encrypted) },
             enabled = state.folder != null && count != null && ready && !state.working,
@@ -229,13 +376,13 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
 }
 
 @Composable
-private fun KeptField(value: String, onChange: (String) -> Unit) {
+private fun KeptField(value: String, manual: Boolean, onChange: (String) -> Unit) {
     val valid = value.toIntOrNull()?.let { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES } == true
     OutlinedTextField(
         value = value,
         onValueChange = { typed -> onChange(typed.filter(Char::isDigit).take(3)) },
         modifier = Modifier.repositoryContent(),
-        label = { Text("Copies to keep") },
+        label = { Text(if (manual) "Target number of copies" else "Copies to keep") },
         supportingText = { Text("From $FEWEST_KEPT_COPIES to $MOST_KEPT_COPIES.") },
         isError = !valid,
         singleLine = true,
@@ -342,8 +489,34 @@ private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     return "${if (total == 1) "1 file" else "$total files"} in this folder can't be used: ${parts.joinToString(", ")}."
 }
 
-/** How the latest copy ended, for a schedule whose copies are [encrypted] or not. */
-internal fun CopyOutcome.text(encrypted: Boolean = false) = when (this) {
+/** Outcomes whose own text says that an unfinished copy keeps the schedule on. */
+private val readAsMissing = setOf(CopyOutcome.FolderGone, CopyOutcome.KeyLost)
+
+/** How [this] outcome reads where only the [offered] controls are shown, with a copy left [unfinished] or not. */
+internal fun CopyOutcome.text(offered: Set<ScheduleControl>, unfinished: Boolean = false) = when {
+    this == CopyOutcome.FolderGone && unfinished ->
+        "Renkan can't find the backup folder, so no new copy can be made. Any copy saved before was in that folder. The " +
+            "unfinished copy there is kept, and Renkan tries again while it's open. Turning off asks before it forgets that copy."
+    this == CopyOutcome.KeyLost && unfinished ->
+        "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted " +
+            "copy was written. Earlier copies still open with the recovery secret shown at setup. The unfinished copy is " +
+            "kept, and Renkan tries again while it's open. Turning off asks before it forgets that copy."
+    this == CopyOutcome.KeyUnavailable && ScheduleControl.BackUpNow !in offered ->
+        "The latest copy wasn't made because this schedule's recovery secret can't be read from the device's secret store. " +
+            "No unencrypted copy was written. Unlock or allow the secret store, and Renkan tries again while it's open. If the " +
+            "secret is gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
+    this == CopyOutcome.LostAccess && ScheduleControl.ChangeFolder !in offered ->
+        "The latest copy failed because Renkan can no longer use the folder. Turn the schedule off, then set it up again with a folder."
+    this == CopyOutcome.FolderUnsupported && ScheduleControl.ChangeFolder !in offered ->
+        "No copy is made in this folder because its storage can't say how much space is free. Turn the schedule off, then " +
+            "set it up again with a folder on this device's own storage, on Android 11 or later."
+    this == CopyOutcome.FolderGone && ScheduleControl.ChangeFolder !in offered ->
+        "The backup folder no longer exists, so no new copy can be made. Any copy saved before was in that folder. Turn the " +
+            "schedule off, then set it up again with another folder."
+    else -> text()
+}
+
+internal fun CopyOutcome.text() = when (this) {
     CopyOutcome.None -> "No copy has been made in this folder yet."
     CopyOutcome.Saved -> "The latest copy was saved and checked."
     CopyOutcome.CleanupIncomplete -> "Some files from an earlier attempt or older copies could not be removed yet. Renkan checks them again next time."
@@ -353,16 +526,18 @@ internal fun CopyOutcome.text(encrypted: Boolean = false) = when (this) {
             "No unencrypted copy was written. Unlock or allow the secret store, then choose Back up now. If the secret is " +
             "gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
     CopyOutcome.CapacityUnavailable -> "The latest copy waits until other work ends and free space can be checked."
-    CopyOutcome.TooLarge -> if (encrypted) {
-        "The library is larger than an encrypted copy can hold on this device, which is 64 MiB of copy data. " +
-            "A schedule set up again without encryption can hold up to 256 MiB."
-    } else {
-        "The library is larger than a copy can hold on this device."
-    }
-    CopyOutcome.Full -> "The latest copy failed because the folder's disk is too full."
+    CopyOutcome.TooLarge -> "The library is larger than a copy can hold on this device."
+    CopyOutcome.Full -> "There was not enough disk space for the latest copy."
     CopyOutcome.LostAccess -> "The latest copy failed because Renkan can no longer use the folder. Choose another one with Change folder."
     CopyOutcome.Invalid -> "The latest copy didn't read back as written, so it doesn't count."
     CopyOutcome.Failed -> "The latest copy failed."
+    CopyOutcome.FolderUnsupported ->
+        "No copy is made in this folder because its storage can't say how much space is free. Choose another one with Change folder."
+    CopyOutcome.FolderGone ->
+        "The backup folder no longer exists, so no new copy can be made. Any copy saved before was in that folder. Choose another one with Change folder."
+    CopyOutcome.KeyLost ->
+        "This schedule's key is gone from the device's secret store, so no new encrypted copy can be made. No unencrypted copy " +
+            "was written. Earlier copies still open with the recovery secret shown at setup. Turn the schedule off, then set it up again."
 }
 
 private fun ScheduleProblem.text() = when (this) {
@@ -370,8 +545,14 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.KeptOutOfRange -> "Keep from $FEWEST_KEPT_COPIES to $MOST_KEPT_COPIES copies."
     ScheduleProblem.NoFolder -> "Choose a folder first."
     ScheduleProblem.FolderUnusable -> "Renkan can't write copies to that folder. Choose another one."
+    ScheduleProblem.FolderUnsupported ->
+        "That folder's storage can't say how much space is free, so Renkan can't keep copies there. Choose a folder on this " +
+            "device's own storage, on Android 11 or later."
+    ScheduleProblem.RestoreAccessFailed -> "Renkan couldn't restore access. Select the original backup folder and allow access."
+    ScheduleProblem.SettingsUnreadable -> "The schedule's settings could not be read."
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."
     ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try again later."
+    ScheduleProblem.UnfinishedCopyChanged -> "The unfinished copy changed before you answered, so the schedule is still on. It is shown as it is now."
     ScheduleProblem.SameFolder -> "That is already the schedule's folder."
     ScheduleProblem.ChangedElsewhere -> "Another Renkan window changed the schedule first. It is shown as it is now."
     ScheduleProblem.SecretStoreFailed -> "The device's secret store couldn't keep the recovery secret, so the schedule wasn't set up or moved."

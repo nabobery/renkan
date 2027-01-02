@@ -18,6 +18,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
@@ -136,6 +137,64 @@ internal class SourceRelayTest : SourceNetworkFixture() {
         line.answer(byteArrayOf(1))
         relay.awaitOpen(line, 5.seconds)
         assertTrue(line.closed.isCompleted)
+    }
+
+    @Test
+    fun openingCannotClaimASignInWithoutARequest() = running { relay ->
+        val line = Pipe()
+        FramedOutput(line.output).fail(SourceFailure(SourceProblem.SignInNeeded))
+        assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure> { relay.awaitOpen(line, 5.seconds) }.problem)
+    }
+
+    @Test
+    fun imageBodyCannotClaimAnUnapprovedSite() = running { relay ->
+        guest.next.answer(SourceWire.bytes { writeLong(-1) })
+        FramedOutput(guest.next.output).fail(SourceFailure(SourceProblem.OriginNotApproved))
+        relay.cover(address).use {
+            assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure> { it.bytes.read() }.problem)
+        }
+    }
+
+    @Test
+    fun serverDenialsCountOnlyDuringTheCallThatSawThem() = running { relay ->
+        for ((status, problem) in listOf(401 to SourceProblem.SignInNeeded, 403 to SourceProblem.NotPermitted, null to SourceProblem.AddressRefused)) {
+            val line = Pipe()
+            guest.next = line
+            val call = async { assertFailsWith<SourceFailure> { relay.abilities() } }
+            line.reading.await()
+            val fetch = if (status == null) {
+                Pipe().also { relay.fetch(1, FetchRequest("GET", "https://elsewhere.example/", emptyList(), null).toBytes(), it) }
+            } else {
+                respond = { it.answer(status, byteArrayOf()) }
+                relay.fetch(1)
+            }
+            fetch.closed.await()
+            FramedOutput(line.output).fail(SourceFailure(problem))
+            assertEquals(problem, call.await().problem)
+
+            guest.next = Pipe().apply { FramedOutput(output).fail(SourceFailure(problem)) }
+            assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure> { relay.abilities() }.problem)
+        }
+    }
+
+    @Test
+    fun oneSignInRequestSupportsBothOverlappingCalls() = running { relay ->
+        val first = guest.next
+        val abilities = async { assertFailsWith<SourceFailure> { relay.abilities() } }
+        first.reading.await()
+        val second = Pipe()
+        guest.next = second
+        val titles = async { assertFailsWith<SourceFailure> { relay.titles(SourceQuery.Popular, 1) } }
+        second.reading.await()
+
+        respond = { it.answer(401, byteArrayOf()) }
+        relay.fetch(1).closed.await()
+        FramedOutput(second.output).fail(SourceFailure(SourceProblem.SignInNeeded))
+        assertEquals(SourceProblem.SignInNeeded, titles.await().problem)
+
+        FramedOutput(first.output).fail(SourceFailure(SourceProblem.SignInNeeded))
+        assertEquals(SourceProblem.SignInNeeded, abilities.await().problem)
+        assertEquals(1, seen.size)
     }
 
     @Test

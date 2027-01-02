@@ -51,6 +51,7 @@ internal class SourceRelay(
     private val unreadDeadline: suspend (Duration) -> Unit = { delay(it) },
     private val endContext: CoroutineContext = EmptyCoroutineContext,
 ) : RunningSource {
+    private val opening = broker.requests.mark()
     private val fetching = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Guarded by itself, as is [admitting]. */
@@ -100,9 +101,11 @@ internal class SourceRelay(
         (admitting && number !in fetches && fetches.size < MAX_FETCHES).also { if (it) fetches[number] = fetch }
     }
 
+    private fun SourceLine.answer(before: SiteRequests.Mark) = FramedInput(input) { broker.requests.acceptsSince(before, it) }
+
     suspend fun awaitOpen(line: SourceLine, timeout: Duration) {
         line.use {
-            withTimeoutOrNull(timeout) { line.read { FramedInput(line.input).readAtMost(1) } } ?: throw SourceFailure(SourceProblem.TimedOut)
+            withTimeoutOrNull(timeout) { line.read { line.answer(opening).readAtMost(1) } } ?: throw SourceFailure(SourceProblem.TimedOut)
         }
     }
 
@@ -126,9 +129,9 @@ internal class SourceRelay(
         val started = TimeSource.Monotonic.markNow()
         var body: ImageBody? = null
         try {
-            return exchange(kind, argument) { number, line ->
-                val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
-                RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()).also { body = it }, length.takeIf { it >= 0 })
+            return exchange(kind, argument) { number, line, before ->
+                val length = DataInputStream(line.answer(before).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
+                RemotePageImage(ImageBody(number, line, before, callTimeout - started.elapsedNow()).also { body = it }, length.takeIf { it >= 0 })
             }
         } catch (failure: Throwable) {
             // It was there, but nobody is left to close it.
@@ -138,8 +141,8 @@ internal class SourceRelay(
     }
 
     /** The rest of the answer to call [number], which must arrive within the time [left]. Closing it early ends the call. */
-    private inner class ImageBody(private val number: Int, private val line: SourceLine, left: Duration) : InputStream() {
-        private val body = FramedInput(line.input)
+    private inner class ImageBody(private val number: Int, private val line: SourceLine, before: SiteRequests.Mark, left: Duration) : InputStream() {
+        private val body = line.answer(before)
 
         /** How it ended, which the first to say so decides. */
         private val end = AtomicReference<ImageEnd?>(null)
@@ -166,21 +169,22 @@ internal class SourceRelay(
         }
     }
 
-    private suspend fun <T : Any> call(kind: SourceCall, argument: ByteArray, read: (ByteArray) -> T?): T = exchange(kind, argument) { _, line ->
-        line.use { read(FramedInput(it.input).readAtMost(SourceWire.MAX_ANSWER_BYTES)) ?: throw SourceFailure(SourceProblem.Failed, "Its answer is not one Renkan can read.") }
+    private suspend fun <T : Any> call(kind: SourceCall, argument: ByteArray, read: (ByteArray) -> T?): T = exchange(kind, argument) { _, line, before ->
+        line.use { read(it.answer(before).readAtMost(SourceWire.MAX_ANSWER_BYTES)) ?: throw SourceFailure(SourceProblem.Failed, "Its answer is not one Renkan can read.") }
     }
 
     /**
      * Asks for [kind] and [reads][read] the answer. However the caller stops waiting, the call ends and
      * the line closes. One without its whole answer in time may go on regardless, so its process is not used again.
      */
-    private suspend fun <T> exchange(kind: SourceCall, argument: ByteArray, read: (Int, SourceLine) -> T): T {
+    private suspend fun <T> exchange(kind: SourceCall, argument: ByteArray, read: (Int, SourceLine, SiteRequests.Mark) -> T): T {
         if (ended) throw SourceFailure(SourceProblem.Failed, "The extension has ended.")
         val number = numbers.incrementAndGet()
+        val before = broker.requests.mark()
         val line = guest.call(number, kind, argument)
         var answered = false
         try {
-            return withTimeoutOrNull(callTimeout) { line.read { read(number, line) } }?.also { answered = true } ?: run {
+            return withTimeoutOrNull(callTimeout) { line.read { read(number, line, before) } }?.also { answered = true } ?: run {
                 lost = true
                 throw SourceFailure(SourceProblem.TimedOut)
             }

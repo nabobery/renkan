@@ -26,7 +26,7 @@ class DesktopRestores internal constructor(
     private val controller: RestoreController
 
     init {
-        val disk = DatabaseSpace(freeSpace)
+        val disk = DatabaseSpace(freeSpace, DESKTOP_WRITE_SPACE)
         val merging = BackupShares.within(availableBytes, merging = true).mergeLimits != null
         val shares = BackupShares.within(availableBytes, merging)
         controller = RestoreController(
@@ -65,12 +65,7 @@ internal class DesktopRestoreCapacity(
     private val disk: DatabaseSpace,
     private val chapterCap: Int = DESKTOP_CHAPTER_CAP,
 ) : RestoreCapacity {
-    private val space: RestoreSpace? = run {
-        val share = shares.previewBytes
-        val retained = minOf(PreviewLimits.within(maxOf(share, 1)).reservedBytes, share) * 3 / 4
-        val scratch = maxOf(1, (share - retained) / 8)
-        if (retained > 0) RestoreSpace(retained, scratch) else null
-    }
+    private val space = shares.restoreSpace()
 
     override suspend fun admit(target: RestoreTarget, usage: RestoreUsage): RestoreSpace? {
         if (usage.chapters > chapterCap) throw PreviewRefusal(PreviewProblem.TooLarge)
@@ -86,7 +81,7 @@ internal class DesktopRestoreCapacity(
 internal class DesktopMergeCapacity(private val disk: DatabaseSpace) : MergeCapacity {
     override suspend fun admit(target: RestoreTarget, usage: MergeUsage): Long {
         if (usage.phase >= MergePhase.Prepare && !disk.admits(target)) throw MergeSpaceRefusal()
-        return usage.limits.maxKeptBytes + usage.limits.maxTitleBytes
+        return usage.leastBytes()
     }
 }
 
@@ -95,14 +90,5 @@ internal class DesktopMergeCapacity(private val disk: DatabaseSpace) : MergeCapa
  * and journal measured at [DESKTOP_CHAPTER_CAP] chapters, plus 32 MiB, the capacity measurements' own rule.
  */
 internal const val DESKTOP_WRITE_SPACE = 32L * 1024 * 1024 * 5 / 4 + 32L * 1024 * 1024
-
-/** Admits a write while the disk that holds the database has [required] bytes free. Any failure to read it declines. */
-internal class DatabaseSpace(private val freeSpace: (Path) -> Long, private val required: Long = DESKTOP_WRITE_SPACE) {
-    fun admits(target: RestoreTarget): Boolean = try {
-        freeSpace(target.database.toAbsolutePath().parent) >= required
-    } catch (_: Exception) {
-        false
-    }
-}
 
 private fun usableSpace(directory: Path): Long = Files.getFileStore(directory).usableSpace
