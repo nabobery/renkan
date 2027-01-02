@@ -1,5 +1,6 @@
 package app.renkan.source
 
+import app.renkan.activation.VerifiedJar
 import app.renkan.catalog.SourceId
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -190,14 +191,20 @@ internal class DesktopGuest(private val epoch: HelperSupervisor.HelperEpoch) : S
     /** The watchdog of call [number], while its answer has not ended. */
     fun watcher(number: Int): Job? = epoch.watcher(number)
 
-    /** Starts the source, whose fetches go to [relay]. Its outcome comes on the line returned. */
-    fun open(sourceId: SourceId, settings: Map<String, String>, relay: SourceRelay): SourceLine {
+    /**
+     * Starts the source with [code], whose fetches go to [relay]. Its outcome comes on the line returned.
+     * The code is the snapshot [app.renkan.activation.JarPackageInspector.snapshot] checked just now, and it reaches the helper
+     * only as frames: no path, directory or class path leaves Renkan. Throws [SourceFailure] with
+     * [SourceProblem.TooLarge] when its reader would refuse the code.
+     */
+    fun open(sourceId: SourceId, settings: Map<String, String>, code: VerifiedJar, relay: SourceRelay): SourceLine {
         ensureValid()
+        val stream = code.forHelper() ?: throw SourceFailure(SourceProblem.TooLarge, "The extension's code is larger than a helper accepts.")
         val fetches = object : HelperFetches {
             override fun fetch(number: Int, request: ByteArray, line: SourceLine) = relay.fetch(number, request, line)
             override fun abort(number: Int) = relay.abort(number)
         }
-        return epoch.connection.open(sourceId, settings, fetches).also { epoch.watch(0) }
+        return epoch.connection.open(sourceId, settings, stream, fetches).also { epoch.watch(0) }
     }
 
     override fun call(number: Int, kind: SourceCall, argument: ByteArray): SourceLine {
@@ -218,3 +225,7 @@ internal class DesktopGuest(private val epoch: HelperSupervisor.HelperEpoch) : S
         if (!epoch.valid) throw SourceFailure(SourceProblem.Failed, "The extension has ended.")
     }
 }
+
+/** The frames that carry this snapshot to a helper, in its order, or null when a helper would refuse it. */
+internal fun VerifiedJar.forHelper(): HelperCodeStream? =
+    HelperCodeStream.of(digest, entryClasses, entries.map { entry -> HelperCodeEntry(entry.name, entry.size, entry::bytes) })

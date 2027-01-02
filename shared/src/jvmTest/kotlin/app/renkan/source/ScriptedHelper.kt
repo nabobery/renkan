@@ -16,7 +16,8 @@ import kotlin.system.exitProcess
  * A stand-in for a desktop helper, which tests start as a plain child JVM. It runs no extension code
  * and confines nothing. Its first argument says how it behaves:
  *
- * - `echo` answers each call with its argument, and an image or cover with what it fetches at the address in it.
+ * - `echo` answers the open once its code came whole, each call with its argument, and an image or cover with what it fetches at the address in it.
+ * - `code` behaves as `echo`, but answers every other call with [TestCode.summary] of the code it received.
  * - `noisy` writes a lot to its error stream first, then behaves as `echo`.
  * - `duplicate` behaves as `echo` but ends the answer to each call twice.
  * - `crash` exits before it says hello.
@@ -79,10 +80,10 @@ internal object ScriptedHelper {
             else -> send(HelperFrame(HelperFrameType.Hello, 0))
         }
         when (mode) {
-            "echo", "duplicate" -> Echo(reader, ::send, duplicate = mode == "duplicate").run()
+            "echo", "duplicate", "code" -> Echo(reader, ::send, duplicate = mode == "duplicate", describe = mode == "code").run()
             "noisy" -> {
                 repeat(1024) { System.err.write(ByteArray(1024) { 'x'.code.toByte() }) }
-                Echo(reader, ::send, duplicate = false).run()
+                Echo(reader, ::send, duplicate = false, describe = false).run()
             }
             "hang" -> answerOpen()
             "fetch-hang" -> {
@@ -158,26 +159,34 @@ internal object ScriptedHelper {
     }.toByteArray()
 
     /** Serves calls as an extension's process would, within the credit each side gives the other. */
-    private class Echo(private val reader: HelperFrameReader, private val send: (HelperFrame) -> Unit, private val duplicate: Boolean) {
+    private class Echo(private val reader: HelperFrameReader, private val send: (HelperFrame) -> Unit, private val duplicate: Boolean, private val describe: Boolean) {
         private val lock = Object()
         private val credit = HashMap<Int, Int>()
         private val ended = HashSet<Int>()
         private val answers = HashMap<Int, FetchAnswer>()
         private var fetches = 0
+        private var code: HelperCodeReader? = null
 
         fun run() {
             while (true) {
                 val frame = reader.next() ?: exitProcess(0)
                 val id = frame.id
                 when (frame.type) {
-                    HelperFrameType.Open -> serve(0) { FramedOutput(it).run { write(byteArrayOf(1)); finish() } }
+                    HelperFrameType.Open -> {
+                        check(code == null) { "A second open." }
+                        code = HelperCodeReader(HelperWire.open(frame.payload)!!.code)
+                    }
+                    HelperFrameType.Code -> code!!.run {
+                        take(frame.payload)
+                        if (complete) serve(0) { FramedOutput(it).run { write(byteArrayOf(1)); finish() } }
+                    }
                     HelperFrameType.Call -> {
                         val (kind, argument) = HelperWire.call(frame.payload)!!
+                        check(code!!.complete) { "A call before the code came whole." }
                         serve(id) { out ->
-                            when (kind) {
-                                SourceCall.Image -> image(SourceWire.pages(argument)!!.single().url, out)
-                                SourceCall.Cover -> image(SourceWire.whole(argument) { it.text(SourceWire.MAX_ADDRESS) }!!, out)
-                                else -> FramedOutput(out).run { write(argument); finish() }
+                            when {
+                                describe && kind != SourceCall.Image && kind != SourceCall.Cover -> FramedOutput(out).run { write(TestCode.summary(code!!.code())); finish() }
+                                else -> answer(kind, argument, out)
                             }
                         }
                     }
@@ -192,6 +201,12 @@ internal object ScriptedHelper {
                     else -> error("Not for a helper: ${frame.type}")
                 }
             }
+        }
+
+        private fun answer(kind: SourceCall, argument: ByteArray, out: OutputStream) = when (kind) {
+            SourceCall.Image -> image(SourceWire.pages(argument)!!.single().url, out)
+            SourceCall.Cover -> image(SourceWire.whole(argument) { it.text(SourceWire.MAX_ADDRESS) }!!, out)
+            else -> FramedOutput(out).run { write(argument); finish() }
         }
 
         private fun serve(id: Int, answer: (OutputStream) -> Unit) {

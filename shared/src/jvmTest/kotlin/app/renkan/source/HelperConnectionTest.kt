@@ -19,8 +19,10 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
 
 internal class HelperConnectionTest {
@@ -95,8 +97,8 @@ internal class HelperConnectionTest {
         while (!condition()) delay(10)
     }
 
-    private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000) =
-        HelperConnection(feed, output, lost = { lost.complete(it) }, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes).also(made::add)
+    private fun connection(output: OutputStream = OutputStream.nullOutputStream(), maxQueuedRequestBytes: Int = 1_000_000, maxQueuedFetchBytes: Int = 1_000_000, answered: (Int) -> Unit = {}) =
+        HelperConnection(feed, output, lost = { lost.complete(it) }, answered = answered, maxQueuedRequestBytes = maxQueuedRequestBytes, maxQueuedFetchBytes = maxQueuedFetchBytes).also(made::add)
 
     private val noFetches = object : HelperFetches {
         override fun fetch(number: Int, request: ByteArray, line: SourceLine) = line.close()
@@ -105,7 +107,7 @@ internal class HelperConnectionTest {
 
     /** Opens the source and ends the open's answer, as a helper that opened it would. */
     private suspend fun HelperConnection.opened() = apply {
-        open(SourceId(1), emptyMap(), noFetches)
+        open(SourceId(1), emptyMap(), TestCode.stream(), noFetches)
         feed.send(HelperFrame(HelperFrameType.AnswerEnd, 0))
         until { !answering(0) }
     }
@@ -161,6 +163,102 @@ internal class HelperConnectionTest {
         assertFalse(lost.isCompleted)
     }
 
+    /** What the writer sent, which a test reads back as the helper would. */
+    private class Captured : OutputStream() {
+        private val bytes = ByteArrayOutputStream()
+        val size: Int get() = synchronized(bytes) { bytes.size() }
+        fun frames(): List<HelperFrame> {
+            val reader = HelperFrameReader(java.io.ByteArrayInputStream(synchronized(bytes) { bytes.toByteArray() }), HelperSide.Helper)
+            return generateSequence { reader.next() }.toList()
+        }
+        override fun write(byte: Int) = synchronized(bytes) { bytes.write(byte) }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) = synchronized(this.bytes) { this.bytes.write(bytes, offset, length) }
+    }
+
+    @Test
+    fun theCodeFollowsItsOpenWholeBeforeAnyCallAndCountsAgainstNoAllowance() = test {
+        val output = Captured()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        // Far less room for requests than the code takes.
+        val connection = connection(output, maxQueuedRequestBytes = 4_000).apply { start() }
+        val resource = ByteArray(5 * HelperWire.MAX_DATA + 3) { (it % 253).toByte() }
+        val stream = TestCode.stream("r/large.bin" to resource)
+        connection.open(SourceId(1), mapOf("lang" to "en"), stream, noFetches)
+        // Accepted within the allowance, which counts only the open and the call.
+        connection.call(1, SourceCall.Popular, byteArrayOf(7))
+        val open = HelperWire.open(SourceId(1), mapOf("lang" to "en"), stream.manifest)!!
+        assertTrue(connection.usage.queuedRequestBytes <= open.size + 2)
+
+        val codeFrames = TestCode.stream("r/large.bin" to resource).frames().asSequence().toList()
+        val expected = HelperWire.HEADER_BYTES * (codeFrames.size + 2) + open.size + codeFrames.sumOf { it.size } + 2
+        until { output.size == expected }
+        val frames = output.frames()
+        assertEquals(HelperFrameType.Open, frames.first().type)
+        assertEquals(HelperFrameType.Call, frames.last().type)
+        val code = frames.subList(1, frames.size - 1)
+        assertTrue(code.all { it.type == HelperFrameType.Code && it.id == 0 && it.payload.size <= HelperWire.MAX_DATA })
+        val reader = HelperCodeReader(HelperWire.open(frames.first().payload)!!.code)
+        code.forEach { reader.take(it.payload) }
+        assertContentEquals(TestCode.summary(TestCode.jar("r/large.bin" to resource)), TestCode.summary(reader.code()))
+        assertEquals(0, connection.usage.queuedRequestBytes)
+        assertFalse(lost.isCompleted)
+    }
+
+    @Test
+    fun codeThatCannotBeSentEndsTheConnection() = test {
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection().apply { start() }
+        val changed = HelperCodeStream.of(TestCode.digest, listOf("test.Source"), listOf(HelperCodeEntry("test/Source.class", 4) { ByteArray(5) }))!!
+        connection.open(SourceId(1), emptyMap(), changed, noFetches)
+        val cause = withTimeout(5.seconds) { lost.await() }
+        assertEquals("The extension's code could not be sent.", cause.message)
+        assertIs<IllegalStateException>(cause.cause)
+    }
+
+    @Test
+    fun anOpenAnsweredBeforeItsCodeWasSentIsAnsweredOnlyOnceTheCodeIs() = test {
+        val output = Stalled()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val answered = CompletableDeferred<Int>()
+        val connection = connection(output, answered = { answered.complete(it) }).apply { start() }
+        try {
+            val line = connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches)
+            output.stalled.await()
+            feed.send(HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 0))
+            // Its answer came whole and ended, and the open stays unanswered while its code waits.
+            val (answer, end) = withTimeout(5.seconds) {
+                runInterruptible(Dispatchers.IO) { FramedInput(line.input).readAtMost(16) to line.input.read() }
+            }
+            assertContentEquals(byteArrayOf(1), answer)
+            assertEquals(-1, end)
+            assertTrue(connection.answering(0))
+            assertFalse(answered.isCompleted)
+
+            output.release()
+            assertEquals(0, withTimeout(5.seconds) { answered.await() })
+            assertFalse(connection.answering(0))
+            assertFalse(lost.isCompleted)
+        } finally {
+            output.release()
+        }
+    }
+
+    @Test
+    fun anAnswerAfterAnOpensEarlyEndBreaksTheProtocolWhileItsCodeWaits() = test {
+        val output = Stalled()
+        feed.send(HelperFrame(HelperFrameType.Hello, 0))
+        val connection = connection(output).apply { start() }
+        try {
+            connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches)
+            output.stalled.await()
+            feed.send(HelperFrame(HelperFrameType.AnswerEnd, 0), HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))))
+            val cause = withTimeout(5.seconds) { lost.await() }
+            assertEquals("Call 0 had its answer ended already.", cause.message)
+        } finally {
+            output.release()
+        }
+    }
+
     @Test
     fun aCallBeforeTheOpenIsRefusedAndTheOpenStillWorks() = test {
         feed.send(HelperFrame(HelperFrameType.Hello, 0))
@@ -172,7 +270,7 @@ internal class HelperConnectionTest {
         val line = connection.call(1, SourceCall.Popular, byteArrayOf(1))
         feed.send(HelperFrame(HelperFrameType.Answer, 1, framed(byteArrayOf(1))), HelperFrame(HelperFrameType.AnswerEnd, 1))
         assertContentEquals(byteArrayOf(1), FramedInput(line.input).readAtMost(16))
-        assertFailsWith<IllegalStateException> { connection.open(SourceId(1), emptyMap(), noFetches) }
+        assertFailsWith<IllegalStateException> { connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches) }
         assertFalse(lost.isCompleted)
     }
 
@@ -202,7 +300,7 @@ internal class HelperConnectionTest {
             override fun fetch(number: Int, request: ByteArray, line: SourceLine) = throw IllegalStateException("Not now.")
             override fun abort(number: Int) = Unit
         }
-        connection.open(SourceId(1), emptyMap(), fetches)
+        connection.open(SourceId(1), emptyMap(), TestCode.stream(), fetches)
         feed.send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.org/", emptyList(), null).toBytes()))
         val cause = withTimeout(5.seconds) { lost.await() }
         assertEquals("The helper's frame could not be handled.", cause.message)
@@ -226,7 +324,7 @@ internal class HelperConnectionTest {
         val connection = connection(output, maxQueuedRequestBytes = 1_000_000).apply { start() }
         try {
             val argument = ByteArray(200_000)
-            connection.open(SourceId(1), emptyMap(), noFetches)
+            connection.open(SourceId(1), emptyMap(), TestCode.stream(), noFetches)
             // The writer took the open, and stays in the pipe with it.
             output.stalled.await()
             (1..4).forEach { connection.call(it, SourceCall.Search, argument) }
@@ -260,7 +358,7 @@ internal class HelperConnectionTest {
             }
         }
         try {
-            connection.open(SourceId(1), emptyMap(), fetches)
+            connection.open(SourceId(1), emptyMap(), TestCode.stream(), fetches)
             output.stalled.await()
             feed.send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.org/", emptyList(), null).toBytes()))
             val fetch = line.await()
