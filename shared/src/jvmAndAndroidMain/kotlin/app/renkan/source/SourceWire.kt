@@ -278,7 +278,7 @@ internal class FramedOutput(out: OutputStream) : FilterOutputStream(out) {
 }
 
 /** Reads what [FramedOutput] wrote. Anything but its end throws, so a cut body is never taken for a whole one. */
-internal class FramedInput(private val source: InputStream) : InputStream() {
+internal class FramedInput(private val source: InputStream, private val acceptsProblem: (SourceProblem) -> Boolean = { true }) : InputStream() {
     private val data = DataInputStream(source)
     private var left = 0
     private var ended = false
@@ -302,8 +302,12 @@ internal class FramedInput(private val source: InputStream) : InputStream() {
         when (val size = data.readInt()) {
             FramedOutput.END -> ended = true
             FramedOutput.FAILED -> {
-                // Only Renkan may say that the key store failed, so an extension that does just failed.
-                val problem = SourceProblem.entries.getOrNull(data.readByte().toInt())?.takeIf { it.keyStoreProblem == null } ?: SourceProblem.Failed
+                // Only Renkan may say that the key store failed, that the device refused, that the person cancelled or that the
+                // source can't run here, so an extension that does just failed.
+                val problem = SourceProblem.entries.getOrNull(data.readByte().toInt())?.takeIf {
+                    it.keyStoreProblem == null && it != SourceProblem.PermissionDenied && it != SourceProblem.Cancelled &&
+                        it != SourceProblem.HostUnsupported && it != SourceProblem.RuntimeUnsupported && acceptsProblem(it)
+                } ?: SourceProblem.Failed
                 throw SourceFailure(problem, data.readUTF().take(FramedOutput.MAX_DETAIL).ifEmpty { null })
             }
             in 1..FramedOutput.MAX_CHUNK -> left = size

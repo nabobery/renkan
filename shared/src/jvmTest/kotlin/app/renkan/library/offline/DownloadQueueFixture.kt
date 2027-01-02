@@ -108,6 +108,9 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     val network = MutableStateFlow(NetworkKind.Unmetered)
     var networkForQueue: StateFlow<NetworkKind> = network
 
+    /** What the queue hears of a download waiting for its source's turn. By default what the sessions say. */
+    var waitingForQueue: StateFlow<Boolean> = gateway.waitingForTurn
+
     @Volatile var now: Instant = Instant.fromEpochSeconds(1_000)
 
     /** What the queue reads as the time. By default [now]. */
@@ -139,6 +142,8 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
             }
 
             override suspend fun openForDownload(chapterId: ChapterId) = downloads.openForDownload(chapterId)
+
+            override val waitingForTurn get() = waitingForQueue
         }
         DownloadQueue(
             db, source, ChapterDownloader(source, store, db, wait = { pageWaits += it }, clock = { now }), store, visible,

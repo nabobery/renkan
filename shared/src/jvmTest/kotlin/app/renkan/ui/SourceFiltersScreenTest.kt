@@ -141,6 +141,16 @@ class SourceFiltersScreenTest {
     }
 
     @Test
+    fun unsupportedFiltersKeepChoicesWithoutOfferingAnIneffectiveRetry() = test(
+        Browsing(home.id, filters = listOf(chosen), offersProblem = SourceProblem.Unsupported),
+    ) {
+        onNodeWithText("Filters (1)").performClick()
+        onNodeWithText("This source doesn't support loading filters.").assert(polite)
+        onNodeWithText("Load the filters again").assertDoesNotExist()
+        onNodeWithText("Reset").assertIsEnabled()
+    }
+
+    @Test
     fun failedLoadKeepsChoicesAndWaitsForRetry() = test(Browsing(home.id, filters = listOf(chosen), offersProblem = SourceProblem.ServerFailed)) { sources ->
         onNodeWithText("Filters (1)").performClick()
         onNodeWithText(SourceProblem.ServerFailed.explanation(), substring = true).assert(polite)

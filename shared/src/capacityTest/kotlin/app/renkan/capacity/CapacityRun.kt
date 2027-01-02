@@ -35,8 +35,17 @@ import app.renkan.library.access.GrantStore
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
 import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.MergeLimits
+import app.renkan.library.storage.PageAnchor
+import app.renkan.library.storage.PageId
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
+import app.renkan.library.storage.ReadingPosition
+import app.renkan.library.storage.ReadingPositionUpdate
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.file.Files
@@ -103,6 +112,7 @@ internal data class CapacityConfig(
     /** What the run models as the most chapters its library admits, or null for no cap. */
     val capChapters: Int? = null,
     val localChapterCount: Int = 100,
+    val sqliteExtension: String? = null,
     val timeoutMillis: Long = 60_000L + chapters * 3L,
     /**
      * What the merge capacity answers a phase, or null for the least that a comparison's limits allow. A check
@@ -110,6 +120,10 @@ internal data class CapacityConfig(
      */
     val mergeAnswer: (suspend (MergePhase) -> Long?)? = null,
 ) {
+    init {
+        require(sqliteExtension == null || scenario == Scenario.Restore || scenario == Scenario.Merge)
+    }
+
     val spec: CapacitySpec get() = CapacitySpec(shape, chapters, seed)
 
     /** What the controller is given, which is exactly what the app would have for a library on this class. */
@@ -230,6 +244,14 @@ private const val BACKUP = "backup.gz"
 private const val PRIOR = "prior.gz"
 private const val COMPETING = "Competing"
 
+/** A place in a chapter no library holds, which a reader's save in a fresh restore's empty library finds. */
+private val NO_PLACE = ReadingPositionUpdate(
+    ChapterId("capacity-no-chapter"),
+    0,
+    ManifestRevisionId("capacity-no-revision"),
+    ReadingPosition(PageAnchor(PageId("capacity-no-page"), 0.0), ReadingMode.SinglePage, ReadingDirection.RightToLeft),
+)
+
 /** Bytes in one MiB, which every figure of a result is stated in. */
 internal const val MIB_BYTES = 1024L * 1024
 
@@ -258,6 +280,7 @@ private class CloseTimedOut : Exception()
 
 private class CapacityReport(val config: CapacityConfig, private val probe: Probe) {
     val platform = probe.platform
+    val profile = config.sqliteExtension?.let { SqliteProfile() }
     val timings = LinkedHashMap<String, Long>()
     val restoreUsage = ArrayList<RestoreUsageRow>()
     val mergeUsage = ArrayList<MergeUsageRow>()
@@ -290,6 +313,7 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
     fun build(sampler: Sampler): CapacityResult {
         if (outcome == CapacityResult.OUTCOME_IMPORTED || outcome == CapacityResult.OUTCOME_MERGED) {
             checks["counts"] = expected == found
+            if (profile != null) checks["sqliteProfile"] = profile.complete
         }
         val failing = checks.filterValues { !it }.keys.toList()
         val passed = outcome in acceptable && failing.isEmpty()
@@ -318,6 +342,7 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
                 else -> "it failed: " + failing.joinToString(",")
             },
             timings = timings.toMap(),
+            sqliteProfile = profile,
             memory = sampler.peaks(),
             disk = sampler.disk(),
             freeBytesDb = freeBytesDb,
@@ -359,7 +384,7 @@ private class CapacityRun(
     private val backups: Map<String, Path>,
     private val scope: CoroutineScope,
 ) {
-    private val driver = TimingDriver()
+    private val driver = TimingDriver(config.sqliteExtension)
     private val picker = FolderPicker()
     private val staging = config.workDir.resolve(STAGING)
     private val saving = CompletableDeferred<Long>()
@@ -378,6 +403,12 @@ private class CapacityRun(
 
     @Volatile
     private var listingStartedNanos = 0L
+
+    /** How long the reading-place save asked for during the write took, and whether it stored the place. */
+    private val placeSaved = CompletableDeferred<Pair<Long, Boolean?>>()
+
+    @Volatile
+    private var placeStartedNanos = 0L
 
     suspend fun measure() {
         report.acceptable += when (config.scenario) {
@@ -574,6 +605,7 @@ private class CapacityRun(
     }
 
     private suspend fun awaitReady(library: LibraryController, controller: RestoreController) {
+        if (report.profile != null) library.openDatabase()
         library.state.first { it.loaded && it.categoriesCurrent }
         controller.status.first { it !is RestoreStatus.Loading }
     }
@@ -591,7 +623,7 @@ private class CapacityRun(
         competing: Boolean = false,
         searches: Boolean = false,
     ): RestoreStatus {
-        driver.reset()
+        driver.reset(if (competing) report.profile else null)
         val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backups.getValue(name)) }
         window.choose()
         val shown = window.frame.first { frame -> frame.state is BackupState.Shown || frame.step == RestoreStep.Refused }
@@ -637,6 +669,8 @@ private class CapacityRun(
                     listing.complete((System.nanoTime() - listingStartedNanos) / 1_000_000)
                 }
             }
+            // A fresh restore writes into an empty library, so the reader's save has no chapter to find.
+            savePlaceDuringWrite(library.openDatabase(), NO_PLACE)
         }
         confirm.confirm()
         val status = controller.status.first { it.isSettled() }
@@ -658,6 +692,7 @@ private class CapacityRun(
             report.check("competing", report.timings.containsKey(TimingNames.CompetingSave) && report.timings.containsKey(TimingNames.PostCommitPublication))
             report.check("saveStartedInWrite", startedInWrite(saveStartedNanos))
             report.check("listingStartedInWrite", startedInWrite(listingStartedNanos))
+            recordPlace(saved = false)
             dropCompeting(library)
         }
         runCatching { window.current().end() }
@@ -682,7 +717,7 @@ private class CapacityRun(
         searches: Boolean,
         priorReceipts: Long,
     ): RestoreStatus? {
-        driver.reset()
+        driver.reset(report.profile)
         val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backup) }
         window.choose()
         val asked = window.frame.first { frame ->
@@ -730,6 +765,7 @@ private class CapacityRun(
             library.state.first { state -> shows(state, report.expected) }
             System.nanoTime()
         }
+        savePlaceDuringWrite(library.openDatabase(), localPlace(library))
         window.actions(confirm).merge.confirm()
         val (finished, status) = withTimeoutOrNull(config.timeoutMillis) {
             combine(window.frame, controller.status, ::Pair).first { (frame, result) -> frame.endsMerge(result, priorStatus) }
@@ -759,9 +795,52 @@ private class CapacityRun(
         }
         if (status !is RestoreStatus.Imported) {
             report.fail(CapacityResult.OUTCOME_FAILED, "the merge ended as $status")
+        } else {
+            recordPlace(saved = true)
         }
+        driver.onWriteBegun = {}
         runCatching { window.current().end() }
         return status
+    }
+
+    /** A place in the first of the merge's local chapters, which the library bound before the merge. */
+    private suspend fun localPlace(library: LibraryController): ReadingPositionUpdate {
+        val chapter = library.state.value.editions.first { it.importedFrom == null }.chapters.first().id
+        val (revision, progress) = library.openDatabase().read { it.manifestRevisions(chapter).last() to it.readingProgress(chapter) }
+        val position = ReadingPosition(PageAnchor(revision.pages.first().id, 0.5), ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+        return ReadingPositionUpdate(chapter, progress.generation, revision.id, position)
+    }
+
+    /**
+     * Asks [db] to save [update] as a reader does, once, on the writing thread when the import's write begins, so
+     * that what the save waits is the write itself and not the dispatch that would start it after.
+     */
+    private fun savePlaceDuringWrite(db: LibraryDatabase, update: ReadingPositionUpdate) {
+        val earlier = driver.onWriteBegun
+        var asked = false
+        driver.onWriteBegun = {
+            earlier()
+            if (!asked) {
+                asked = true
+                val begun = System.nanoTime()
+                placeStartedNanos = begun
+                scope.launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                    val saved = placeSaveOutcome { db.write { it.saveReadingPosition(update) } }
+                    placeSaved.complete((System.nanoTime() - begun) / 1_000_000 to saved)
+                }
+            }
+        }
+    }
+
+    /**
+     * Records how long the reading-place save took, and that it [saved] the place exactly when it had one to save. A
+     * save that failed other than as [placeSaveOutcome] expects fails the check either way.
+     */
+    private suspend fun recordPlace(saved: Boolean) {
+        val (millis, stored) = withTimeoutOrNull(30_000) { placeSaved.await() } ?: return report.check(TimingNames.ReadingPlaceSave, false)
+        report.timings[TimingNames.ReadingPlaceSave] = millis
+        report.check("placeStartedInWrite", startedInWrite(placeStartedNanos))
+        report.check(if (saved) "placeSaved" else "placeFoundNoChapter", stored == saved)
     }
 
     /**
@@ -867,6 +946,7 @@ private class CapacityRun(
         sampler.at("reopen")
         val again = open()
         val started = System.nanoTime()
+        if (report.profile != null) again.openDatabase()
         again.state.first { it.loaded && it.categoriesCurrent }
         report.timings[TimingNames.Reopen] = (System.nanoTime() - started) / 1_000_000
         if (expected != null) report.check("reopened", shows(again.state.value, expected))
@@ -1170,4 +1250,16 @@ private fun zlib(data: ByteArray): ByteArray {
     } finally {
         deflater.end()
     }
+}
+
+/**
+ * Whether [save] stored a reading place: false when the library refused it with the [LibraryStaleStateException] a
+ * place in a chapter it doesn't have meets, and null when it failed any other way, which no scenario expects.
+ */
+internal suspend fun placeSaveOutcome(save: suspend () -> Unit): Boolean? = try {
+    save()
+    true
+} catch (failure: Exception) {
+    if (failure is CancellationException) throw failure
+    if (failure::class == LibraryStaleStateException::class) false else null
 }

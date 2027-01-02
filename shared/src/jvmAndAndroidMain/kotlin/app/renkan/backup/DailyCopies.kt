@@ -37,10 +37,10 @@ internal class CopyCapacity(val limits: CopyLimits, val heapBytes: Long, val rec
         require(heapBytes > 0 && recoveryBytes > 0 && maxFiles > 0)
     }
 
-    val writeBytes = Math.multiplyExact(Math.addExact(limits.totalBytes, encryptedOverhead), 2L)
+    val writeBytes = Math.multiplyExact(encryptedFileBytes(limits.totalBytes), 2L)
 
-    /** The free space a scheduled copy of [records] needs in its folder: room to stage it and to publish it, encrypted. */
-    fun writeBytes(records: CopyRecords) = Math.multiplyExact(Math.addExact(copyBytes(records), encryptedOverhead), 2L)
+    /** The free space a copy of [records] needs in its folder: room to stage it and to publish it, encrypted. */
+    fun writeBytes(records: CopyRecords, scheduled: Boolean) = Math.multiplyExact(encryptedFileBytes(copyBytes(records, scheduled)), 2L)
 }
 
 internal class CopyRefused(val reason: CopyResult) : Exception()
@@ -57,7 +57,18 @@ internal suspend fun <T> CopyCapacity.reserved(memory: ResourceBudget, block: su
 }
 
 internal enum class CopyProblem { Damaged, Unsupported, Unreadable, Locked }
-internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed }
+internal enum class CopyResult {
+    NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed,
+
+    /** The folder's provider can't report the free space a copy needs, so no copy is ever written there. */
+    FolderUnsupported,
+
+    /** The provider says the folder itself no longer exists, as opposed to being out of reach for now. */
+    FolderGone,
+
+    /** The secret store answered and holds no secret under the name the schedule's records give. */
+    KeyLost,
+}
 
 private const val DAY = 86_400_000L
 internal fun nextDaily(now: Long, due: Long) = Math.addExact(now, DAY - Math.floorMod(Math.subtractExact(now, due), DAY))
@@ -104,4 +115,28 @@ internal fun copyProblem(failure: Exception) = when (failure) {
     is SecretRequired, is CopyAuthenticationFailed -> CopyProblem.Locked
     is IOException, is SecurityException, is CopyTooLarge -> CopyProblem.Unreadable
     else -> throw failure
+}
+
+internal fun outcomeOf(result: CopyResult) = when (result) {
+    CopyResult.NotDue -> CopyOutcome.None
+    CopyResult.Saved -> CopyOutcome.Saved
+    CopyResult.CleanupIncomplete -> CopyOutcome.CleanupIncomplete
+    CopyResult.Interrupted -> CopyOutcome.Interrupted
+    CopyResult.KeyUnavailable -> CopyOutcome.KeyUnavailable
+    CopyResult.CapacityUnavailable -> CopyOutcome.CapacityUnavailable
+    CopyResult.TooLarge -> CopyOutcome.TooLarge
+    CopyResult.Full -> CopyOutcome.Full
+    CopyResult.LostAccess -> CopyOutcome.LostAccess
+    CopyResult.Invalid -> CopyOutcome.Invalid
+    CopyResult.Failed -> CopyOutcome.Failed
+    CopyResult.FolderUnsupported -> CopyOutcome.FolderUnsupported
+    CopyResult.FolderGone -> CopyOutcome.FolderGone
+    CopyResult.KeyLost -> CopyOutcome.KeyLost
+}
+
+internal fun fileProblem(problem: CopyProblem) = when (problem) {
+    CopyProblem.Damaged -> CopyFileProblem.Damaged
+    CopyProblem.Unsupported -> CopyFileProblem.Unsupported
+    CopyProblem.Unreadable -> CopyFileProblem.Unreadable
+    CopyProblem.Locked -> CopyFileProblem.Locked
 }

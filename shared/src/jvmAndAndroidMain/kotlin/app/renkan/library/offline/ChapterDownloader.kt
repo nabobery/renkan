@@ -198,10 +198,10 @@ class ChapterDownloader(
         }
     }
 
-    private fun SourceFailure.waitsFor(): DownloadWait? = when (problem) {
+    private fun SourceFailure.waitsFor(): DownloadWait? = when (sourceProblem()) {
         SourceProblem.SignInNeeded -> DownloadWait.SignInNeeded
         SourceProblem.OriginNotApproved -> DownloadWait.SiteNotApproved
-        SourceProblem.Unavailable -> DownloadWait.SourceUnavailable
+        SourceProblem.Unavailable, SourceProblem.PermissionDenied, SourceProblem.HostUnsupported -> DownloadWait.SourceUnavailable
         SourceProblem.RuntimeUnsupported -> DownloadWait.RuntimeUnsupported
         SourceProblem.KeyStoreLocked, SourceProblem.KeyStoreDenied, SourceProblem.KeyStoreUnavailable -> DownloadWait.SourceUnavailable
         else -> null

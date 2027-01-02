@@ -317,15 +317,16 @@ internal class SqlImportWriter(
         val attempt = requested.copy(groups = requested.groups.toSet())
         val counts = restore.counts.mapValues { it.value.toMap() }
 
-        val rows = SqlImportRows(connection, requireActive, library, attempt.collection)
-        rows.storeCollection(attempt.format)
-        val stored = FreshImport(attempt, restore, rows).store()
-        if (!hasFreshContent(stored[ImportRecord.Title] ?: 0, stored[ImportRecord.Nonmember] ?: 0, stored[ImportRecord.Category] ?: 0)) {
-            throw NothingToImportException()
+        SqlImportRows(connection, requireActive, library, attempt.collection).use { rows ->
+            rows.storeCollection(attempt.format)
+            val stored = FreshImport(attempt, restore, rows).store()
+            if (!hasFreshContent(stored[ImportRecord.Title] ?: 0, stored[ImportRecord.Nonmember] ?: 0, stored[ImportRecord.Category] ?: 0)) {
+                throw NothingToImportException()
+            }
+            val confirmed = counts.mapValues { (_, outcomes) -> outcomes[ImportOutcome.Stored] ?: 0 }.filterValues { it != 0 }
+            check(stored == confirmed) { "The import would store $stored instead of $confirmed." }
+            rows.storeReceipt(attempt, counts, at)
         }
-        val confirmed = counts.mapValues { (_, outcomes) -> outcomes[ImportOutcome.Stored] ?: 0 }.filterValues { it != 0 }
-        check(stored == confirmed) { "The import would store $stored instead of $confirmed." }
-        rows.storeReceipt(attempt, counts, at)
         return checkNotNull(receipt(attempt.id))
     }
 

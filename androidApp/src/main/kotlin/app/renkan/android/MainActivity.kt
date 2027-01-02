@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
                     shared = shared,
                     onSharedTaken = { shared = null },
                     backups = backups,
+                    schedule = application.schedule,
                     backHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
                 )
             }

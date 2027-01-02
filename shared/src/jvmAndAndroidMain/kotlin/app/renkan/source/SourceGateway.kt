@@ -70,12 +70,14 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -94,6 +96,8 @@ class TitleListing internal constructor(
     val inLibrary: Boolean = false,
     /** The sites the source was allowed to use when it was asked, which a link checks again. */
     val sites: Set<SiteOrigin> = emptySet(),
+    /** For a website, the account its session made the request as, which a link is stored only while it still does. */
+    internal val websiteAccount: AccountToken? = null,
 )
 
 /** The library has another edition titled [title], which may be the same one from elsewhere. */
@@ -123,8 +127,11 @@ class SourceGateway(
      */
     private val accounts = Mutex()
 
-    /** How often each source got another account, or may have. Guarded by [accounts]. */
-    private val accountChanges = HashMap<SourceInstanceId, Int>()
+    /** How often each source got another account, or may have. Changed only while holding [accounts], and read by [knownAccount] without it. */
+    private val accountChanges = ConcurrentHashMap<SourceInstanceId, Int>()
+
+    /** The sources another account begins for, until the one before can answer nothing more. */
+    private val beginning = MutableStateFlow(emptySet<SourceInstanceId>())
 
     /** The account of each server source, as its stored key says once it was read. Guarded by [accounts]. */
     private val serverTokens = HashMap<SourceInstanceId, AccountToken>()
@@ -142,6 +149,7 @@ class SourceGateway(
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
+    private val mutableLostSignIns = MutableStateFlow(emptyMap<SourceInstanceId, Int>())
 
     /** What became of each website source's requests, also of those before it last started. */
     private val requests = ConcurrentHashMap<SourceInstanceId, SiteRequests>()
@@ -166,14 +174,14 @@ class SourceGateway(
 
     /**
      * The one page that is the cover at [address], requested by [source] and checked like a page of
-     * a chapter. Nothing is kept to compare it with.
+     * a chapter. Nothing is kept to compare it with. [admit] runs once the source is held, before it is asked.
      */
-    internal fun cover(source: SourceInstanceId, address: String, connection: Long): ChapterPages {
+    internal fun cover(source: SourceInstanceId, address: String, connection: Long, admit: suspend () -> Unit = {}): ChapterPages {
         var permission: SourceTicket? = null
         return RemotePages(
             limits.copy(maxEntryBytes = MAX_COVER_BYTES, maxImagePixels = MAX_COVER_PIXELS),
             source = {
-                val (lease, ticket) = use(source, SourcePriority.Foreground, permission, connection)
+                val (lease, ticket) = use(source, SourcePriority.Foreground, permission, connection, admit = admit)
                 permission = ticket
                 try {
                     val image = reporting(source) { lease.call { it.cover(address) } }
@@ -190,14 +198,15 @@ class SourceGateway(
         )
     }
 
-    /** The chapters of [title]. Stores nothing. */
-    suspend fun chapters(source: SourceInstanceId, title: ListedTitle, connection: Long? = null): TitleListing = listing(source, title, permission = null, connection).let { found ->
-        TitleListing(
-            found.ticket, found.listing, found.account, found.details,
-            load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) },
-            sites(source),
-        )
-    }
+    /** The chapters of [title]. Stores nothing. [admit] runs once the source is held, before it is asked. */
+    suspend fun chapters(source: SourceInstanceId, title: ListedTitle, connection: Long? = null, admit: suspend () -> Unit = {}): TitleListing =
+        listing(source, title, permission = null, connection, admit = admit).let { found ->
+            TitleListing(
+                found.ticket, found.listing, found.account, found.details,
+                load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) },
+                sites(source), found.websiteAccount,
+            )
+        }
 
     internal suspend fun reviewReconnection(
         title: TitleListing,
@@ -235,6 +244,8 @@ class SourceGateway(
             }
             if (current != link.ticket) throw SourceLinkSourceChangedException()
             if (!writer.remote.siteOrigins(link.source).containsAll(link.sites)) throw SourceLinkSourceChangedException()
+            // An answer of the site may have ended the sign-in the title was found as, which begins no other account.
+            if (link.websiteAccount != null && siteSessions.known(link.source)?.token != link.websiteAccount) throw SourceLinkSourceChangedException()
             write(writer)
         }
     }
@@ -493,6 +504,7 @@ class SourceGateway(
      * would wait once it began anyway.
      */
     private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> AccountToken) = accounts.withLock {
+        beginning.update { it + source }
         accountChanges[source] = accountOf(source) + 1
         mutableAccounts.update { it + 1 }
         val token = try {
@@ -501,6 +513,7 @@ class SourceGateway(
             try {
                 withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
             } finally {
+                beginning.update { it - source }
                 mutableSourceChanges.update { it + 1 }
             }
         }
@@ -573,6 +586,39 @@ class SourceGateway(
 
     /** Counts the sign-ins that an answer of their site ended. */
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
+
+    /**
+     * Counts, for each website source, the sign-ins that an answer of its site ended, at once and before that is
+     * stored, so nothing waits for the key store to hear of it.
+     */
+    val lostSignIns: StateFlow<Map<SourceInstanceId, Int>> = mutableLostSignIns.asStateFlow()
+
+    /**
+     * The account [source] makes its requests as now, as far as is known without waiting: null while another one
+     * begins, and for a [website] whose session was not read yet. Pass the same [website] for a source each time.
+     */
+    internal fun knownAccount(source: SourceInstanceId, website: Boolean): AccountStamp? {
+        // Read before what is beginning, which is noted before the count changes, so a change under way is not missed.
+        val changes = accountChanges[source] ?: 0
+        if (source in beginning.value) return null
+        val token = if (website) (siteSessions.known(source) ?: return null).token else null
+        return AccountStamp(source, website, changes, token)
+    }
+
+    /** Whether [account] is still the one its source makes its requests as. */
+    internal fun isCurrent(account: AccountStamp): Boolean = knownAccount(account.source, account.website) == account
+
+    /** The account [source] makes its requests as, once no other one begins and a [website]'s session was read. */
+    internal suspend fun settledAccount(source: SourceInstanceId, website: Boolean): AccountStamp {
+        while (true) {
+            beginning.first { source !in it }
+            if (website) siteSession(source)
+            knownAccount(source, website)?.let { return it }
+        }
+    }
+
+    /** Whether [source] is signed in now, as its open session says without waiting, or null before it was opened. */
+    internal fun knownSignedIn(source: SourceInstanceId): Boolean? = siteSessions.known(source)?.let { !it.cookies.isEmpty }
 
     /** Whether [source] is signed in to any of its sites, as far as its answers said. */
     @Throws(IOException::class)
@@ -738,7 +784,14 @@ class SourceGateway(
         /** The same opening under the same permission, with nothing listed yet. */
         fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, pin, chapter, priority, requires, listed = null, permission)
 
-        private suspend fun admit() = requireChapter(chapterId, requires)
+        /**
+         * Runs once the source is held, before it is asked. An unpinned opening asks nothing once the source got another
+         * account, which may already run: what it listed was found as the one before, and the next read lists again.
+         */
+        private suspend fun admit() {
+            requireChapter(chapterId, requires)
+            if (pin == null) accounts.withLock { requireAccount(source, account) }
+        }
 
         override suspend fun open(page: PageReference): RemotePageImage {
             if (pin != null) requirePinnedAccount(source, pin) else accounts.withLock { requireAccount(source, account) }
@@ -860,7 +913,13 @@ class SourceGateway(
         val (account, pin) = accounts.withLock {
             accountOf(source).let { it to if (priority == SourcePriority.Background) Pin(it, currentAccount(source, server).token, server) else null }
         }
-        val asking = suspend { ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, pin = pin, admit = admit) { it.chapters(title) } }
+        // The account a website's session asks as once the source is held, which is the one the answer belongs to.
+        var asked: AccountToken? = null
+        val admitted: suspend () -> Unit = {
+            admit()
+            asked = websites[source]?.session?.token
+        }
+        val asking = suspend { ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, pin = pin, admit = admitted) { it.chapters(title) } }
         // Ending the source for another account fails what it was asked, which then says so.
         val answer = if (pin != null) pinnedTo(source, pin, asking) else asking()
         val listing = try {
@@ -874,7 +933,7 @@ class SourceGateway(
         } catch (failure: IllegalArgumentException) {
             throw refused(failure)
         }
-        return TitleListing(answer.ticket, listing, account, answer.value.details)
+        return TitleListing(answer.ticket, listing, account, answer.value.details, websiteAccount = asked)
     }
 
     /**
@@ -909,18 +968,26 @@ class SourceGateway(
             val answer = request()
             if (isEmpty(answer) && seen.problemSince(before) == SourceProblem.SignInNeeded) throw SourceFailure(SourceProblem.SignInNeeded)
             return answer
+        } catch (failure: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw SourceFailure(SourceProblem.TimedOut, cause = failure)
         } catch (failure: SourceFailure) {
             val problem = if (failure.problem == SourceProblem.Failed) seen.problemSince(before) ?: failure.problem else failure.problem
             val refused = if (problem == SourceProblem.OriginNotApproved) seen.refusedSince(before) else emptySet()
             if (problem == failure.problem && refused.isEmpty()) throw failure
-            throw SourceFailure(problem, failure.detail, failure, refused)
+            throw SourceFailure(problem, failure.detail, failure, refused, failure.notStarted)
         } finally {
             if (seen.problemSince(before) == SourceProblem.OriginNotApproved) mutableRefusals.update { it + 1 }
         }
     }
 
     /** Keeps renewed cookies, for which nobody waits. */
-    private fun keep(session: SiteSession) {
+    private fun keep(source: SourceInstanceId, session: SiteSession) {
+        if (session.cookies.isEmpty) {
+            // What runs may keep what it found as the account that ended, so the next request starts it again.
+            sessions.retire { (it as SourceTicket).sourceId == source }
+            mutableLostSignIns.update { it + (source to (it[source] ?: 0) + 1) }
+        }
         sessions.scope.launch {
             save(session)
             if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
@@ -998,6 +1065,8 @@ class SourceGateway(
         return SourcePreparation {
             if (pin != null) requirePinnedAccount(instance.id, pin)
             if (load { it.remote.sourceTicket(instance.id) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
+            // Signing in or out meanwhile began another session, which the source starts with next time.
+            if (site != null && siteSessions.known(instance.id) !== site) throw SourceFailure(SourceProblem.Unavailable, notStarted = true)
             SourceStart(active.code, configuration.sourceId, settings, server ?: website(instance.id, checkNotNull(site)))
         }
     }
@@ -1010,8 +1079,9 @@ class SourceGateway(
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
     }?.let(ServerKey::decode)?.key ?: throw SourceFailure(SourceProblem.SignInNeeded)
 
+    /** The session [source] starts with: one already open, which waits for nothing being stored, or the one kept. */
     private suspend fun siteSession(source: SourceInstanceId): SiteSession = try {
-        siteSessions.open(source)
+        siteSessions.known(source) ?: siteSessions.open(source)
     } catch (failure: SourceSecretsUnavailableException) {
         throw keyStoreFailure(source, failure)
     } catch (failure: IOException) {
@@ -1052,7 +1122,7 @@ class SourceGateway(
         return permitting.withLock {
             // An answer to the start before may still be on its way, and what it changes would go unseen here.
             websites[source]?.end()
-            SourceAccess.Sites(load { it.remote.siteOrigins(source) }, session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(session) }
+            SourceAccess.Sites(load { it.remote.siteOrigins(source) }, session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(source, session) }
                 .also { websites[source] = it }
         }
     }
@@ -1102,6 +1172,12 @@ class SourceGateway(
         }
     }
 }
+
+/**
+ * The account [source] made its requests as: how often it got another one, and for a [website] the account its session
+ * signed in as, which an answer can take away without another one beginning. A server's key changes only with another.
+ */
+internal data class AccountStamp(val source: SourceInstanceId, val website: Boolean, val changes: Int, val token: AccountToken?)
 
 /** Set once the foreground ended a request of the read in whose context it is. */
 private class ReadPreemption : AbstractCoroutineContextElement(ReadPreemption) {

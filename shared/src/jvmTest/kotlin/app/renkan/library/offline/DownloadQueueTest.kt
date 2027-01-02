@@ -11,16 +11,16 @@ import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SiteOrigin
-import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rawExecuteBetweenTransactions
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.SourceFailure
+import app.renkan.source.SourcePreemptedException
 import app.renkan.source.SourceProblem
 import app.renkan.source.StreamingFakeSources
+import app.renkan.testing.Gate
 import java.io.IOException
 import java.nio.file.Files
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -36,8 +36,12 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -239,6 +243,19 @@ class DownloadQueueTest {
     }
 
     @Test
+    fun anAbsentDesktopHostLeavesAnUnspentSourceWait() = queueTest {
+        val (one) = chapters(source())
+        downloads = DesktopDownloadSource
+        enqueue(one)
+        start()
+        val waiting = DownloadStatus.Waiting(DownloadWait.SourceUnavailable)
+        withTimeout(3.seconds) { untilStatus(one, waiting) }
+        assertEquals(waiting to 0, request(one)?.let { it.status to it.attempts })
+        assertTrue(pageWaits.isEmpty())
+        assertTrue(queueWaits.isEmpty())
+    }
+
+    @Test
     fun aSourceWhoseExtensionChangedWaitsAsUnavailable() = queueTest {
         val source = source()
         val (one) = chapters(source)
@@ -309,7 +326,7 @@ class DownloadQueueTest {
     fun anOutcomeThatCannotBeStoredStopsTheQueueAndIsStoredBeforeAnythingElseStarts() = queueTest {
         val (one, two) = chapters(source())
         enqueue(one, two)
-        rawExecute(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        db.rawExecuteBetweenTransactions(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
         start()
 
         withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
@@ -318,7 +335,7 @@ class DownloadQueueTest {
         assertTrue(requested.none { it.first == "/b/2" }, "nothing else starts")
         assertNotNull(request(one))
 
-        rawExecute(path, "DROP TRIGGER refuse_finish")
+        db.rawExecuteBetweenTransactions(path, "DROP TRIGGER refuse_finish")
         queue.wake()
 
         untilDownloaded(two)
@@ -412,11 +429,24 @@ class DownloadQueueTest {
         respond = { key, index ->
             if (key == "/b/1" && index == 1 && requested.count { it == key to 1 } == 1) body.image(QueueFixture.IMAGES[1].size.toLong()) else StreamingFakeSources.whole(QueueFixture.IMAGES[index])
         }
+        // The person's chapter, whose listing keeps the other source in use until the test lets it go. Once nothing uses
+        // the source, it would idle out and let the download go on before the test looked.
+        val holding = AtomicBoolean(false)
+        val listingTheirs = CompletableDeferred<Unit>()
+        val theirsListed = CompletableDeferred<Unit>()
+        listed = {
+            if (holding.compareAndSet(true, false)) {
+                listingTheirs.complete(Unit)
+                withTimeout(10.seconds) { theirsListed.await() }
+            }
+        }
         enqueue(one)
         start()
         withTimeout(10.seconds) { body.stalled.await() }
         // The person reads a chapter of another source, which needs the process.
-        val read = gateway.open(theirs)
+        holding.set(true)
+        val opening = scope.async { gateway.open(theirs) }
+        withTimeout(10.seconds) { listingTheirs.await() }
         withTimeout(10.seconds) { queue.state.first { it.waitingForTurn && it.running != null } }
         val picks = queue.picks.get()
         delay(QueueFixture.QUIET)
@@ -425,9 +455,51 @@ class DownloadQueueTest {
         assertEquals(0, request(one)?.attempts)
         assertEquals(listOf(0), kept(one))
 
-        read.close()
+        theirsListed.complete(Unit)
+        opening.await().close()
         untilDownloaded(one)
         assertEquals(false, queue.state.value.waitingForTurn)
+    }
+
+    @Test
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    fun aDownloadThatWaitsAgainSaysSoAlsoWhenTheQueueDidNotHearItsTurnInBetween() = queueTest {
+        val (one) = chapters(source())
+        // What the queue's collector heard, while what the sessions say now moves on without it.
+        val waiting = MutableStateFlow(false)
+        val heard = MutableStateFlow(false)
+        waitingForQueue = object : StateFlow<Boolean> by heard {
+            override val value get() = waiting.value
+        }
+        val lookups = Channel<CompletableDeferred<Unit>>(Channel.UNLIMITED)
+        grouping = { CompletableDeferred<Unit>().also { lookups.send(it) }.await() }
+        val preempting = AtomicBoolean(true)
+        downloads = object : DownloadSource by gateway {
+            override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening =
+                if (preempting.get()) throw SourcePreemptedException() else gateway.openForDownload(chapterId)
+        }
+        enqueue(one)
+        start()
+        val first = withTimeout(10.seconds) { lookups.receive() }
+        waiting.value = true
+        heard.value = true
+        withTimeout(10.seconds) { queue.state.first { it.waitingForTurn && it.running != null } }
+
+        // The download got its turn, then lost it to the foreground and waits again, all before the collector ran.
+        waiting.value = false
+        first.complete(Unit)
+        val second = withTimeout(10.seconds) { lookups.receive() }
+        waiting.value = true
+        assertEquals(DownloadStatus.Queued(), status(one))
+        assertTrue(queue.state.value.waitingForTurn)
+
+        // The source gets its turn, and then the collector hears of it.
+        waiting.value = false
+        heard.value = false
+        withTimeout(10.seconds) { queue.state.first { !it.waitingForTurn } }
+        preempting.set(false)
+        second.complete(Unit)
+        untilDownloaded(one)
     }
 
     @Test
@@ -535,24 +607,29 @@ class DownloadQueueTest {
         val body = stalled(1)
         respond = { _, index -> if (index == 1) body.image(QueueFixture.IMAGES[1].size.toLong()) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
         val closing = CompletableDeferred<Unit>()
-        val cleanup = CountDownLatch(1)
+        val cleanup = Gate("the download's cleanup")
         onClose {
             closing.complete(Unit)
-            cleanup.await(10, TimeUnit.SECONDS)
+            cleanup.pass(10.seconds)
         }
         enqueue(one)
         val running = start()
-        withTimeout(10.seconds) { body.stalled.await() }
+        try {
+            withTimeout(10.seconds) { body.stalled.await() }
 
-        running.cancel()
-        withTimeout(10.seconds) { closing.await() }
-        val ran = CompletableDeferred<Unit>()
-        scope.launch { queue.stopping(one) { ran.complete(Unit) } }
+            running.cancel()
+            withTimeout(10.seconds) { closing.await() }
+            val ran = CompletableDeferred<Unit>()
+            // Stopping takes its hold before it first waits, which is for the download's cleanup.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { queue.stopping(one) { ran.complete(Unit) } }
 
-        delay(QueueFixture.QUIET)
-        assertFalse(ran.isCompleted, "the download still holds its opening")
-        cleanup.countDown()
-        withTimeout(10.seconds) { ran.await() }
+            delay(QueueFixture.QUIET)
+            assertFalse(ran.isCompleted, "the download still holds its opening")
+            cleanup.open()
+            withTimeout(10.seconds) { ran.await() }
+        } finally {
+            cleanup.release()
+        }
     }
 
     @Test

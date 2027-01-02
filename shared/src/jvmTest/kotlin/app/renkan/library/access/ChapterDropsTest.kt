@@ -739,7 +739,7 @@ class ChapterDropsTest {
             repeat(3) { index ->
                 assertTrue(waiting.drop(listOf(files.resolve("Dead/$index.cbz"))))
                 val end = withTimeout(5_000) { waiting.state.first { !it.importing } }
-                assertEquals("Renkan is still waiting for an earlier drop's drive or network share. Try again shortly.", end.refusal)
+                assertEquals("Renkan is still waiting for a drive or network share. Try again shortly.", end.refusal)
             }
             assertEquals(PATH_LOOKUP_THREADS, lookupsRun.get(), "Abandoned lookups held more threads than their budget.")
         } finally {

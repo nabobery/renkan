@@ -7,9 +7,11 @@ import app.renkan.library.storage.SnapshotLimits
 import app.renkan.library.storage.SnapshotTooLargeException
 import app.renkan.reader.ResourceBudget
 import java.io.IOException
+import java.io.InputStream
 import java.nio.channels.FileChannel
 import java.nio.file.AccessDeniedException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -20,6 +22,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -70,6 +73,8 @@ class DesktopScheduledBackups internal constructor(
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     private val keys: SecretStore = platformSecretStore(data),
+    openSettingsLock: (Path) -> FileChannel = ::openLockFile,
+    private val openSettings: (Path) -> InputStream = { Files.newInputStream(it) },
 ) : ScheduledBackups {
     constructor(library: LibraryController, data: Path, restores: DesktopRestores, scope: CoroutineScope, folders: BackupFolderPicker) :
         this(library, data, restores.memory, scope, folders)
@@ -85,6 +90,9 @@ class DesktopScheduledBackups internal constructor(
 
     /** Held while the settings, the record of removals and the store change together, by every window and process. */
     private val lock = ScheduleLock(this.data.resolve("scheduled-backups.lock"))
+
+    /** Held while the settings are read, replaced or deleted, by every window and process, whether or not they hold [lock]. */
+    private val settingsFile = SettingsFileLock(this.data.resolve("scheduled-backups-settings.lock"), openSettingsLock)
 
     /** Where every schedule and recovery stages its private files, apart from the schedules' records. */
     private val staging = this.data.resolve("staging")
@@ -189,12 +197,14 @@ class DesktopScheduledBackups internal constructor(
 
     /**
      * Whether the saved settings still name the schedule kept in [state], and unless [whilePaused], that it isn't paused.
-     * Another window may have paused, moved or turned it off.
+     * Another window may have paused, moved or turned it off. False when the settings can't be read, after calling
+     * [onReadFailure].
      */
-    private fun running(state: Path, whilePaused: Boolean = false): Boolean = try {
+    private fun running(state: Path, whilePaused: Boolean = false, onReadFailure: () -> Unit = {}): Boolean = try {
         readSettings()?.let { it.id == state.fileName.toString() && (whilePaused || !it.paused) } == true
     } catch (failure: Exception) {
         if (failure is CancellationException) throw failure
+        onReadFailure()
         false
     }
 
@@ -336,7 +346,15 @@ class DesktopScheduledBackups internal constructor(
      * another window set up a schedule first.
      */
     private fun setUp(folder: Path, id: String, secret: RecoverySecret?): ScheduleProblem? {
-        if (runCatching { readSettings() }.getOrNull() != null) return ScheduleProblem.ChangedElsewhere
+        // Settings that don't parse name no schedule, so they are replaced. Settings or a lock that can't be read may name one.
+        val saved = settingsFile.holding {
+            try {
+                settingsInFile()
+            } catch (_: MalformedSettings) {
+                null
+            }
+        }
+        if (saved != null) return ScheduleProblem.ChangedElsewhere
         if (secret != null) {
             if (!removals.record(id)) return ScheduleProblem.SettingsFailed
             if (!keys.keep(id, secret, removals::remove)) return ScheduleProblem.SecretStoreFailed
@@ -383,7 +401,7 @@ class DesktopScheduledBackups internal constructor(
                             if (readSettings()?.id != current.id) return@withContext ScheduleProblem.ChangedElsewhere
                             // The settings still name the schedule until they are deleted, so a recorded name keeps its secret till then.
                             if (encrypted && !removals.record(current.id)) return@withContext ScheduleProblem.SettingsFailed
-                            Files.deleteIfExists(settings)
+                            settingsFile.holding { Files.deleteIfExists(settings) }
                             if (encrypted) removals.remove(current.id)
                             null
                         }
@@ -559,7 +577,7 @@ class DesktopScheduledBackups internal constructor(
      * and calls [onSaved] once the settings are saved.
      */
     private fun move(current: Active, folder: Path, id: String, encrypted: Boolean, onSaved: () -> Unit): ScheduleProblem? {
-        fun save() = synchronized(work) { (!closed).also { if (it) saveSettings(Settings(folder, id, current.paused)) } }.also { if (it) onSaved() }
+        fun save() = saveSettings(Settings(folder, id, current.paused), unlessClosed = true).also { if (it) onSaved() }
         // A key that is missing stays missing, but a store that fails to read it refuses the move.
         val key = if (!encrypted) null else try {
             keys.load(current.id)
@@ -598,15 +616,29 @@ class DesktopScheduledBackups internal constructor(
         current.schedule.onForeground(library.openDatabase()) { show(current.schedule, it) }
     }
 
+    /**
+     * Makes a copy at once. When the saved settings can't be read, at any of the copy's checks that they still name the
+     * schedule, it makes nothing and shows the settings failure, leaving the schedule's records and the schedule shown as
+     * they were. Every later check in the same press then fails too, so nothing after it is reported. Settings another
+     * window changed still make nothing without a message.
+     */
     override fun backUpNow() = background {
         val current = active ?: return@background
         // The shown state is the only guard, so a press is ignored exactly while it says a copy is being made.
-        if (mutableState.getAndUpdate { if (it.backingUp) it else it.copy(backingUp = true) }.backingUp) return@background
+        val before = mutableState.getAndUpdate {
+            if (it.backingUp) it else it.copy(backingUp = true, problem = it.problem.takeUnless { problem -> problem == ScheduleProblem.SettingsFailed })
+        }
+        if (before.backingUp) return@background
+        val unreadable = AtomicBoolean(false)
+        val selected = { !unreadable.get() && running(current.state, whilePaused = true, onReadFailure = { unreadable.set(true) }) }
         try {
-            current.schedule.backUpNow(library.openDatabase()) { show(current.schedule, it) }
-            refresh()
+            current.schedule.backUpNow(library.openDatabase(), selected) { show(current.schedule, it) }
+            if (!unreadable.get()) refresh()
         } finally {
-            mutableState.update { it.copy(backingUp = false) }
+            mutableState.update {
+                val failed = unreadable.get() && active === current && !closed
+                it.copy(backingUp = false, problem = if (failed) ScheduleProblem.SettingsFailed else it.problem)
+            }
         }
     }
 
@@ -753,20 +785,49 @@ class DesktopScheduledBackups internal constructor(
         return existing.toRealPath().resolve(existing.relativize(path))
     }
 
-    private fun readSettings(): Settings? {
+    private fun readSettings(): Settings? = settingsFile.holding { settingsInFile() }
+
+    /**
+     * The settings saved in their file, or null when there is none. Throws [MalformedSettings] when the file holds no
+     * settings Renkan saves. Called holding [settingsFile].
+     */
+    private fun settingsInFile(): Settings? {
         val stored = Properties()
         try {
-            Files.newInputStream(settings).use(stored::load)
+            openSettings(settings).use { input ->
+                try {
+                    stored.load(input)
+                } catch (failure: IllegalArgumentException) {
+                    throw MalformedSettings("The settings hold a malformed escape", failure)
+                }
+            }
         } catch (_: NoSuchFileException) {
             return null
         }
-        val folder = checkNotNull(stored.getProperty("folder"))
-        val id = Uuid.parse(checkNotNull(stored.getProperty("schedule")))
-        val paused = stored.getProperty("paused")?.toBooleanStrict() ?: false
-        return Settings(Path.of(folder), id.toString(), paused)
+        val folder = stored.getProperty("folder") ?: throw MalformedSettings("The settings name no folder")
+        val id = stored.getProperty("schedule")?.let(Uuid::parseOrNull) ?: throw MalformedSettings("The settings name no schedule")
+        val paused = when (stored.getProperty("paused")) {
+            null, "false" -> false
+            "true" -> true
+            else -> throw MalformedSettings("The settings say neither paused nor running")
+        }
+        val path = try {
+            Path.of(folder)
+        } catch (failure: InvalidPathException) {
+            throw MalformedSettings("The settings name a folder that isn't a path", failure)
+        }
+        return Settings(path, id.toString(), paused)
     }
 
-    private fun saveSettings(saved: Settings) {
+    /** The settings file holds something other than settings Renkan saves, so it names no schedule. */
+    private class MalformedSettings(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+    /**
+     * Saves [saved] in place of the settings. With [unlessClosed], saves nothing once closing has started, deciding that
+     * and replacing the settings together while closing waits, and returns whether it saved. The lock is taken first, so
+     * that closing and new work never wait for another process.
+     */
+    private fun saveSettings(saved: Settings, unlessClosed: Boolean = false): Boolean {
         Files.createDirectories(data)
         val stored = Properties().apply {
             setProperty("folder", saved.folder.toString())
@@ -777,7 +838,12 @@ class DesktopScheduledBackups internal constructor(
         try {
             Files.newOutputStream(pending).use { stored.store(it, null) }
             FileChannel.open(pending, WRITE).use { it.force(true) }
-            Files.move(pending, settings, ATOMIC_MOVE, REPLACE_EXISTING)
+            val replaced = settingsFile.holding {
+                fun replace() = Files.move(pending, settings, ATOMIC_MOVE, REPLACE_EXISTING)
+                if (!unlessClosed) true.also { replace() } else synchronized(work) { (!closed).also { if (it) replace() } }
+            }
+            if (!replaced) runCatching { Files.deleteIfExists(pending) }
+            return replaced
         } catch (failure: Throwable) {
             runCatching { Files.deleteIfExists(pending) }.exceptionOrNull()?.let(failure::addSuppressed)
             throw failure
@@ -789,15 +855,12 @@ class DesktopScheduledBackups internal constructor(
  * The desktop's limits for one copy, taken from the measurements in docs/capacity/scheduled-copies.md. A page-heavy
  * library of 1,015,080 rows made a 230 MB copy and stayed verified on a 1 GiB heap with a chapter open, and twice that
  * library also copied and recovered. The row limit keeps the single read, which saves wait behind, near six seconds.
- * An encrypted copy is held in memory, about three times over, while its tag is checked, so it is limited to a quarter
- * of the heap a copy reserves.
  */
 internal val DESKTOP_COPY_CAPACITY = CopyCapacity(
     limits = CopyLimits(
         totalBytes = 256L * 1024 * 1024,
         recordBytes = 64 * 1024,
         snapshot = SnapshotLimits(rows = 1_000_000, textBytes = 256L * 1024 * 1024),
-        encryptedBytes = 64L * 1024 * 1024,
     ),
     heapBytes = 256L * 1024 * 1024,
     recoveryBytes = 512L * 1024 * 1024,
@@ -821,27 +884,6 @@ internal fun copySpace(path: Path): Long? = try {
     null
 } catch (_: SecurityException) {
     null
-}
-
-internal fun outcomeOf(result: CopyResult) = when (result) {
-    CopyResult.NotDue -> CopyOutcome.None
-    CopyResult.Saved -> CopyOutcome.Saved
-    CopyResult.CleanupIncomplete -> CopyOutcome.CleanupIncomplete
-    CopyResult.Interrupted -> CopyOutcome.Interrupted
-    CopyResult.KeyUnavailable -> CopyOutcome.KeyUnavailable
-    CopyResult.CapacityUnavailable -> CopyOutcome.CapacityUnavailable
-    CopyResult.TooLarge -> CopyOutcome.TooLarge
-    CopyResult.Full -> CopyOutcome.Full
-    CopyResult.LostAccess -> CopyOutcome.LostAccess
-    CopyResult.Invalid -> CopyOutcome.Invalid
-    CopyResult.Failed -> CopyOutcome.Failed
-}
-
-private fun fileProblem(problem: CopyProblem) = when (problem) {
-    CopyProblem.Damaged -> CopyFileProblem.Damaged
-    CopyProblem.Unsupported -> CopyFileProblem.Unsupported
-    CopyProblem.Unreadable -> CopyFileProblem.Unreadable
-    CopyProblem.Locked -> CopyFileProblem.Locked
 }
 
 private val shownTime = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)

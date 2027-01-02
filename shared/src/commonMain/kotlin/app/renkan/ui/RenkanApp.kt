@@ -117,6 +117,7 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  * Supplying [settings] adds Settings under More for this device's download and refresh preferences.
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  * With [libraryQuestions] false, the library's question shows nowhere here, because the host shows it over every screen.
+ * [readerWindowOpen] says a chapter is open in a window of its own, as on the desktop, which counts as an open chapter here.
  * A launcher that provides [LocalSetupNotifications] shows the first-run welcome before the library, unless a share, an
  * open chapter, a restore or a picker comes first, as ADR 0037 describes.
  */
@@ -138,6 +139,7 @@ fun RenkanApp(
     onOpenNotificationSettings: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
     libraryQuestions: Boolean = true,
+    readerWindowOpen: Boolean = false,
 ) {
     RenkanTheme(darkTheme = darkTheme) {
         val reader = key(library) { library?.reader?.collectAsState()?.value }
@@ -295,7 +297,7 @@ fun RenkanApp(
         SetupGate(
             setup,
             shared = shared.takeIf { sources != null },
-            readerOpen = reader != null,
+            readerOpen = reader != null || readerWindowOpen,
             restoring = showingBackup || leavingBackup || libraryWork?.updatingRestore == true || libraryWork?.savingImport == true,
             picking = libraryWork?.activity in FOREGROUND_ACTIVITIES || (backupWork as? BackupState.Working)?.step == PreviewStep.Choosing,
             backHandler = backHandler,
@@ -321,6 +323,8 @@ fun RenkanApp(
                             onPreviousChapter = state.adjacentChapter(reader.chapterId, forward = false)?.let { { library.openAdjacentChapter(reader.chapterId, forward = false) } },
                             onNextChapter = state.adjacentChapter(reader.chapterId, forward = true)?.let { { library.openAdjacentChapter(reader.chapterId, forward = true) } },
                             questionOpen = state.question != null,
+                            fromSource = state.editionOf(reader.chapterId)?.fromSource == true,
+                            readsSources = state.readsSources,
                             onUseNewPages = { library.useNewPages(reader.chapterId) },
                             onDownloadAgain = { library.downloadAgain(reader.chapterId) },
                             downloadingAgain = state.downloadAgain?.takeIf { it.chapterId == reader.chapterId }?.pending == true,
@@ -329,9 +333,9 @@ fun RenkanApp(
                     )
                 }
                 if (libraryQuestions) state.question?.let { QuestionDialog(it) }
-            } else if (storage != null && shown == HomeRoute.Storage) {
+            } else if (library != null && storage != null && shown == HomeRoute.Storage) {
                 backHandler(true, back)
-                key(storage) { DownloadStorageScreen(storage, onBack = back) }
+                key(storage) { DownloadStorageScreen(storage, readsSources = library.state.collectAsState().value.readsSources, onBack = back) }
             } else if (paired != null && showingBackup) {
                 key(paired, library, visit) {
                     backHandler(true, leaveBackup)
@@ -444,18 +448,19 @@ private fun Sources(
     val state = key(sources) { sources.state.collectAsState().value }
     val browsing = state.browsing
     val opened = browsing?.opened
-    val source = browsing?.source?.value
+    // A visit that ends, also when its source asks as another account, takes what was typed and scrolled with it.
+    val visit = browsing?.let { "browse:${it.source.value}:${it.visit}" }
     var browsed by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(sources, source, saved) {
+    LaunchedEffect(sources, visit, saved) {
         // What was typed for a source ends with browsing it, however that ended, but not with opening a title or chapter.
-        if (browsed != source) browsed?.let { saved.removeState("browse:$it") }
-        browsed = source
+        if (browsed != visit) browsed?.let { saved.removeState(it) }
+        browsed = visit
     }
     val leave: () -> Unit = {
         if (isCurrent()) when {
             // The link ends where it started, so nothing it agreed to outlives the flow.
             state.linkSourceSelection != null -> navigate(HomeRoute.Library)
-            opened != null -> sources.open(null)
+            opened != null -> sources.open(null, checkNotNull(browsing).visit)
             browsing != null -> sources.browse(null)
             searching -> {
                 sources.pauseSearch()
@@ -467,7 +472,7 @@ private fun Sources(
     backHandler(true, leave)
     when {
         opened != null -> SourceTitleScreen(opened, state, sources, leave)
-        browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
+        browsing != null -> saved.SaveableStateProvider(checkNotNull(visit)) { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
         searching -> saved.SaveableStateProvider("search") { SourceSearchScreen(sources.found.collectAsState().value, state, sources, leave, prefilled, onPrefilledTaken) }
         else -> saved.SaveableStateProvider("list") {
             SourcesScreen(

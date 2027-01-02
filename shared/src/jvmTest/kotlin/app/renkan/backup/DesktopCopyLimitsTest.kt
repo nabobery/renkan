@@ -10,6 +10,7 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ResourceBudget
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
@@ -22,6 +23,24 @@ import kotlin.uuid.Uuid
 /** The desktop's limits admit a copy that reaches them and refuse one just beyond, before anything is written. */
 class DesktopCopyLimitsTest {
     private val limits = DESKTOP_COPY_CAPACITY.limits
+
+    @Test
+    fun streamingEncryptionHasRoomForEveryChunkAtTheDesktopLimit() {
+        assertEquals(256L shl 20, limits.encryptedTotal)
+        assertEquals(2 * (limits.totalBytes + 49 + 4096 * 16), DESKTOP_COPY_CAPACITY.writeBytes)
+    }
+
+    @Test
+    fun legacyCiphertextStillStopsAt64MiBPlusItsTag() = libraryTest { path ->
+        RandomAccessFile(path, "rw").use { file ->
+            file.writeBytes("RNKENC\r\n")
+            file.write(1)
+            file.setLength(21L + (64L shl 20) + 16 + 1)
+        }
+        Files.newInputStream(Path.of(path)).use {
+            assertFailsWith<CopyTooLarge> { RenkanFiles(limits).read(it, RecoverySecret.generate()) }
+        }
+    }
 
     @Test
     fun aLibraryOneRowBeyondTheLimitIsRefusedBeforeAnythingIsWritten() = libraryTest { path ->

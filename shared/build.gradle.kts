@@ -11,11 +11,17 @@ plugins {
 }
 
 val capacityNormalHeap = providers.gradleProperty("renkan.capacityNormalHeap").orNull?.toBooleanStrict() ?: false
+val capacitySqlite = providers.gradleProperty("renkan.capacitySqlite").orNull?.toBooleanStrict() ?: false
 
 extensions.configure<KotlinMultiplatformAndroidComponentsExtension> {
     onVariants { variant ->
         variant.deviceTests.values.forEach { test ->
             if (capacityNormalHeap) test.applicationId.set("app.renkan.shared.capacity")
+            if (capacitySqlite) {
+                val libs = layout.buildDirectory.dir("capacity/jniLibs").get().asFile
+                check(libs.resolve("arm64-v8a/librenkan_cache.so").isFile) { "Run tools/capacity/build-cache.sh android first" }
+                checkNotNull(test.sources.jniLibs).addStaticSourceDirectory(libs.absolutePath)
+            }
             test.manifestPlaceholders.put("testLargeHeap", (!capacityNormalHeap).toString())
         }
     }
@@ -30,6 +36,9 @@ kotlin {
             }
         }
         minSdk = libs.versions.android.minSdk.get().toInt()
+        androidResources {
+            enable = true
+        }
         withHostTest {}
         withDeviceTest {
             instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -122,6 +131,42 @@ kotlin {
     }
 }
 
+// The configuration cache checks this count again on every build, so a cached configuration from a host
+// with another number of processors is not reused.
+abstract class ProcessorCount : ValueSource<Int, ValueSourceParameters.None> {
+    override fun obtain(): Int = Runtime.getRuntime().availableProcessors()
+}
+
+// Test classes run in up to this many JVMs at once, one per processor unless -Prenkan.testForks says otherwise.
+// Gradle's --max-workers caps it too. Each fork keeps Gradle's default test heap.
+val testForks = providers.gradleProperty("renkan.testForks")
+    .map { value ->
+        val forks = value.toIntOrNull()
+        require(forks != null && forks >= 1) { "renkan.testForks must be a whole number of at least 1, not '$value'" }
+        forks
+    }
+    .orElse(providers.of(ProcessorCount::class) {})
+tasks.withType<Test>().configureEach {
+    maxParallelForks = testForks.get()
+}
+
+// One shard of jvmTest: -Prenkan.jvmTestOnly=<file> runs only the classes the file lists, and
+// -Prenkan.jvmTestExcept=<file> every other class. The file names one class per line, relative to the root.
+val jvmTestShard = listOf("renkan.jvmTestOnly", "renkan.jvmTestExcept")
+    .mapNotNull { property -> providers.gradleProperty(property).orNull?.let { property to it } }
+if (jvmTestShard.isNotEmpty()) {
+    require(jvmTestShard.size == 1) { "Pass renkan.jvmTestOnly or renkan.jvmTestExcept, not both" }
+    val (property, path) = jvmTestShard.single()
+    val classes = providers.fileContents(rootProject.layout.projectDirectory.file(path)).asText.get().lines()
+        .map(String::trim).filter { it.isNotEmpty() && !it.startsWith("#") }
+    require(classes.isNotEmpty()) { "$path names no test classes" }
+    tasks.named<Test>("jvmTest") {
+        filter {
+            classes.forEach { if (property == "renkan.jvmTestOnly") includeTestsMatching(it) else excludeTestsMatching(it) }
+        }
+    }
+}
+
 // A local copy of a published catalog index and its independently extracted source IDs, replayed
 // by PinnedCatalogTest on the JVM and the Android host. The files are inputs, so changing them reruns the tests.
 listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
@@ -161,6 +206,20 @@ tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEa
     jvmArgumentProviders.add(ExtensionLibraryArguments(extensionLibraries))
 }
 
+class UpgradeFixtureArguments(@get:Input @get:Optional val path: Provider<String>) : CommandLineArgumentProvider {
+    override fun asArguments() =
+        listOf(path.orNull ?: throw GradleException("Pass -Prenkan.upgradeFixture=<path> to name the library file to write."))
+}
+
+// The frozen version 23 library of LibraryMigrationTest as a file, which the Windows workflow installs Renkan over.
+tasks.register<JavaExec>("writeLibraryUpgradeFixture") {
+    description = "Writes the frozen version 23 library to the new file -Prenkan.upgradeFixture names."
+    val test = kotlin.jvm().compilations.getByName("test")
+    classpath(test.output.allOutputs, test.runtimeDependencyFiles)
+    mainClass = "app.renkan.library.storage.LibraryUpgradeFixtureKt"
+    argumentProviders.add(UpgradeFixtureArguments(providers.gradleProperty("renkan.upgradeFixture")))
+}
+
 providers.gradleProperty("renkan.extensionJars").orNull?.let { path ->
     tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
         systemProperty("renkan.extensionJars", path)
@@ -185,9 +244,10 @@ if (backupReplay.isNotEmpty()) {
 }
 
 // Capacity runs measure a restore or a merge on a generated library, so they happen only when asked for and
-// never stand in for an earlier measurement.
+// never stand in for an earlier measurement. One JVM at a time keeps other test classes off the measured run.
 providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
     tasks.withType<Test>().configureEach {
+        maxParallelForks = 1
         systemProperty("renkan.capacity", capacity)
         listOf("renkan.capacityRuns", "renkan.capacityHeaps", "renkan.capacityOut", "renkan.capacityMergeAllowanceMiB", "renkan.capacityEncrypted")
             .forEach { property ->
@@ -208,10 +268,13 @@ providers.gradleProperty("renkan.realKeychain").orNull?.let { realKeychain ->
     }
 }
 
-if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
+// Measurements run in one JVM so other test classes stay off the measured run.
+if (providers.environmentVariable("RENKAN_CAPACITY_SQLITE").isPresent ||
+    providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
     providers.environmentVariable("RENKAN_EXPORT_SAMPLES").orNull == "1"
 ) {
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+        maxParallelForks = 1
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }
@@ -221,6 +284,7 @@ if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
 if (providers.environmentVariable("RENKAN_AIDOKU_EXPORT_CHAPTERS").isPresent) {
     tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
         maxHeapSize = "1g"
+        maxParallelForks = 1
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }

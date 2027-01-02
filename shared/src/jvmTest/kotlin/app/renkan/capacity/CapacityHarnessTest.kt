@@ -17,6 +17,8 @@ import app.renkan.backup.RestoreFrame
 import app.renkan.backup.RestoreStatus
 import app.renkan.backup.RestoreStep
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.ReadingStateResetException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -25,6 +27,7 @@ import kotlin.io.path.createDirectories
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.awaitCancellation
@@ -104,14 +107,53 @@ class CapacityHarnessTest {
     }
 
     @Test
+    fun missingCacheExtensionFailsAtOpenWithoutWaitingForAListing() = runBlocking {
+        val dir = directory("missing-extension")
+        val cfg = config(Scenario.Restore, dir.resolve("library.db"), chapters = 10)
+            .copy(sqliteExtension = dir.resolve("missing.so").toString(), timeoutMillis = 1)
+        val result = runCapacity(cfg, DesktopProbe(), documents)
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome)
+        assertEquals("SQLiteException", result.reason)
+        assertFalse(result.passed)
+        assertTrue("\"sqliteProfile\":{}" in result.toJsonLine())
+    }
+
+    @Test
+    fun sqliteProfilesOnlyTheRequestedWriteAndItsListing() = runBlocking {
+        val extension = CapacityDesktopChild.sqliteExtension() ?: return@runBlocking
+        for (scenario in listOf(Scenario.Restore, Scenario.Merge)) {
+            val cfg = config(scenario, directory("profile").resolve("library.db"))
+            val result = runCapacity(cfg.copy(sqliteExtension = extension), DesktopProbe(), documents, localChapters)
+            assertReported(result, TimingNames.ImportWrite, TimingNames.FirstListing)
+            val profile = checkNotNull(result.sqliteProfile)
+            for (name in listOf("chapter", "importedChapter")) {
+                val group = profile.statements.getValue(name)
+                assertEquals(cfg.chapters, group.prepares)
+                assertEquals(cfg.chapters * 2, group.steps)
+            }
+            assertTrue(profile.write.count > 2 && profile.listing.count >= 2)
+            assertTrue(profile.write.maxBytes > 0 && profile.listing.maxBytes > 0)
+            val elapsed = profile.beginNanos + profile.commitNanos + profile.otherNanos +
+                profile.statements.values.sumOf { it.prepareNanos + it.stepNanos }
+            assertTrue(profile.otherNanos >= 0)
+            assertEquals(result.timings[TimingNames.ImportWrite], elapsed / 1_000_000)
+            val line = result.toJsonLine()
+            assertTrue("sqliteProfile" in topLevelKeys(line))
+            assertFalse(extension in line)
+        }
+    }
+
+    @Test
     fun aFreshRestoreReportsItsWriteItsListingsAndItsRescan() = runBlocking {
         val database = directory("restore").resolve("library.db")
         val result = runCapacity(config(Scenario.Restore, database), DesktopProbe(), documents)
         assertReported(
             result,
-            TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.PostCommitPublication, TimingNames.FirstListing,
-            TimingNames.BookmarkRelist, TimingNames.Rescan, TimingNames.Reopen, TimingNames.Integrity, TimingNames.ForeignKeys,
+            TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.ReadingPlaceSave, TimingNames.PostCommitPublication,
+            TimingNames.FirstListing, TimingNames.BookmarkRelist, TimingNames.Rescan, TimingNames.Reopen, TimingNames.Integrity,
+            TimingNames.ForeignKeys,
         )
+        assertFalse("sqliteProfile" in topLevelKeys(result.toJsonLine()))
         assertEquals("imported", result.outcome)
         assertEquals(expectedCounts(CapacitySpec(Shape.Uniform, 1_000, 11)), result.expected)
         assertEquals(result.expected, result.found)
@@ -122,8 +164,20 @@ class CapacityHarnessTest {
         // Both requests asked for during the write began inside it, before its commit.
         assertEquals(true, result.checks["saveStartedInWrite"], "the save began outside the write")
         assertEquals(true, result.checks["listingStartedInWrite"], "the listing began outside the write")
+        // The reader's own save waits behind the restore too, and then finds no chapter in the empty library.
+        assertEquals(true, result.checks["placeStartedInWrite"], "the reading-place save began outside the write")
+        assertEquals(true, result.checks["placeFoundNoChapter"], "the reading-place save found a chapter to save")
         assertTrue(result.timings.getValue(TimingNames.PostCommitPublication) > 0, "the listing waited for nothing")
         assertTrue(!result.toJsonLine().contains(database.parent.toString()), "The result names a path")
+    }
+
+    @Test
+    fun onlyTheLibrarysRefusalOfAPlaceWithNoChapterCountsAsExpected() = runBlocking {
+        assertEquals(true, placeSaveOutcome {})
+        assertEquals(false, placeSaveOutcome { throw LibraryStaleStateException("The chapter has no pages.") })
+        assertNull(placeSaveOutcome { throw ReadingStateResetException("The chapter's reading state was started over.") })
+        assertNull(placeSaveOutcome { throw IOException() })
+        assertNull(placeSaveOutcome { throw IllegalStateException() })
     }
 
     @Test
@@ -157,10 +211,12 @@ class CapacityHarnessTest {
         val result = runCapacity(config(Scenario.Merge, directory("merge").resolve("library.db")), DesktopProbe(), documents, localChapters)
         assertReported(
             result,
-            TimingNames.ImportWrite, TimingNames.FirstListing, TimingNames.MixedRescan, TimingNames.ControlRescan,
-            TimingNames.ControlSetup, TimingNames.LocalChapters, TimingNames.Reopen, TimingNames.Integrity,
+            TimingNames.ImportWrite, TimingNames.ReadingPlaceSave, TimingNames.FirstListing, TimingNames.MixedRescan,
+            TimingNames.ControlRescan, TimingNames.ControlSetup, TimingNames.LocalChapters, TimingNames.Reopen, TimingNames.Integrity,
         )
         assertEquals("merged", result.outcome)
+        assertEquals(true, result.checks["placeStartedInWrite"], "the reading-place save began outside the merge's write")
+        assertEquals(true, result.checks["placeSaved"], "the reading-place save didn't store the place")
         assertEquals(100, result.found.localChapters)
         assertEquals(20, result.found.searches)
         assertEquals(result.expected, result.found)

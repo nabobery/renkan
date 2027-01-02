@@ -6,6 +6,7 @@ import app.renkan.library.index.ContainerProblem.TooManyEntries
 import app.renkan.library.index.ContainerProblem.TotalTooLarge
 import app.renkan.library.index.ContainerProblem.UnsafeEntryName
 import app.renkan.library.index.TestImages.png
+import app.renkan.testing.Gate
 import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.IOException
@@ -16,10 +17,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -31,6 +34,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 /** Indexes folders that a document provider lists, as Android document trees are. */
@@ -175,13 +179,15 @@ class DocumentFolderIndexTest {
         assertTrue(read.get() <= 250_000 + 64 * 1024, "read ${read.get()} bytes")
     }
 
-    /** Lists [count] pages, or without end when null, counting the children it produced. */
-    private class EndlessFolder(private val count: Int?, val produced: AtomicInteger = AtomicInteger()) : ChapterFolder {
+    /** Lists [count] pages, or without end when null, counting the children it produced and completing [reached] at the [reachedAt]th. */
+    private class EndlessFolder(private val count: Int?, val produced: AtomicInteger = AtomicInteger(), private val reachedAt: Int = 0) : ChapterFolder {
+        val reached = CompletableDeferred<Unit>()
+
         override fun list(calls: BlockingCalls, visit: (FolderFile) -> Boolean) {
             var index = 0
             while (count == null || index < count) {
                 index++
-                produced.incrementAndGet()
+                if (produced.incrementAndGet() == reachedAt) reached.complete(Unit)
                 if (!visit(FolderFile("$index.png", "$index", isDirectory = false, byteCount = 10))) return
             }
         }
@@ -203,7 +209,7 @@ class DocumentFolderIndexTest {
 
     @Test
     fun cancellingEndsAListingThatDoesNotStop(): Unit = runBlocking {
-        val folder = EndlessFolder(count = null)
+        val folder = EndlessFolder(count = null, reachedAt = 1_000)
 
         supervisorScope {
             val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -211,7 +217,8 @@ class DocumentFolderIndexTest {
             }
             val cause = job.cause()
             job.start()
-            while (folder.produced.get() < 1_000) Thread.sleep(1)
+            val reached = withTimeoutOrNull(5_000) { select { folder.reached.onAwait { true }; job.onJoin { false } } }
+            assertEquals(true, reached, "The listing ended or stalled after ${folder.produced.get()} children, before the 1,000th.")
             val producedBeforeCancelling = folder.produced.get()
             job.cancel()
             assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the listing should end")
@@ -224,16 +231,16 @@ class DocumentFolderIndexTest {
     @Test
     fun cancellingEndsAProviderCallThatHasNotReturnedAndClosesWhatItReturnsLate(): Unit = runBlocking {
         val waiting = CountDownLatch(1)
-        val cancelled = CountDownLatch(1)
+        val cancelled = Gate("cancelling the provider call")
         val closed = CountDownLatch(1)
         val folder = object : ChapterFolder {
             override fun list(calls: BlockingCalls, visit: (FolderFile) -> Boolean) {
                 visit(FolderFile("1.png", "a", isDirectory = false, byteCount = 10))
             }
 
-            override fun open(file: FolderFile, calls: BlockingCalls): InputStream = calls.run(cancel = { cancelled.countDown() }) {
+            override fun open(file: FolderFile, calls: BlockingCalls): InputStream = calls.run(cancel = { cancelled.open() }) {
                 waiting.countDown()
-                cancelled.await(10, SECONDS)
+                cancelled.pass(10.seconds)
                 // A provider that returns its descriptor anyway after being cancelled.
                 object : ByteArrayInputStream(ByteArray(10)), Closeable {
                     override fun close() = closed.countDown()
@@ -250,6 +257,7 @@ class DocumentFolderIndexTest {
             assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the call should end while the provider waits")
             assertIs<CancellationException>(withTimeout(5_000) { cause.await() })
             assertTrue(closed.await(5, SECONDS), "what the provider returned late should be closed")
+            cancelled.open()
         }
     }
 

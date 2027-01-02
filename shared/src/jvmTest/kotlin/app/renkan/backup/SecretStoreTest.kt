@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -213,6 +214,30 @@ class SecretStoreTest {
         keys.failing = true
         assertNull(keys.loadOrNull(name))
         keys.forget(name)
+    }
+
+    @Test
+    fun aVisibleRecordStillNeedsDirectorySyncBeforeRemoval() {
+        val directory = Files.createTempDirectory("removals")
+        val file = directory.resolve("names")
+        try {
+            var canSync = false
+            var syncs = 0
+            val removals = SecretRemovals(MemorySecretStore(), file) { parent ->
+                assertEquals(directory, parent)
+                assertEquals(listOf(name), Files.readAllLines(file))
+                syncs++
+                if (!canSync) throw IOException()
+            }
+            assertFalse(removals.record(name))
+            assertFalse(removals.record(name))
+            canSync = true
+            assertTrue(removals.record(name))
+            assertEquals(3, syncs)
+        } finally {
+            Files.deleteIfExists(file)
+            Files.deleteIfExists(directory)
+        }
     }
 
     @Test

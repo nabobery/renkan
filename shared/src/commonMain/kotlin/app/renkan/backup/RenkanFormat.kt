@@ -9,10 +9,6 @@ import kotlin.uuid.Uuid
 internal data class ScheduledRun(val schedule: Uuid, val number: Long)
 internal data class CopyHeader(val id: Uuid, val createdAtMillis: Long, val run: ScheduledRun? = null)
 internal data class RenkanCopy(val header: CopyHeader, val rows: List<BackupRow>)
-/**
- * [encryptedBytes], when set, limits the plain bytes of an encrypted copy below [totalBytes], because an encrypted copy
- * is held in memory while its tag is checked.
- */
 internal data class CopyLimits(val totalBytes: Long, val recordBytes: Int, val snapshot: SnapshotLimits, val encryptedBytes: Long? = null) {
     init {
         require(totalBytes >= 0 && recordBytes >= 0 && (encryptedBytes == null || encryptedBytes >= 0))

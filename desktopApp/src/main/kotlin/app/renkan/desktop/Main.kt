@@ -26,6 +26,7 @@ import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
+import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.OfflineStore
 import app.renkan.library.quitDesktopLibrary
 import app.renkan.library.runDesktopLibrary
@@ -37,6 +38,7 @@ import app.renkan.ui.ChapterDropTarget
 import app.renkan.ui.DesktopWindows
 import app.renkan.ui.LibraryWindows
 import app.renkan.ui.RenkanApp
+import app.renkan.ui.readerWindowOpen
 import java.awt.Desktop
 import java.awt.EventQueue
 import java.awt.GraphicsEnvironment
@@ -94,7 +96,7 @@ private fun openLibrary(data: Path) {
         ),
         onEditionRemoved = { downloads.queue?.editionRemoved(it) },
         beforeReading = { backups.current()::end },
-        downloads = downloads.readerRequests,
+        offline = OfflineChapters(store),
         offlineStore = store,
         multipleReaders = true,
     )
@@ -158,6 +160,7 @@ private fun openLibrary(data: Path) {
                     exports = exports,
                     downloads = downloads.controller.collectAsState().value,
                     libraryQuestions = false,
+                    readerWindowOpen = windows.readerWindowOpen(),
                 )
             }
         }

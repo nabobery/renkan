@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sign_in_done">Done</string>
+    <string name="sign_in_cancel">Cancel</string>
+    <string name="sign_in_other_site">Other site</string>
+</resources>
