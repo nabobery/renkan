@@ -747,6 +747,8 @@ struct ScanInput {
     std::vector<BYTE> sid;
     Types types;
     std::vector<relay::Target> targets;
+    // What the scan found against the helper, as it found it, which the launcher keeps however its wait ends.
+    relay::FoundSoFar found;
 };
 
 Handle duplicated(HANDLE source) {
@@ -807,11 +809,13 @@ CanaryResult canaryCheck(HANDLE process, const std::vector<relay::Target>& targe
 // Checks the helper's token, each of its threads, its handle table and, when there are any, the canaries from
 // outside. The scan's pipe ends are duplicates of the launcher's own handles to the helper's ends of its pipes, the
 // only pipes it may hold.
-Scan scan(const ScanInput& input) {
+Scan scan(ScanInput& input) {
     // A helper that ends cuts the stall short, so the scan's copies of the helper's pipe ends close soon after it.
     if (input.stallMillis) WaitForSingleObject(input.process.get(), input.stallMillis);
     Scan found;
     auto refuse = [&](const string& why) {
+        if (why.empty()) return;
+        input.found.refuse(why);
         if (found.refused.empty()) found.refused = why;
     };
     auto unseen = [&](const string& why) {
@@ -951,27 +955,24 @@ Scan scanWithin(HANDLE process, DWORD pid, PSID sid, Types types, HANDLE control
     DWORD which = WaitForMultipleObjects(3, waits, FALSE, DWORD(std::chrono::milliseconds(scanLimit).count()));
     DWORD waitError = which == WAIT_FAILED ? GetLastError() : 0;
     bool ready = result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    switch (relay::scanWait(which == WAIT_OBJECT_0 + 1, which == WAIT_OBJECT_0 + 2, ready)) {
-    case relay::ScanWait::RenkanGone:
-        found.parentGone = true;
-        found.refused = "scan interrupted";
-        return found;
-    case relay::ScanWait::HelperEnded:
-        // The launcher ends the helper and Renkan's output now, not once the scan would.
-        found.unseen = "helper ended during the scan";
-        return found;
-    case relay::ScanWait::Failed:
-        found.refused = which == WAIT_TIMEOUT ? "scan timeout" : "scan wait " + std::to_string(waitError);
-        return found;
-    case relay::ScanWait::Finished:
-        break;
+    auto wait = relay::scanWait(which == WAIT_OBJECT_0 + 1, which == WAIT_OBJECT_0 + 2, ready);
+    string thrown;
+    if (wait == relay::ScanWait::Finished) {
+        try {
+            return result.get();
+        } catch (const std::exception& error) {
+            thrown = *error.what() ? error.what() : "failed";
+        }
     }
-    try {
-        return result.get();
-    } catch (const std::exception& error) {
-        found.unseen = string("scan ") + error.what();
-        return found;
+    // The launcher ends the helper and Renkan's output now, not once the scan would, and keeps what it found.
+    auto kept = relay::keep(wait, input->found, thrown);
+    found.refused = kept.refused;
+    found.unseen = kept.unseen;
+    found.parentGone = kept.parentGone;
+    if (wait == relay::ScanWait::Failed && which != WAIT_TIMEOUT && found.refused == "scan timeout") {
+        found.refused = "scan wait " + std::to_string(waitError);
     }
+    return found;
 }
 
 // How long tests ask each scan to wait before it looks, at most a minute. Only the test build, compiled with

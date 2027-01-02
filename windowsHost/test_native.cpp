@@ -487,6 +487,39 @@ bool scanWaitChecks() {
     expect(relay::scanWait(false, true, false), ScanWait::HelperEnded, "of a scan the helper ended during");
     expect(relay::scanWait(true, false, true), ScanWait::RenkanGone, "of a scan Renkan died during");
     expect(relay::scanWait(false, false, false), ScanWait::Failed, "of a scan past its deadline");
+
+    auto keep = [&](ScanWait wait, const std::string& found, const std::string& thrown, const std::string& refused,
+                    const std::string& unseen, bool finished, const char* what) {
+        relay::FoundSoFar soFar;
+        if (!found.empty()) soFar.refuse(found);
+        auto kept = relay::keep(wait, soFar, thrown);
+        if (kept.refused != refused || kept.unseen != unseen || kept.finished != finished) {
+            std::cerr << "Scan kept " << what << ": got \"" << kept.refused << "\" \"" << kept.unseen << "\" "
+                      << kept.finished << "\n";
+            passed = false;
+        }
+    };
+    keep(ScanWait::Finished, "", "", "", "", true, "of a scan that finished");
+    keep(ScanWait::HelperEnded, "registry handles", "", "registry handles", "helper ended during the scan", false,
+         "of a scan that found something and was still looking as the helper ended");
+    keep(ScanWait::HelperEnded, "", "", "", "helper ended during the scan", false, "of a scan the helper ended during");
+    keep(ScanWait::Finished, "capable tokens", "handle table", "capable tokens", "scan handle table", false,
+         "of a scan that found something and then threw");
+    keep(ScanWait::Failed, "", "", "scan timeout", "", false, "of a scan past its deadline");
+    keep(ScanWait::Failed, "pipes or sockets", "", "pipes or sockets", "", false, "of a scan that found something and then ran past its deadline");
+    keep(ScanWait::RenkanGone, "", "", "scan interrupted", "", false, "of a scan Renkan died during");
+
+    relay::Findings lost;
+    lost.scanned("", "", false, false);
+    relay::FoundSoFar late;
+    late.refuse("registry handles");
+    auto kept = relay::keep(ScanWait::HelperEnded, late, "");
+    lost.scanned(kept.refused, kept.unseen, kept.parentGone, true);
+    lost.ended(1000, 1000, 1000, true);
+    if (lost.verdict() != "fail registry handles") {
+        std::cerr << "Scan kept: a violation found before the helper ended was lost: " << lost.verdict() << "\n";
+        passed = false;
+    }
     return passed;
 }
 

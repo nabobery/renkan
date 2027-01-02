@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -80,6 +81,54 @@ inline ScanWait scanWait(bool parentGone, bool helperEnded, bool ready) {
     if (ready) return ScanWait::Finished;
     if (helperEnded) return ScanWait::HelperEnded;
     return ScanWait::Failed;
+}
+
+// What one scan found against the helper so far, kept as it finds it, so the launcher has it however its wait ends.
+class FoundSoFar {
+public:
+    void refuse(const std::string& why) {
+        std::lock_guard<std::mutex> hold(lock);
+        if (found.empty()) found = why;
+    }
+
+    std::string refused() const {
+        std::lock_guard<std::mutex> hold(lock);
+        return found;
+    }
+
+private:
+    mutable std::mutex lock;
+    std::string found;
+};
+
+// What the launcher keeps of one scan. finished means it has the scan's own result, whose counts it reports. A scan
+// that did not return its result, because the helper ended, it threw or it ran past its deadline, still fails the
+// helper with what it had found against it by then.
+struct Kept {
+    std::string refused, unseen;
+    bool parentGone = false, finished = false;
+};
+
+inline Kept keep(ScanWait wait, const FoundSoFar& soFar, const std::string& thrown) {
+    Kept kept;
+    kept.refused = soFar.refused();
+    switch (wait) {
+    case ScanWait::RenkanGone:
+        kept.parentGone = true;
+        kept.refused = "scan interrupted";
+        break;
+    case ScanWait::HelperEnded:
+        kept.unseen = "helper ended during the scan";
+        break;
+    case ScanWait::Failed:
+        if (kept.refused.empty()) kept.refused = "scan timeout";
+        break;
+    case ScanWait::Finished:
+        if (thrown.empty()) kept.finished = true;
+        else kept.unseen = "scan " + thrown;
+        break;
+    }
+    return kept;
 }
 
 // What the launcher found on one helper: the first check that failed, the first that could not be decided, and how
