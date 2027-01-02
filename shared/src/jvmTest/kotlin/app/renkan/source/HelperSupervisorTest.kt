@@ -1,5 +1,8 @@
 package app.renkan.source
 
+import app.renkan.activation.TrialAnswer
+import app.renkan.activation.TrialOutcome
+import app.renkan.activation.TrialReport
 import app.renkan.catalog.SourceId
 import java.io.ByteArrayInputStream
 import java.io.EOFException
@@ -503,6 +506,54 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
     }
 
     @Test
+    fun aTrialIsAnsweredWithWhatItsCodeCreatedAndItsWatchdogEndsWithTheAnswer() = test {
+        val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
+        val line = guest.trial(TestCode.jar())
+        val answer = withContext(Dispatchers.IO) { line.use { FramedInput(it.input).readAtMost(TrialAnswer.MAX_BYTES) } }
+        assertEquals(TrialReport(TrialOutcome.Started(listOf(ScriptedHelper.TRIAL_SOURCE))), TrialAnswer.decode(answer))
+        until { guest.watcher(0) == null }
+        assertFalse(guest.died)
+        guest.end()
+        assertEndedAndGone(guest)
+    }
+
+    @Test
+    fun aTrialWithoutAnAnswerIsEndedAtTheTrialLimitWellBeforeACalls() = test {
+        val supervisor = HelperSupervisor(Scripted("silent"), limits.copy(trial = 300.milliseconds))
+        val guest = supervisor.started(open = false)
+        val started = TimeSource.Monotonic.markNow()
+        guest.trial(TestCode.jar())
+        assertEndedAndGone(guest)
+        assertTrue(started.elapsedNow() < limits.call)
+        val cause = assertIs<HelperProtocolException>(guest.endedBecause)
+        assertEquals("The trial had no whole answer within 300ms.", cause.message)
+        assertNull(supervisor.unconfirmedHelper)
+    }
+
+    @Test
+    fun aTrialWokenByItsEpochEndingAlreadySeesWhyItEnded() = test {
+        val guest = HelperSupervisor(Scripted("trial-early"), limits.copy(trial = 300.milliseconds)).started(open = false)
+        // Unconfined resumes the waiter inside the epoch's own completion, before the rest of the ending runs.
+        val seen = async(Dispatchers.Unconfined) {
+            assertFailsWith<IOException> { guest.awaitAnsweredWhole() }
+            guest.endedBecause
+        }
+        // More code than any pipe holds, which this helper never reads, so only the trial limit ends the epoch.
+        guest.trial(TestCode.jar("large" to ByteArray(4 shl 20))).close()
+        assertIs<HelperDeadlineException>(seen.await())
+        assertEndedAndGone(guest)
+    }
+
+    @Test
+    fun aTrialCodeAHelperWouldRefuseIsNeverSent() = test {
+        val guest = HelperSupervisor(Scripted("echo"), limits).started(open = false)
+        val tooMany = TestCode.jar(*Array(HelperCode.MAX_ENTRIES) { "r/$it" to ByteArray(0) })
+        assertEquals(SourceProblem.TooLarge, assertFailsWith<SourceFailure> { guest.trial(tooMany) }.problem)
+        assertEquals(0, guest.usage.queuedRequestBytes)
+        assertFalse(guest.died)
+    }
+
+    @Test
     fun theWatchdogEndsAHelperThatIgnoresEverything() = test {
         val supervisor = HelperSupervisor(Scripted("silent"), limits.copy(call = 300.milliseconds))
         val guest = supervisor.started()
@@ -587,6 +638,64 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         assertEquals(process.pid, supervisor.unconfirmedHelper)
         assertEquals(SourceProblem.Unavailable, assertFailsWith<SourceFailure> { supervisor.started() }.problem)
         assertEquals(1, launched.get())
+    }
+
+    /** A helper that is no process, whose trusted side gives its verdict only once [release]d or its time ran out. */
+    private class Judged(private val process: FakeProcess = FakeProcess(confirms = true)) : HelperProcess by process {
+        private val released = CountDownLatch(1)
+
+        /** Completes with the limit the supervisor gave its wait for the verdict, and when it began waiting. */
+        val asked = CompletableDeferred<Pair<Duration, TimeSource.Monotonic.ValueTimeMark>>()
+
+        fun release() = released.countDown()
+
+        override fun awaitVerdict(timeout: Duration): HelperVerdict {
+            asked.complete(timeout to TimeSource.Monotonic.markNow())
+            return if (released.await(timeout.inWholeMilliseconds, java.util.concurrent.TimeUnit.MILLISECONDS)) HelperVerdict(HelperVerdict.PASS, 0) else HelperVerdict.NONE
+        }
+    }
+
+    @Test
+    fun theNextHelperStartsOnlyOnceThePreviousOnesVerdictCame() = test {
+        val first = Judged()
+        val launched = AtomicInteger()
+        val supervisor = HelperSupervisor({ if (launched.incrementAndGet() == 1) first else FakeProcess(confirms = true) }, limits)
+        val guest = supervisor.started()
+        guest.end()
+        assertTrue(guest.awaitExit())
+        first.asked.await()
+        val next = async { supervisor.started() }
+        // Its launcher may still hold what the next one needs, so nothing starts meanwhile.
+        delay(200)
+        assertEquals(1, launched.get())
+        first.release()
+        next.await()
+        assertEquals(2, launched.get())
+        assertEquals(HelperVerdict(HelperVerdict.PASS, 0), guest.awaitVerdict())
+    }
+
+    @Test
+    fun aVerdictThatNeverComesHoldsUpTheNextHelperOnlyForItsLimit() = test {
+        val first = Judged()
+        val launched = AtomicInteger()
+        val supervisor = HelperSupervisor({ if (launched.incrementAndGet() == 1) first else FakeProcess(confirms = true) }, limits.copy(verdict = 300.milliseconds))
+        val guest = supervisor.started()
+        guest.end()
+        // Its helper keeps its output open until killed, so ending it took the graceful end's limit first.
+        val (limit, waiting) = first.asked.await()
+        assertEquals(300.milliseconds, limit)
+        supervisor.started()
+        assertTrue(waiting.elapsedNow() >= 300.milliseconds)
+        assertEquals(2, launched.get())
+        assertEquals(HelperVerdict.NONE, guest.awaitVerdict())
+    }
+
+    @Test
+    fun aHelperWhoseEndWasNotConfirmedHasNoVerdict() = test {
+        val supervisor = HelperSupervisor({ Judged(FakeProcess(confirms = false)).apply { release() } }, limits.copy(gracefulEnd = 100.milliseconds, exitConfirm = 100.milliseconds))
+        val guest = supervisor.started()
+        guest.end()
+        assertEquals(HelperVerdict.NONE, guest.awaitVerdict())
     }
 
     @Test

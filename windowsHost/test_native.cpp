@@ -2,6 +2,7 @@
 #include "probe/trace.h"
 #include "ac_access.h"
 #include "probe/frame.h"
+#include "relay.h"
 #include <iostream>
 
 namespace {
@@ -357,6 +358,171 @@ bool gateChecks() {
     return passed;
 }
 
+
+bool relayChecks() {
+    bool passed = true;
+    auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cerr << "Relay: " << what << "\n";
+            passed = false;
+        }
+    };
+    constexpr auto unread = relay::unreadPipeBytes;
+    expect(relay::withinRunningBound(1000 + unread, 1000), "bytes the pipe may hold must pass while the helper runs");
+    expect(!relay::withinRunningBound(1001 + unread, 1000), "a write beyond the pipe's buffer must fail");
+    expect(relay::settle(1000, 1000) == relay::Accounting::Exact, "relayed bytes must not count as stored");
+    expect(relay::settle(1001, 1000) == relay::Accounting::Stored, "one byte beyond the relayed ones must count as stored");
+    expect(relay::settle(999, 1000) == relay::Accounting::Inconclusive, "fewer written than relayed must not pass");
+    expect(relay::deliveredAll(true, 1000, 1000), "bytes that all reached Renkan must count as delivered");
+    expect(!relay::deliveredAll(true, 1000, 999), "a byte that never reached Renkan must not count as delivered");
+    expect(!relay::deliveredAll(false, 1000, 1000), "output not read to its end must not count as delivered");
+    expect(relay::startedBefore(999, 1000), "a parent that started first must be taken");
+    expect(!relay::startedBefore(1000, 1000), "a parent that started in the launcher's tick must be refused");
+    expect(!relay::startedBefore(1001, 1000), "a parent that started after the launcher must be refused");
+    expect(relay::verdict("", "") == "pass" && relay::verdictStatus("", "") == 0, "a helper every check passed must pass");
+    expect(relay::verdict("", "storage accounting") == "inconclusive storage accounting" &&
+           relay::verdictStatus("", "storage accounting") == 4, "an undecided check must not pass");
+    expect(relay::verdict("folder changed", "storage accounting") == "fail folder changed" &&
+           relay::verdictStatus("folder changed", "storage accounting") == 2, "a failed check must fail whatever else held");
+    expect(safeAcChild(true, true, true, false), "an AC child that only inherits must be safe");
+    expect(!safeAcChild(false, true, true, false), "an AC child with a list of its own must be unsafe");
+    expect(!safeAcChild(true, false, true, false) && !safeAcChild(true, true, false, false),
+           "an AC child without full access for SYSTEM and the user must be unsafe");
+    expect(!safeAcChild(true, true, true, true), "an AC child that grants the container must be unsafe");
+
+    std::vector<relay::Target> targets;
+    expect(relay::parseTargets(L"file:C:\\a b\\db|hkcu:Software\\Renkan-test", targets) && targets.size() == 2 &&
+           !targets[0].registry && targets[0].path == L"C:\\a b\\db" && targets[1].registry &&
+           targets[1].path == L"Software\\Renkan-test", "targets must keep their kinds and paths");
+    expect(relay::parseTargets(L"", targets) && targets.empty(), "no targets must be no list");
+    for (auto text : {L"file:", L"hklm:Software", L"file:a||file:b", L"file:a|", L"C:\\db"}) {
+        expect(!relay::parseTargets(text, targets), "accepted a malformed target list");
+    }
+    std::wstring many;
+    for (size_t i = 0; i <= relay::maxTargets; ++i) many += (i ? L"|" : L"") + std::wstring(L"file:x");
+    expect(!relay::parseTargets(many, targets), "accepted more targets than allowed");
+
+    std::vector<relay::Entry> before{{L"a", 1, 2, 16}, {L"a\\b", 3, 4, 32}};
+    expect(relay::changes(before, {before[1], before[0]}).empty(), "the order of a listing must not count as a change");
+    auto grown = before;
+    grown.push_back({L"c", 0, 0, 32});
+    expect(relay::changes(before, grown) == std::vector<std::wstring>{L"c"}, "missed an added entry");
+    expect(relay::changes(grown, before) == std::vector<std::wstring>{L"c"}, "missed a removed entry");
+    auto written = before;
+    written[1].written = 5;
+    expect(relay::changes(before, written) == std::vector<std::wstring>{L"a\\b"}, "missed a changed entry");
+    return passed;
+}
+
+// How the launcher judges a helper from its scans and its relay's counts once it ended.
+bool findingsChecks() {
+    bool passed = true;
+    auto expect = [&](const relay::Findings& found, const std::string& verdict, int status, const char* what) {
+        if (found.verdict() != verdict || found.status() != status) {
+            std::cerr << "Findings " << what << ": expected \"" << verdict << "\" " << status << ", got \"" << found.verdict()
+                      << "\" " << found.status() << "\n";
+            passed = false;
+        }
+    };
+    relay::Findings whole;
+    whole.scanned("", "", false, false);
+    whole.ended(1000, 1000, 1000, true);
+    expect(whole, "pass", 0, "of a helper read to its end");
+
+    relay::Findings unread;
+    unread.scanned("", "", false, false);
+    unread.ended(1000, 1000, 1000, false);
+    expect(unread, "inconclusive output delivery", 4, "of a final read that failed with matching counts");
+
+    relay::Findings interrupted;
+    interrupted.scanned("", "", false, false);
+    interrupted.scanned("scan interrupted", "", true, false);
+    interrupted.ended(1000, 1000, 1000, true);
+    expect(interrupted, "fail scan interrupted", 2, "of Renkan dying during a later scan");
+    if (interrupted.scans != 1) {
+        std::cerr << "Findings: an interrupted scan counted as finished\n";
+        passed = false;
+    }
+
+    relay::Findings stored;
+    stored.scanned("", "", false, false);
+    stored.ended(1001, 1000, 999, false);
+    expect(stored, "fail storage write", 2, "of a write to storage whatever the delivery");
+
+    relay::Findings unseen;
+    unseen.scanned("", "no threads", false, false);
+    unseen.ended(1000, 1000, 1000, true);
+    expect(unseen, "fail no threads", 2, "of a running helper a scan could not see");
+
+    relay::Findings ending;
+    ending.scanned("", "", false, false);
+    ending.scanned("", "no threads", false, true);
+    ending.ended(1000, 1000, 1000, true);
+    expect(ending, "pass", 0, "of a helper that ended during a later scan");
+    if (ending.scans != 1) {
+        std::cerr << "Findings: a scan the helper ended during counted as finished\n";
+        passed = false;
+    }
+
+    relay::Findings caught;
+    caught.scanned("", "", false, false);
+    caught.scanned("registry handles", "no threads", false, true);
+    caught.ended(1000, 1000, 1000, true);
+    expect(caught, "fail registry handles", 2, "of what a scan found on a helper that then ended");
+    return passed;
+}
+
+// How the launcher reads its wait for a scan, whatever ended the wait first.
+bool scanWaitChecks() {
+    bool passed = true;
+    auto expect = [&](relay::ScanWait actual, relay::ScanWait expected, const char* what) {
+        if (actual != expected) {
+            std::cerr << "Scan wait " << what << ": expected " << int(expected) << ", got " << int(actual) << "\n";
+            passed = false;
+        }
+    };
+    using relay::ScanWait;
+    expect(relay::scanWait(false, false, true), ScanWait::Finished, "of a scan that finished");
+    expect(relay::scanWait(false, true, true), ScanWait::Finished, "of a scan that finished as the helper ended");
+    expect(relay::scanWait(false, true, false), ScanWait::HelperEnded, "of a scan the helper ended during");
+    expect(relay::scanWait(true, false, true), ScanWait::RenkanGone, "of a scan Renkan died during");
+    expect(relay::scanWait(false, false, false), ScanWait::Failed, "of a scan past its deadline");
+
+    auto keep = [&](ScanWait wait, const std::string& found, const std::string& thrown, const std::string& refused,
+                    const std::string& unseen, bool finished, const char* what) {
+        relay::FoundSoFar soFar;
+        if (!found.empty()) soFar.refuse(found);
+        auto kept = relay::keep(wait, soFar, thrown);
+        if (kept.refused != refused || kept.unseen != unseen || kept.finished != finished) {
+            std::cerr << "Scan kept " << what << ": got \"" << kept.refused << "\" \"" << kept.unseen << "\" "
+                      << kept.finished << "\n";
+            passed = false;
+        }
+    };
+    keep(ScanWait::Finished, "", "", "", "", true, "of a scan that finished");
+    keep(ScanWait::HelperEnded, "registry handles", "", "registry handles", "helper ended during the scan", false,
+         "of a scan that found something and was still looking as the helper ended");
+    keep(ScanWait::HelperEnded, "", "", "", "helper ended during the scan", false, "of a scan the helper ended during");
+    keep(ScanWait::Finished, "capable tokens", "handle table", "capable tokens", "scan handle table", false,
+         "of a scan that found something and then threw");
+    keep(ScanWait::Failed, "", "", "scan timeout", "", false, "of a scan past its deadline");
+    keep(ScanWait::Failed, "pipes or sockets", "", "pipes or sockets", "", false, "of a scan that found something and then ran past its deadline");
+    keep(ScanWait::RenkanGone, "", "", "scan interrupted", "", false, "of a scan Renkan died during");
+
+    relay::Findings lost;
+    lost.scanned("", "", false, false);
+    relay::FoundSoFar late;
+    late.refuse("registry handles");
+    auto kept = relay::keep(ScanWait::HelperEnded, late, "");
+    lost.scanned(kept.refused, kept.unseen, kept.parentGone, true);
+    lost.ended(1000, 1000, 1000, true);
+    if (lost.verdict() != "fail registry handles") {
+        std::cerr << "Scan kept: a violation found before the helper ended was lost: " << lost.verdict() << "\n";
+        passed = false;
+    }
+    return passed;
+}
+
 }  // namespace
 
 int main() {
@@ -397,6 +563,9 @@ int main() {
     passed = queryChecks() && passed;
     passed = liveChecks() && passed;
     passed = gateChecks() && passed;
+    passed = relayChecks() && passed;
+    passed = findingsChecks() && passed;
+    passed = scanWaitChecks() && passed;
     PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY strict{};
     strict.RaiseExceptionOnInvalidHandleReference = strict.HandleExceptionsPermanentlyEnabled = 1;
     if (!SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &strict, sizeof(strict))) {
@@ -417,6 +586,6 @@ int main() {
         }
     }
     if (!passed) return 1;
-    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan and lowering gate\n";
+    std::cout << "PASS AC trustee checks, single-write bootstrap frame, handle scan, lowering gate, helper relay rules, helper findings and AC child rules\n";
     return 0;
 }

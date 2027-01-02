@@ -52,6 +52,20 @@ kotlin {
         compilerOptions {
             jvmTarget = JvmTarget.JVM_21
         }
+        // The opt-in Windows integration test. It drives the real helper chain under the launcher's confinement
+        // with a hostile fixture, so it runs only on Windows and only when asked; see the windowsTest task.
+        val main = compilations.getByName("main")
+        val test = compilations.getByName("test")
+        compilations.create("windowsTest") {
+            associateWith(main)
+            associateWith(test)
+            defaultSourceSet.dependencies {
+                implementation(libs.kotlin.test)
+                implementation(libs.kotlin.junit)
+                implementation(libs.kotlinx.coroutines.core)
+                implementation(libs.okhttp)
+            }
+        }
     }
 
     listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
@@ -62,6 +76,11 @@ kotlin {
     }
 
     applyDefaultHierarchyTemplate()
+
+    compilerOptions {
+        // The extension library's page type is Android's own class there and a stand-in on the desktop.
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
 
     sourceSets {
         // Tests that open the bundled SQLite library. The Android host test JVM cannot load its
@@ -78,6 +97,8 @@ kotlin {
             dependencies {
                 implementation(libs.commons.compress)
                 implementation(libs.okhttp)
+                // The extension library's models name its JSON type.
+                implementation(libs.kotlinx.serialization.json)
             }
         }
         jvmMain.get().dependsOn(jvmAndAndroidMain)
@@ -109,11 +130,10 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.annotation)
             implementation(libs.androidx.webkit)
-            // Extensions find these libraries and OkHttp from jvmAndAndroidMain in the app.
+            // Extensions find these libraries, and OkHttp and JSON from jvmAndAndroidMain, in the app.
             implementation(libs.jsoup)
             implementation(libs.okhttp.brotli)
             implementation(libs.okhttp.zstd)
-            implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.serialization.json.okio)
         }
         commonTest.dependencies {
@@ -131,6 +151,72 @@ kotlin {
     }
 }
 
+/**
+ * The desktop helper's one JAR: the classes its host needs of this module and the libraries extensions are
+ * built against, and nothing that reaches storage, the UI or native code. ADR 0057 lists what it holds.
+ */
+abstract class HelperJar : Jar() {
+    @get:Inject
+    abstract val archives: ArchiveOperations
+
+    @get:Classpath
+    abstract val libraries: ConfigurableFileCollection
+}
+
+val windowsHelperJar = tasks.register<HelperJar>("windowsHelperJar") {
+    description = "Builds the desktop helper's classes, which the Windows launcher copies into each helper's runtime."
+    archiveFileName.set("helper.jar")
+    destinationDirectory.set(rootProject.layout.buildDirectory.dir("windowsHost"))
+    from(kotlin.jvm().compilations.getByName("main").output.classesDirs) {
+        include(
+            "app/renkan/source/**", "app/renkan/activation/**", "app/renkan/catalog/**", "app/renkan/library/storage/SiteOrigin*",
+            "eu/**", "uy/**", "androidx/preference/**", "META-INF/*.kotlin_module",
+        )
+    }
+    libraries.from(
+        configurations.named("jvmRuntimeClasspath").flatMap { it.incoming.artifacts.resolvedArtifacts }.map { artifacts ->
+            val modules = setOf("kotlin-stdlib", "kotlinx-coroutines-core-jvm", "okhttp-jvm", "okio-jvm", "kotlinx-serialization-core-jvm", "kotlinx-serialization-json-jvm")
+            val found = artifacts.filter { (it.id.componentIdentifier as? ModuleComponentIdentifier)?.module in modules }
+            check(found.mapNotNull { (it.id.componentIdentifier as? ModuleComponentIdentifier)?.module }.toSet() == modules) { "The helper's libraries changed: ${found.map { it.file.name }}" }
+            found.map { it.file }
+        },
+    )
+    from(libraries.elements.map { jars -> jars.map { archives.zipTree(it.asFile) } }) {
+        exclude("module-info.class", "META-INF/versions/**", "META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA")
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+/**
+ * Builds the helper's JAR, which the launcher copies into each helper's runtime, before the Windows integration test
+ * and names it to that test. Only that test runs the helper host, and always confined.
+ */
+class HelperJarArgument(@get:InputFile @get:PathSensitive(PathSensitivity.NONE) val jar: Provider<RegularFile>) : CommandLineArgumentProvider {
+    override fun asArguments() = listOf("-Drenkan.helperJar=${jar.get().asFile.absolutePath}")
+}
+
+// Runs the Windows integration test with -Prenkan.windowsTest=true on Windows, after windowsHost\build.cmd built the
+// launcher and the helper's runtime. It uses a disposable library and package store and plants its own canaries.
+val windowsIntegration = providers.gradleProperty("renkan.windowsTest").map { it.toBooleanStrict() }.orElse(false)
+tasks.register<Test>("windowsTest") {
+    description = "Drives the confined Windows helper with a hostile fixture. Opt in with -Prenkan.windowsTest=true on Windows."
+    group = "verification"
+    val compilation = kotlin.jvm().compilations.getByName("windowsTest")
+    testClassesDirs = compilation.output.classesDirs
+    classpath = compilation.output.allOutputs + files(compilation.runtimeDependencyFiles)
+    useJUnit()
+    // The launcher holds an exclusive lock beside it and recovers every session it finds when it starts, so helpers
+    // from one launcher start one at a time and the test's classes share one JVM.
+    maxParallelForks = 1
+    val requested = windowsIntegration
+    onlyIf("-Prenkan.windowsTest=true on Windows") { requested.get() && System.getProperty("os.name").startsWith("Windows") }
+    jvmArgumentProviders.add(HelperJarArgument(windowsHelperJar.flatMap { it.archiveFile }))
+    systemProperty("renkan.windowsLauncher", rootProject.layout.buildDirectory.file("windowsHost/launcher.exe").get().asFile.absolutePath)
+    systemProperty("renkan.windowsTestLauncher", rootProject.layout.buildDirectory.file("windowsHost/launcher-test.exe").get().asFile.absolutePath)
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
+}
+
 // The configuration cache checks this count again on every build, so a cached configuration from a host
 // with another number of processors is not reused.
 abstract class ProcessorCount : ValueSource<Int, ValueSourceParameters.None> {
@@ -146,7 +232,7 @@ val testForks = providers.gradleProperty("renkan.testForks")
         forks
     }
     .orElse(providers.of(ProcessorCount::class) {})
-tasks.withType<Test>().configureEach {
+tasks.withType<Test>().matching { it.name != "windowsTest" }.configureEach {
     maxParallelForks = testForks.get()
 }
 

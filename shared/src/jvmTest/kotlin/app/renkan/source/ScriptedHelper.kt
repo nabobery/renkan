@@ -1,5 +1,10 @@
 package app.renkan.source
 
+import app.renkan.activation.ProvidedSource
+import app.renkan.activation.TrialAnswer
+import app.renkan.activation.TrialOutcome
+import app.renkan.activation.TrialReport
+import app.renkan.catalog.SourceId
 import app.renkan.source.SourceWire.text
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
@@ -17,6 +22,7 @@ import kotlin.system.exitProcess
  * and confines nothing. Its first argument says how it behaves:
  *
  * - `echo` answers the open once its code came whole, each call with its argument, and an image or cover with what it fetches at the address in it.
+ *   It answers a trial once its code came whole with one source, [TRIAL_SOURCE].
  * - `code` behaves as `echo`, but answers every other call with [TestCode.summary] of the code it received.
  * - `noisy` writes a lot to its error stream first, then behaves as `echo`.
  * - `duplicate` behaves as `echo` but ends the answer to each call twice.
@@ -34,8 +40,18 @@ import kotlin.system.exitProcess
  * - `cut-frame` says hello, then ends within the frame that answers its first call.
  * - `dribble` behaves as `echo` for its first call, with its answer one byte at a time.
  * - `credit-overflow <address>` answers the open, fetches at the address, then gives credit for it before reading anything.
+ *
+ * Each `trial-` mode takes a trial and all its code, then breaks the trial's answer in one way: `trial-truncated`
+ * cuts the report and ends the answer, `trial-no-end` sends the report and never ends the answer, `trial-break`
+ * sends the report, then a fetch, which no trial may make, then ends the answer, `trial-disconnect` sends the
+ * report and exits, and `trial-extra` sends a byte after the report and ends the answer. `trial-early` answers a
+ * trial whole as soon as it comes and never reads its code. `trial-after-malformed` and `trial-after-truncated`
+ * answer the trial whole, then, once asked to end, send a frame of another version or a frame cut short and exit.
  */
 internal object ScriptedHelper {
+    /** The source every trial of an `echo` helper finds. */
+    val TRIAL_SOURCE = ProvidedSource(SourceId(77), "Echo", "en")
+
     @JvmStatic
     fun main(args: Array<String>) {
         val input = FileInputStream(FileDescriptor.`in`)
@@ -66,6 +82,20 @@ internal object ScriptedHelper {
                     send(HelperFrame(HelperFrameType.Answer, 0, framed(byteArrayOf(1))))
                     send(HelperFrame(HelperFrameType.AnswerEnd, 0))
                 }
+            }
+        }
+        val report = framed(TrialAnswer.encode(TrialReport(TrialOutcome.Started(listOf(TRIAL_SOURCE)))))
+        fun takeTrial(): HelperFrame {
+            while (true) {
+                val frame = reader.next() ?: exitProcess(0)
+                if (frame.type == HelperFrameType.Trial) return frame
+            }
+        }
+        fun takeTrialCode() {
+            val code = HelperCodeReader(HelperWire.trial(takeTrial().payload)!!)
+            while (!code.complete) {
+                val frame = reader.next() ?: exitProcess(0)
+                if (frame.type == HelperFrameType.Code) code.take(frame.payload)
             }
         }
         fun answerOpen() {
@@ -128,6 +158,50 @@ internal object ScriptedHelper {
                 exitProcess(0)
             }
             "unknown-call" -> send(HelperFrame(HelperFrameType.Answer, firstCall().id + 100, byteArrayOf(1)))
+            "trial-truncated" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report.copyOf(report.size - 3)))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-no-end" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+            }
+            "trial-break" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", "https://example.invalid/", emptyList(), null).toBytes()))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-disconnect" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                exitProcess(0)
+            }
+            "trial-extra" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report + byteArrayOf(7)))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
+            "trial-after-malformed", "trial-after-truncated" -> {
+                takeTrialCode()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+                while (reader.next()?.type.let { it != null && it != HelperFrameType.Close }) Unit
+                if (mode == "trial-after-malformed") {
+                    raw(HelperFrameType.Answer.code, 0, 0, version = 2)
+                } else {
+                    raw(HelperFrameType.Answer.code, 0, 100)
+                    output.write(ByteArray(10))
+                    output.flush()
+                }
+                exitProcess(0)
+            }
+            "trial-early" -> {
+                takeTrial()
+                send(HelperFrame(HelperFrameType.Answer, 0, report))
+                send(HelperFrame(HelperFrameType.AnswerEnd, 0))
+            }
             "fetch-backwards" -> {
                 answerOpen()
                 val request = FetchRequest("GET", args[1], emptyList(), null).toBytes()
@@ -166,6 +240,7 @@ internal object ScriptedHelper {
         private val answers = HashMap<Int, FetchAnswer>()
         private var fetches = 0
         private var code: HelperCodeReader? = null
+        private var trial = false
 
         fun run() {
             while (true) {
@@ -176,9 +251,15 @@ internal object ScriptedHelper {
                         check(code == null) { "A second open." }
                         code = HelperCodeReader(HelperWire.open(frame.payload)!!.code)
                     }
+                    HelperFrameType.Trial -> {
+                        check(code == null) { "A second start." }
+                        code = HelperCodeReader(HelperWire.trial(frame.payload)!!)
+                        trial = true
+                    }
                     HelperFrameType.Code -> code!!.run {
                         take(frame.payload)
-                        if (complete) serve(0) { FramedOutput(it).run { write(byteArrayOf(1)); finish() } }
+                        val answer = if (trial) TrialAnswer.encode(TrialReport(TrialOutcome.Started(listOf(TRIAL_SOURCE)))) else byteArrayOf(1)
+                        if (complete) serve(0) { FramedOutput(it).run { write(answer); finish() } }
                     }
                     HelperFrameType.Call -> {
                         val (kind, argument) = HelperWire.call(frame.payload)!!

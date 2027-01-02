@@ -202,6 +202,8 @@ inline fs::path packageDirectory(const wstring& name) {
 struct AcFolders {
     wstring paths;
     unsigned count = 0;
+    // Set for the helper mode, which refuses the launch on any subfolder the probe suite would find unsafe.
+    bool enforce = false;
 
     void inspect(HANDLE parent, const wstring& container, PSID user, const wstring& prefix = L"", unsigned depth = 0) {
         entryNames(parent, [&](const wstring& name, DWORD flags) {
@@ -243,6 +245,7 @@ struct AcFolders {
             }
             std::cout << "AC child " << count++ << "=" << label << " inherited="
                       << (inherited && systemFull && userFull) << " containerAllow=" << containerAllow << "\n";
+            require(!enforce || safeAcChild(inherited, systemFull, userFull, containerAllow), "unsafe AC child ACL");
             paths += relative + L'|';
             inspect(folder.get(), container, user, relative + L'\\', depth + 1);
         });
@@ -354,6 +357,11 @@ inline bool readOnlyStorage(const string& mode) {
     return mode == "readonly" || mode == "readonly-profileless" || protectedStorage(mode);
 }
 
+// The mode that runs extension code. Renkan starts only this one, and it cannot choose another.
+inline bool helperMode(const string& mode) {
+    return mode == "helper";
+}
+
 inline Sid prepare(const fs::path& root, const fs::path& directory, const string& mode) {
     inject(mode, "profile");
     PSID raw;
@@ -372,7 +380,9 @@ inline Sid prepare(const fs::path& root, const fs::path& directory, const string
     auto scratch = directory / L"読";
     require(fs::create_directory(image) && fs::create_directory(scratch), "session layout");
     grant(image, raw, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
-    grant(scratch, raw, FILE_GENERIC_READ | (readOnlyStorage(mode) ? FILE_GENERIC_EXECUTE : FILE_GENERIC_WRITE));
+    // A helper runs extension code, so it gets no writable storage.
+    const bool readOnly = readOnlyStorage(mode) || helperMode(mode);
+    grant(scratch, raw, FILE_GENERIC_READ | (readOnly ? FILE_GENERIC_EXECUTE : FILE_GENERIC_WRITE));
     if (mode == "check" || mode == "lpac" || mode == "lpac-empty" || mode == "lowered" || mode == "lowered-native") {
         auto shared = directory / "shared";
         require(fs::create_directory(shared), "new shared fixture");
@@ -383,7 +393,9 @@ inline Sid prepare(const fs::path& root, const fs::path& directory, const string
         std::ofstream(shared / "canary", std::ios::binary).put('*');
         require(fs::file_size(shared / "canary") == 1, "shared canary");
     }
-    fs::copy(root / "image", image, fs::copy_options::recursive);
+    // A helper's runtime holds the helper's classes and no probe code.
+    fs::copy(root / (helperMode(mode) ? "helper-image" : "image"), image, fs::copy_options::recursive);
+    if (helperMode(mode)) fs::copy_file(root / "helper.jar", image / "helper.jar");
     verifyRuntimeAcl(image, raw);
     return sid;
 }

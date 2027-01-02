@@ -1,13 +1,20 @@
 package eu.kanade.tachiyomi.source.model
 
-import android.net.Uri
 import kotlinx.serialization.json.JsonObject
 
 // Names and signatures are those of extension library 1.6, because compiled extensions refer to them.
 
 class MangasPage(val mangas: List<SManga>, val hasNextPage: Boolean)
 
-open class Page(val index: Int, val url: String = "", var imageUrl: String? = null, var uri: Uri? = null)
+open class Page(val index: Int, val url: String = "", var imageUrl: String? = null, var uri: PageUri? = null)
+
+/**
+ * What a page's [Page.uri] holds. On Android it is `android.net.Uri`, so compiled extensions find the
+ * constructor and accessors they were built against. Renkan never reads it.
+ */
+expect abstract class PageUri {
+    abstract override fun toString(): String
+}
 
 enum class UpdateStrategy { ALWAYS_UPDATE, ONLY_FETCH_ONCE }
 

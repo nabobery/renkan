@@ -60,8 +60,15 @@ internal enum class HelperFrameType(val code: Int, val to: HelperSide, val ids: 
     /** The helper should end now. */
     Close(13, HelperSide.Helper, 0..0, 0, 0),
 
-    /** Part of the verified code the open declared, which follows the open before anything else. */
+    /** Part of the verified code the open or trial declared, which follows it before anything else. */
     Code(14, HelperSide.Helper, 0..0, 1, HelperWire.MAX_DATA),
+
+    /**
+     * Tries a version instead of opening a source: the manifest of its code, which [Code] frames carry
+     * next. The helper starts the entry classes without any network and answers on stream 0 with the
+     * [app.renkan.activation.TrialAnswer] of what they created. A helper that fetches while it tries breaks the protocol.
+     */
+    Trial(15, HelperSide.Helper, 0..0, 1, HelperWire.MAX_REQUEST),
     ;
 
     companion object {
@@ -80,7 +87,7 @@ internal class HelperFrame(val type: HelperFrameType, val id: Int, val payload: 
 }
 
 /** A frame that breaks the protocol, after which nothing more on its stream can be trusted. */
-internal class HelperProtocolException(message: String) : IOException(message)
+internal open class HelperProtocolException(message: String) : IOException(message)
 
 /**
  * The frames between Renkan and a desktop helper over two byte streams. Each frame starts with a
@@ -157,6 +164,13 @@ internal object HelperWire {
             val code = HelperCodeManifest.read(this) ?: throw IOException("The code's manifest is not one a helper accepts.")
             HelperOpen(sourceId, settings.toMap(), code)
         }
+    }
+
+    /** The trial of the code [code] declares, which carries nothing but its manifest. */
+    fun trial(code: HelperCodeManifest): ByteArray = SourceWire.bytes { code.write(this) }
+
+    fun trial(payload: ByteArray): HelperCodeManifest? = SourceWire.whole(payload) { input ->
+        HelperCodeManifest.read(input) ?: throw IOException("The code's manifest is not one a helper accepts.")
     }
 
     fun credit(bytes: Int): ByteArray = SourceWire.bytes { writeInt(bytes) }

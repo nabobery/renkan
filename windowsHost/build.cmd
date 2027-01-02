@@ -29,6 +29,13 @@ cl %flags% windowsHost\test_native.cpp /Fe%out%\test_native.exe /link advapi32.l
 cl %flags% /LD /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\checks.cpp /Fe%out%\image\checks.dll /link /IMPLIB:%out%\checks.lib user32.lib advapi32.lib ntdll.lib || exit /b 1
 cl %flags% /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\probe\bootstrap.cpp /Fe%out%\image\bin\bootstrap.exe /link wer.lib advapi32.lib ntdll.lib || exit /b 1
 cl %flags% windowsHost\launcher.cpp /Fe%out%\launcher.exe /link userenv.lib advapi32.lib ole32.lib onecore.lib ntdll.lib || exit /b 1
+rem Only the Windows integration test runs launcher-test.exe, which also reads RENKAN_HELPER_SCAN_STALL_MILLIS.
+cl %flags% /DRENKAN_LAUNCHER_TEST_HOOKS windowsHost\launcher.cpp /Fe%out%\launcher-test.exe /link userenv.lib advapi32.lib ole32.lib onecore.lib ntdll.lib || exit /b 1
+rem The helper's runtime holds no probe code. Gradle's windowsHelperJar task writes the helper's classes to %out%\helper.jar.
+if not exist "%out%\helper-image\bin\java.exe" (
+  "%RENKAN_JDK%\bin\jlink" %opts% --add-modules java.base,java.logging --no-header-files --no-man-pages --strip-debug --output "%out%\helper-image" || exit /b 1
+)
+cl %flags% /I"%RENKAN_JDK%\include" /I"%RENKAN_JDK%\include\win32" windowsHost\helper\bootstrap.cpp /Fe%out%\helper-image\bin\bootstrap.exe /link wer.lib advapi32.lib ntdll.lib || exit /b 1
 exit /b 0
 
 :jdk_error

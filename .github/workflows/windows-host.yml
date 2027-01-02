@@ -6,10 +6,54 @@ on:
     branches: [main]
     paths:
       - 'windowsHost/**'
+      - 'shared/src/jvmWindowsTest/**'
+      # What windowsHelperJar packs into helper.jar, the build that packs it and the libraries it resolves.
+      - 'shared/build.gradle.kts'
+      - 'gradle/libs.versions.toml'
+      - 'shared/src/commonMain/kotlin/app/renkan/source/**'
+      - 'shared/src/commonMain/kotlin/app/renkan/activation/**'
+      - 'shared/src/commonMain/kotlin/app/renkan/catalog/**'
+      - 'shared/src/commonMain/kotlin/app/renkan/library/storage/SiteOrigin.kt'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/source/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/activation/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/catalog/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/eu/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/uy/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/androidx/**'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/**'
+      - 'shared/src/jvmMain/kotlin/app/renkan/activation/**'
+      - 'shared/src/jvmMain/kotlin/eu/**'
+      # The test classes the integration test builds on: its bench, fixtures and servers.
+      - 'shared/src/jvmTest/kotlin/app/renkan/activation/**'
+      - 'shared/src/jvmTest/kotlin/fixture/**'
+      - 'shared/src/jvmAndAndroidTest/kotlin/app/renkan/source/SourceNetworkFixture.kt'
+      - 'shared/src/jvmAndIosTest/kotlin/app/renkan/library/storage/LibraryTestSupport.kt'
       - .github/workflows/windows-host.yml
   pull_request:
     paths:
       - 'windowsHost/**'
+      - 'shared/src/jvmWindowsTest/**'
+      # What windowsHelperJar packs into helper.jar, the build that packs it and the libraries it resolves.
+      - 'shared/build.gradle.kts'
+      - 'gradle/libs.versions.toml'
+      - 'shared/src/commonMain/kotlin/app/renkan/source/**'
+      - 'shared/src/commonMain/kotlin/app/renkan/activation/**'
+      - 'shared/src/commonMain/kotlin/app/renkan/catalog/**'
+      - 'shared/src/commonMain/kotlin/app/renkan/library/storage/SiteOrigin.kt'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/source/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/activation/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/app/renkan/catalog/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/eu/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/uy/**'
+      - 'shared/src/jvmAndAndroidMain/kotlin/androidx/**'
+      - 'shared/src/jvmMain/kotlin/app/renkan/source/**'
+      - 'shared/src/jvmMain/kotlin/app/renkan/activation/**'
+      - 'shared/src/jvmMain/kotlin/eu/**'
+      # The test classes the integration test builds on: its bench, fixtures and servers.
+      - 'shared/src/jvmTest/kotlin/app/renkan/activation/**'
+      - 'shared/src/jvmTest/kotlin/fixture/**'
+      - 'shared/src/jvmAndAndroidTest/kotlin/app/renkan/source/SourceNetworkFixture.kt'
+      - 'shared/src/jvmAndIosTest/kotlin/app/renkan/library/storage/LibraryTestSupport.kt'
       - .github/workflows/windows-host.yml
 
 permissions:
@@ -22,7 +66,7 @@ concurrency:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +91,29 @@ jobs:
         env:
           RENKAN_CLIPBOARD_FIXTURE: '1'
         run: python -Es -X utf8 windowsHost/hosted.py
+
+      - name: Drive the confined helper with the hostile fixture
+        id: windowsTest
+        shell: cmd
+        run: gradlew.bat --no-daemon --console=plain :shared:windowsTest -Prenkan.windowsTest=true
+
+      # Every test there must run on Windows: none run, a required class with none, or any skipped fails the job.
+      - name: Count the Windows helper tests
+        if: always() && steps.windowsTest.outcome != 'skipped'
+        run: >-
+          python -Es -X utf8 windowsHost/junit_counts.py shared/build/test-results/windowsTest
+          app.renkan.activation.DesktopHelperChainTest app.renkan.activation.WindowsHelperConfinementTest
+
+      - name: Upload the Windows helper test report
+        if: always() && steps.windowsTest.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-helper-test-report
+          path: |
+            shared/build/reports/tests/windowsTest
+            shared/build/test-results/windowsTest
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Summarize hosted CI
         if: always()

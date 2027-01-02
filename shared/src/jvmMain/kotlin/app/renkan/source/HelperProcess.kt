@@ -27,6 +27,31 @@ internal interface HelperProcess {
 
     /** Whether the helper and what [killTree] ended are gone within [timeout], as the operating system says. */
     fun awaitExit(timeout: Duration): Boolean
+
+    /**
+     * Waits at most [timeout] for the trusted side that confined the helper to finish with it, and returns what
+     * it concluded. Only that side can say the helper kept to its confinement, never the helper, so an adapter
+     * without one says [HelperVerdict.NONE]. Call it once the helper is gone.
+     */
+    fun awaitVerdict(timeout: Duration): HelperVerdict = HelperVerdict.NONE
+}
+
+/**
+ * What the platform's trusted launcher said of one helper once it ended: its verdict line, as `pass` or why not,
+ * and its exit status. Either is null when the launcher did not give it in time. Only a whole verdict that says
+ * `pass` with status 0 confirms the helper kept to its confinement; anything less confirms nothing.
+ */
+internal data class HelperVerdict(val verdict: String?, val exit: Int?) {
+    val passed: Boolean get() = verdict == PASS && exit == 0
+
+    override fun toString() = "verdict ${verdict ?: "missing"}, exit ${exit ?: "missing"}"
+
+    companion object {
+        const val PASS = "pass"
+
+        /** No trusted side judged the helper, or it gave nothing in time. */
+        val NONE = HelperVerdict(null, null)
+    }
 }
 
 internal fun interface HelperLauncher {
@@ -37,7 +62,7 @@ internal fun interface HelperLauncher {
 /**
  * Starts [command] as an ordinary child process, which confines nothing. It gets no environment from
  * Renkan beyond what Windows needs to start a process, and what it writes as errors is discarded, so
- * that stream can never fill and stall it.
+ * that stream can never fill and stall it. Nothing judges its confinement, so its verdict is [HelperVerdict.NONE].
  */
 internal class ChildProcessLauncher(private val command: List<String>, private val directory: File? = null) : HelperLauncher {
     override fun start(): HelperProcess {

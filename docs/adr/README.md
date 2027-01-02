@@ -58,5 +58,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0052](./0052-source-capabilities-and-cancellation.md) | How source availability, unsupported operations, permission denials, timeouts and cancellation determine recovery and download waits |
 | [0054](./0054-refusals-need-the-brokers-evidence.md) | Which refusals an extension may report and what the request broker must have seen during the call |
 | [0056](./0056-android-export-destination-capacity-and-komikku.md) | Android export into a folder Renkan creates the file in, measured before it gets limits, and Komikku offered with the desktop's date warning (proposed) |
+| [0057](./0057-desktop-helper-runtime-and-class-loader.md) | One extension library for Android and the desktop, the desktop helper's one JAR, its in-memory class loader, memory limits and output kept to frames, with Android shims left to a second phase |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
