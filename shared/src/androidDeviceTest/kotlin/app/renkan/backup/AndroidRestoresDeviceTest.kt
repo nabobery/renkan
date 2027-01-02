@@ -89,6 +89,9 @@ class AndroidRestoresDeviceTest {
 
         suspend fun receipts(): Int = library.openDatabase().read { it.imports.receipts().size }
 
+        /** How many collections the library's imports went into, one per receipt's collection. */
+        suspend fun collections(): Int = library.openDatabase().read { database -> database.imports.receipts().map { it.attempt.collection }.distinct().size }
+
         suspend fun isFresh(): Boolean = library.openDatabase().read { it.imports.isFresh() }
 
         suspend fun close() = withContext(NonCancellable) {
@@ -186,6 +189,7 @@ class AndroidRestoresDeviceTest {
         assertTrue(assertIs<RestoreStatus.Imported>(status).isMerge)
         merge.current().end()
         assertEquals(2, receipts())
+        assertEquals(1, collections(), "the merge went into the restored collection, Collection(1)")
         assertEquals(grants, persisted(), "after the merge")
 
         // The grant on offer could have been kept, so the comparisons above would have seen one that was.

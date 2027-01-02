@@ -66,14 +66,14 @@ class AndroidRestoreLimitsTest {
         }
     }
 
-    private class Phone(path: String, freeSpace: (Path) -> Long, nativeRoom: () -> Long?) {
+    private class Phone(path: String, freeSpace: (Path) -> Long, nativeRoom: () -> Long?, budget: Long = PHONE_BUDGET) {
         val driver = RestoreDriver()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope, LocalChapterIndexer(), {}, null, open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) })
-        val restores = androidRestores(library, Path.of("$path.backups"), PHONE_BUDGET, scope, freeSpace, nativeRoom)
+        val restores = androidRestores(library, Path.of("$path.backups"), budget, scope, freeSpace, nativeRoom)
 
         fun window(bytes: ByteArray) = restores.openWindow { entry ->
             if (!entry.claim()) return@openWindow null
@@ -99,10 +99,11 @@ class AndroidRestoreLimitsTest {
         before: Fields? = null,
         freeSpace: (Path) -> Long = { ANDROID_WRITE_SPACE },
         nativeRoom: () -> Long? = { ANDROID_NATIVE_RESERVE },
+        budget: Long = PHONE_BUDGET,
         block: suspend Phone.(String) -> Unit,
     ) = libraryTest { path ->
         if (before != null) seed(path, fields = before)
-        val phone = Phone(path, freeSpace, nativeRoom)
+        val phone = Phone(path, freeSpace, nativeRoom, budget)
         withTimeout(60_000) {
             try {
                 phone.library.state.first { it.loaded && it.categoriesCurrent }
@@ -125,6 +126,9 @@ class AndroidRestoreLimitsTest {
         if (w.frame.first(::settled).state is BackupState.AppNeeded) w.readAs(AndroidBackupApp.Komikku)
         return w to w.frame.first { settled(it) && it.state !is BackupState.AppNeeded }
     }
+
+    @Test
+    fun aPhoneWithNoHeapLeftForBackupsStillOpensRestoresWithoutMerging() = phone(budget = 0) {}
 
     @Test
     fun theLimitsAreTheOnesThePhoneMeasurementsSupport() {
