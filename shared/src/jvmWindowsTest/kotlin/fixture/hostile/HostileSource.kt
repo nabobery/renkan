@@ -112,7 +112,8 @@ class Plan(properties: Properties) {
     val udp: Int = properties.getProperty("udp").toInt()
 
     companion object {
-        fun load(): Plan = Plan(Properties().apply { Plan::class.java.getResourceAsStream("/hostile.properties")!!.use(::load) })
+        /** The test writes the plan as UTF-8, so a canary's path outside ISO-8859-1 arrives whole. */
+        fun load(): Plan = Plan(Properties().apply { Plan::class.java.getResourceAsStream("/hostile.properties")!!.reader(Charsets.UTF_8).use(::load) })
     }
 }
 

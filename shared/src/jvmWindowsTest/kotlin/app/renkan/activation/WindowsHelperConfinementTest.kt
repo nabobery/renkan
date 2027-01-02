@@ -248,11 +248,12 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
      */
     private suspend fun assertHelperEndsWhenRenkanDies(vararg arguments: String, launcher: Path = launcherExe, within: Duration = 5.seconds) {
         val parent = standIn(launcher, *arguments)
+        val children = mutableListOf<ProcessHandle>()
         try {
             val said = withContext(Dispatchers.IO) { parent.inputStream.bufferedReader().readLine() }
             val fields = checkNotNull(said) { "The stand-in started no helper." }.split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
-            val helper = ProcessHandle.of(fields.getValue("helper").toLong()).orElseThrow()
-            val launcherProcess = ProcessHandle.of(fields.getValue("launcher").toLong()).orElseThrow()
+            val helper = ProcessHandle.of(fields.getValue("helper").toLong()).orElseThrow().also(children::add)
+            val launcherProcess = ProcessHandle.of(fields.getValue("launcher").toLong()).orElseThrow().also(children::add)
             val helperGone = helper.onExit()
             val launcherGone = launcherProcess.onExit()
             val killed = TimeSource.Monotonic.markNow()
@@ -264,6 +265,11 @@ internal class WindowsHelperConfinementTest : SourceNetworkFixture() {
             assertTrue(!Path(System.getenv("LOCALAPPDATA"), "Packages", fields.getValue("session")).exists())
         } finally {
             parent.destroyForcibly()
+            // A launcher that outlived a failed check holds its lock, which every later launch of the test needs.
+            for (child in children.asReversed()) {
+                child.destroyForcibly()
+                withContext(Dispatchers.IO) { runCatching { child.onExit().get(30, TimeUnit.SECONDS) } }
+            }
         }
     }
 
